@@ -52,14 +52,6 @@ The release workflow builds the Linux wheels with zig, which links against glibc
 
 If the build stops with `Unable to find libclang`, set `LIBCLANG_PATH` to the folder that holds `libclang.so` (`libclang.dll` on Windows, `libclang.dylib` on macOS). When that folder is not the libclang of your system, a build without zig also needs `BINDGEN_EXTRA_CLANG_ARGS` set to `-I<llvm>/lib/clang/<version>/include` of the same LLVM. Without it, the build stops with `'stddef.h' file not found`. Do not set `BINDGEN_EXTRA_CLANG_ARGS` for a zig build: there, it stops the build with `unknown type name 'uint8_t'`.
 
-## Sync from unshackle
-
-Until the code moves here, the source comes from `tools/dl-helper` of unshackle. `scripts/sync.sh` copies it from an unshackle checkout, renames it to boltcutter, keeps the version of this repository and updates `Cargo.lock`:
-
-```shell
-scripts/sync.sh ../unshackle feat/native-downloader
-```
-
 ## Release
 
 1. Set the new version in `Cargo.toml`, run `cargo update --workspace`, and commit both files.
