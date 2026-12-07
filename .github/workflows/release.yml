@@ -1,0 +1,84 @@
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and attach the wheels to, for example v0.1.0
+        required: true
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # zig links against glibc 2.17 and a static libc++, so the Linux wheels are manylinux2014
+          - { os: ubuntu-latest, zig: --with ziglang==0.17.1, args: --zig --compatibility manylinux2014 --target x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, zig: --with ziglang==0.17.1, args: --zig --compatibility manylinux2014 --target aarch64-unknown-linux-gnu }
+          - { os: windows-latest }
+          - { os: macos-15-intel }
+          - { os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Check the version against the tag
+        if: env.TAG != ''
+        run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
+      - uses: astral-sh/setup-uv@v8.3.2
+      - name: Install build tools
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libclang-dev ;;
+            Windows) choco install nasm -y --no-progress && echo "C:\Program Files\NASM" >> "$GITHUB_PATH" ;;
+          esac
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build the wheel
+        run: uvx --from maturin==1.14.1 ${{ matrix.zig }} maturin build --release --locked --out dist ${{ matrix.args }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  upload:
+    needs: build
+    if: ${{ success() && (github.event_name == 'release' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/*.whl --clobber

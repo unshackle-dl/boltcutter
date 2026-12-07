@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.14,<2"]
+build-backend = "maturin"
+
+[project]
+name = "boltcutter"
+description = "The native downloader of unshackle"
+readme = "README.md"
+license = "GPL-3.0-only"
+dynamic = ["version"]
+
+[project.urls]
+Source = "https://github.com/unshackle-dl/boltcutter"
+
+[tool.maturin]
+bindings = "bin"
