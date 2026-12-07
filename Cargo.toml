@@ -16,8 +16,11 @@ httpdate = "1"
 flate2 = "1.1"
 brotli = "8"
 zstd = "0.13"
+url = "2"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+# a panicking worker would never send its end message and leave the batch waiting
+panic = "abort"

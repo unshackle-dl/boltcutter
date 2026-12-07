@@ -1,0 +1,897 @@
+//! One file: the rules of download() in unshackle/core/downloaders/requests.py for a segment, a whole file or one
+//! ranged part. Each request follows the .!dev partial and resume, the range_answer verdicts, the RetryBudget counters
+//! and the per-segment proxy.
+
+use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
+use crate::{emit, Segment, Tuning, BYTES, CANCEL};
+use futures_util::StreamExt;
+use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use wreq::header::HeaderMap;
+use std::time::{Duration, Instant};
+
+/// Port of RetryBudget: progress refreshes the attempts, failures never reset.
+pub struct Budget {
+    attempts: u32,
+    outages: u32,
+    failures: u32,
+    resumes: u32,
+    request_limit: Option<u64>,
+    high_water: u64,
+}
+
+#[derive(PartialEq, Debug)]
+pub enum Action {
+    GiveUp,
+    Resume,
+    Retry,
+}
+
+impl Budget {
+    pub fn new() -> Self {
+        Budget { attempts: 1, outages: 0, failures: 0, resumes: 0, request_limit: None, high_water: 0 }
+    }
+
+    pub fn on_progress(&mut self, offset: u64) {
+        if offset <= self.high_water {
+            return;
+        }
+        self.high_water = offset;
+        self.refresh();
+    }
+
+    pub fn refresh(&mut self) {
+        self.attempts = 1;
+        self.outages = 0;
+    }
+
+    /// Returns the action, the limit and the try number the retry wait is computed from.
+    pub fn on_failure(&mut self, t: &Tuning, outage: bool, progress: i64, item_range: bool, stop: bool) -> (Action, u32, u32) {
+        self.failures += 1;
+        if outage {
+            self.outages += 1;
+        }
+        let limit = if outage { t.outage_attempts } else { t.max_attempts };
+        if stop || (if outage { self.outages } else { self.attempts }) >= limit {
+            return (Action::GiveUp, limit, 0);
+        }
+        let mut action = Action::Retry;
+        if progress >= t.min_resume_progress as i64 && self.resumes < t.max_resumes {
+            action = Action::Resume;
+            self.resumes += 1;
+            self.attempts = 0;
+            if !item_range {
+                self.request_limit = Some(match self.request_limit {
+                    None => t.request_chunk_size,
+                    Some(l) => t.min_request_chunk.max(l / 2),
+                });
+            }
+        }
+        let tries = if outage { self.outages } else { self.attempts.max(1) };
+        if !outage {
+            self.attempts += 1;
+        }
+        (action, limit, tries)
+    }
+}
+
+/// One failed try.
+#[derive(Default)]
+pub struct Fail {
+    pub message: String,
+    pub kind: &'static str,
+    pub status: Option<u16>,
+    pub retry_after: Option<f64>,
+    pub errno: Option<i32>,
+    pub note: Option<String>,
+}
+
+impl Fail {
+    pub fn io(message: impl Into<String>) -> Self {
+        Fail { message: message.into(), kind: "io", ..Default::default() }
+    }
+
+    pub fn outage(&self) -> bool {
+        self.kind == "outage"
+    }
+
+    /// permanent_status(): a client error that no retry can fix; 408 and 429 are transient.
+    pub fn permanent(&self) -> bool {
+        matches!(self.status, Some(s) if (400..500).contains(&s) && s != 408 && s != 429)
+    }
+
+    pub fn file(e: std::io::Error) -> Self {
+        let errno = e.raw_os_error();
+        // ENOSPC, EDQUOT, EROFS on Linux; ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL on Windows
+        let disk = (cfg!(unix) && matches!(errno, Some(28) | Some(122) | Some(30)))
+            || (cfg!(windows) && matches!(errno, Some(112) | Some(39)));
+        Fail { message: e.to_string(), kind: if disk { "disk" } else { "io" }, errno: if disk { errno } else { None }, ..Default::default() }
+    }
+
+    /// A send that got no response: an outage is a refused or unreachable connection or a failed lookup, never TLS,
+    /// a proxy or a timeout, the same split as is_outage().
+    pub fn send(e: wreq::Error) -> Self {
+        // a failed handshake comes as a connect error with the BoringSSL error below it
+        let handshake = std::iter::successors(std::error::Error::source(&e), |s| s.source())
+            .any(|s| s.downcast_ref::<btls::ssl::Error>().is_some_and(|ssl| ssl.io_error().is_none()));
+        let outage = (e.is_connect() || e.is_connection_reset()) && !e.is_tls() && !handshake && !e.is_proxy_connect() && !e.is_timeout();
+        Fail { message: reason(&e), kind: if outage { "outage" } else { "io" }, ..Default::default() }
+    }
+}
+
+/// The innermost error text, without the URL (it can carry signed tokens).
+pub fn reason(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut inner: &(dyn std::error::Error + 'static) = e;
+    while let Some(s) = inner.source() {
+        inner = s;
+    }
+    inner.to_string()
+}
+
+pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+pub fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    headers.push((name.to_string(), value));
+}
+
+/// The content codings of a Content-Encoding value, without identity.
+pub fn codings(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .split(',')
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty() && c != "identity")
+        .collect()
+}
+
+/// The file writer for a body: the server may encode it even when asked for identity, and download() stores the
+/// decoded bytes, so decode on the way to disk.
+pub fn sink(file: fs::File, codings: &[String]) -> Result<Box<dyn Write + Send>, Fail> {
+    let out = BufWriter::with_capacity(1 << 20, file);
+    Ok(match codings {
+        [] => Box::new(out),
+        [c] if c == "gzip" || c == "x-gzip" => Box::new(flate2::write::GzDecoder::new(out)),
+        [c] if c == "deflate" => Box::new(flate2::write::ZlibDecoder::new(out)),
+        [c] if c == "br" => Box::new(brotli::DecompressorWriter::new(out, 64 * 1024)),
+        [c] if c == "zstd" => Box::new(zstd::stream::write::Decoder::new(out).map_err(Fail::file)?.auto_flush()),
+        _ => return Err(Fail::io(format!("unsupported Content-Encoding {}", codings.join(", ")))),
+    })
+}
+
+/// retry_sleep(): Retry-After seconds when the failure carries one, else exponential backoff with 10% jitter.
+pub fn retry_delay(t: &Tuning, fail: &Fail, tries: u32) -> f64 {
+    if let Some(wait) = fail.retry_after {
+        return wait.clamp(0.0, t.max_backoff);
+    }
+    let backoff = t.retry_wait * 2f64.powi(tries as i32 - 1);
+    let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let jitter = (random % 1_000_000) as f64 / 1e6 * backoff * 0.1;
+    (backoff + jitter).min(t.max_backoff)
+}
+
+pub fn dev_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".!dev");
+    path.with_file_name(name)
+}
+
+pub fn file_len(p: &Path) -> u64 {
+    fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Retry-After as delay-seconds or an HTTP-date (RFC 9110 10.2.3), in seconds from now.
+pub fn retry_after_secs(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<f64>() {
+        return secs.is_finite().then_some(secs);
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    Some(at.duration_since(std::time::SystemTime::now()).map_or(0.0, |d| d.as_secs_f64()))
+}
+
+/// What ends a download early besides the batch cancel: a local abort (the parts of one file, or the end of a batch)
+/// and the claim of a raced segment by its other racer.
+#[derive(Clone, Copy, Default)]
+pub struct Stop<'a> {
+    pub abort: Option<&'a AtomicBool>,
+    pub claimed: Option<&'a AtomicBool>,
+}
+
+impl Stop<'_> {
+    pub fn now(&self) -> bool {
+        let set = |flag: Option<&AtomicBool>| flag.is_some_and(|f| f.load(Ordering::Relaxed));
+        CANCEL.load(Ordering::Relaxed) || set(self.abort) || set(self.claimed)
+    }
+
+    /// Resolves once the download must stop.
+    pub async fn wait(&self) {
+        while !self.now() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Sleep that a stop cuts short; true when stopped.
+    pub async fn nap(&self, secs: f64) -> bool {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs_f64(secs.max(0.0))) => self.now(),
+            _ = self.wait() => true,
+        }
+    }
+}
+
+/// The client of one worker, and the OpenSSL security level that Python would hold the server certificates to.
+#[derive(Clone)]
+pub struct Client {
+    pub http: wreq::Client,
+    pub level: u8,
+    /// The last leaf certificate weak_key() checked, and its verdict: a pooled connection repeats it on each response.
+    pub checked: Arc<Mutex<Option<(Vec<u8>, Option<String>)>>>,
+}
+
+pub struct Ctx {
+    pub tuning: Tuning,
+    pub segmented: bool,
+    pub headers: Vec<(String, String)>,
+    pub grants: Option<Grants>,
+    /// Only the cookies that the responses of this batch set, as the cookie jar of a requests session keeps them.
+    pub set: wreq::cookie::Jar,
+    /// The jar of the clients: the cookies of the HTTP session and those the responses set.
+    pub jar: std::sync::Arc<wreq::cookie::Jar>,
+    /// The cookies of the HTTP session with no domain, which a requests session sends to every host.
+    pub anywhere: Option<String>,
+    /// The segments are requests a requests session prepared; see Job::prepared.
+    pub prepared: bool,
+    pub max_redirects: usize,
+    /// Failures with no progress since the adaptive worker count last read them.
+    pub errors: AtomicU32,
+}
+
+/// The byte grants of a speed-limited batch. Python holds the one rate budget: a want event asks it for bytes and a
+/// grant line on stdin gives them, and no worker writes a byte it holds no grant for.
+pub struct Grants {
+    pub size: u64,
+    pub held: Mutex<u64>,
+    pub wanted: AtomicBool,
+    pub ready: tokio::sync::Notify,
+}
+
+impl Grants {
+    pub fn new(size: u64) -> Self {
+        Grants { size, held: Mutex::new(0), wanted: AtomicBool::new(false), ready: tokio::sync::Notify::new() }
+    }
+
+    pub fn give(&self, n: u64) {
+        *self.held.lock().unwrap() += n;
+        self.wanted.store(false, Ordering::SeqCst);
+        self.ready.notify_waiters();
+    }
+
+    /// Takes n bytes of grant, with one want event out at a time; false when the download stops first.
+    pub async fn take(&self, n: u64, stop: Stop<'_>) -> bool {
+        loop {
+            let ready = self.ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            {
+                let mut held = self.held.lock().unwrap();
+                if *held >= n {
+                    *held -= n;
+                    return true;
+                }
+            }
+            if stop.now() {
+                return false;
+            }
+            if !self.wanted.swap(true, Ordering::SeqCst) {
+                emit(serde_json::json!({"ev": "want", "n": self.size.max(n)}));
+            }
+            tokio::select! {
+                _ = ready => {}
+                _ = stop.wait() => return false,
+            }
+        }
+    }
+}
+
+enum Step {
+    Done(u64),
+    Again,
+    Stopped,
+}
+
+/// The job headers with the segment's own headers over them, and Accept-Encoding identity unless one is given.
+pub fn request_headers(ctx: &Ctx, seg: &Segment) -> Vec<(String, String)> {
+    let mut headers = ctx.headers.clone();
+    for (k, v) in &seg.headers {
+        set_header(&mut headers, k, v.clone());
+    }
+    if header(&headers, "accept-encoding").is_none() {
+        headers.push(("Accept-Encoding".into(), "identity".into()));
+    }
+    headers
+}
+
+/// The Cookie header of a request: the job's cookies with the ones that responses of this batch set over them.
+fn cookie_header(jar: &wreq::cookie::Jar, url: &str, given: Option<&str>) -> Option<String> {
+    let set: Vec<(String, String)> = jar.matches(url).map(|c| (c.name().to_owned(), c.value().to_owned())).collect();
+    if set.is_empty() {
+        return None;
+    }
+    let mut pairs: Vec<(String, String)> = given
+        .unwrap_or("")
+        .split(';')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+    for (k, v) in set {
+        pairs.retain(|(n, _)| *n != k);
+        pairs.push((k, v));
+    }
+    Some(pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "))
+}
+
+/// OpenSSL's minimum RSA, DSA and DH key size, and its minimum ECC key size, at each security level.
+const RSA_BITS: [u32; 6] = [0, 1024, 2048, 3072, 7680, 15360];
+const ECC_BITS: [u32; 6] = [0, 160, 224, 256, 384, 512];
+
+/// The certificate a security level refuses: BoringSSL has no levels, so the key sizes and the SHA-1 and MD5
+/// signatures are checked here, on the chain from the leaf through each certificate the server sent that issued the
+/// one before it. The check runs after the response, as wreq has no verify callback.
+fn weak_key(resp: &wreq::Response, client: &Client) -> Option<String> {
+    let info = resp.extensions().get::<wreq::tls::TlsInfo>()?;
+    let leaf = info.peer_certificate()?;
+    let mut checked = client.checked.lock().unwrap();
+    if let Some((_, verdict)) = checked.as_ref().filter(|(der, _)| der == leaf) {
+        return verdict.clone();
+    }
+    let verdict = chain_verdict(info, client.level);
+    *checked = Some((leaf.to_vec(), verdict.clone()));
+    verdict
+}
+
+fn chain_verdict(info: &wreq::tls::TlsInfo, level: u8) -> Option<String> {
+    use btls::nid::Nid;
+    use btls::pkey::Id;
+    use btls::x509::X509;
+    let level = usize::from(level).min(5);
+    if level == 0 {
+        return None;
+    }
+    let sent: Vec<X509> =
+        info.peer_certificate().into_iter().chain(info.peer_certificate_chain().into_iter().flatten()).filter_map(|der| X509::from_der(der).ok()).collect();
+    let self_signed = |c: &X509| c.issued(c).is_ok();
+    let mut chain = Vec::new();
+    let mut next = (!sent.is_empty()).then_some(0);
+    while let Some(i) = next {
+        chain.push(i);
+        let last = &sent[i];
+        next = if self_signed(last) { None } else { (0..sent.len()).find(|j| !chain.contains(j) && sent[*j].issued(last).is_ok()) };
+    }
+    for (n, cert) in chain.iter().map(|&i| &sent[i]).enumerate() {
+        if !self_signed(cert) {
+            let digest = cert.signature_algorithm().object().nid().signature_algorithms().map(|s| s.digest);
+            if matches!(digest, Some(Nid::SHA1 | Nid::MD5)) {
+                return Some("certificate verify failed: CA signature digest algorithm too weak".to_owned());
+            }
+        }
+        let Ok(key) = cert.public_key() else { continue };
+        let min = match key.id() {
+            Id::RSA | Id::DSA | Id::DH => RSA_BITS[level],
+            Id::EC => ECC_BITS[level],
+            Id::ED25519 if level >= 4 => u32::MAX,
+            _ => 0,
+        };
+        if key.bits() < min {
+            let which = if n == 0 { "EE" } else { "CA" };
+            return Some(format!("certificate verify failed: {which} certificate key too weak ({} bits at security level {level})", key.bits()));
+        }
+    }
+    None
+}
+
+fn cookie_event(url: impl std::fmt::Display, headers: &HeaderMap) {
+    let values: Vec<&str> = headers.get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()).collect();
+    if !values.is_empty() {
+        emit(serde_json::json!({"ev": "cookie", "url": url.to_string(), "values": values}));
+    }
+}
+
+/// Sends a GET, timed like the read timeout of download(): connect plus read. A prepared segment follows its redirects
+/// here as requests does: each hop has its own timeout, a new Cookie header from the jar, and drops Authorization
+/// when requests would.
+async fn send(client: &Client, ctx: &Ctx, url: &str, headers: &[(String, String)]) -> Result<wreq::Response, Fail> {
+    let t = &ctx.tuning;
+    let limit = Duration::from_secs_f64(t.connect_timeout + t.read_timeout);
+    let mut url = url.to_owned();
+    let mut headers = std::borrow::Cow::Borrowed(headers);
+    let mut cookie = if ctx.prepared { cookie_header(&ctx.set, &url, header(&headers, "cookie")) } else { None };
+    let mut hops = 0;
+    loop {
+        let mut rb = client.http.get(&url);
+        for (k, v) in headers.iter() {
+            if cookie.is_none() || !k.eq_ignore_ascii_case("cookie") {
+                rb = rb.header(k.as_str(), v.as_str());
+            }
+        }
+        if let Some(value) = &cookie {
+            rb = rb.header("Cookie", value.as_str());
+        }
+        let resp = tokio::time::timeout(limit, rb.send()).await.map_err(|_| Fail::io("operation timed out"))?.map_err(Fail::send)?;
+        // the HTTP session keeps the cookies of each redirect hop and of the response, as it keeps those of its own
+        if let Some(history) = resp.extensions().get::<wreq::redirect::History>() {
+            for hop in history {
+                cookie_event(&hop.previous, &hop.headers);
+            }
+        }
+        if ctx.prepared {
+            for value in resp.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()) {
+                ctx.set.add(value, resp.uri().to_string());
+            }
+        }
+        cookie_event(resp.uri(), resp.headers());
+        if let Some(refused) = weak_key(&resp, client) {
+            return Err(Fail { message: refused, kind: "tls", ..Default::default() });
+        }
+        let Some(next) = ctx.prepared.then(|| redirect_target(&url, &resp)).flatten() else { return Ok(resp) };
+        if hops == ctx.max_redirects {
+            return Err(Fail::io(format!("Exceeded {} redirects.", ctx.max_redirects)));
+        }
+        hops += 1;
+        if url::Url::parse(&url).is_ok_and(|old| strip_auth(&old, &next)) {
+            headers.to_mut().retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+        }
+        headers.to_mut().retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        url = next.to_string();
+        cookie = cookie_header(&ctx.jar, &url, ctx.anywhere.as_deref()).or_else(|| ctx.anywhere.clone());
+    }
+}
+
+/// The URL a redirect response sends requests to, as requests' get_redirect_target and urljoin read it.
+fn redirect_target(url: &str, resp: &wreq::Response) -> Option<url::Url> {
+    if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = String::from_utf8_lossy(resp.headers().get("location")?.as_bytes()).into_owned();
+    url::Url::parse(url).ok()?.join(&location).ok()
+}
+
+/// requests' should_strip_auth: a new host, or a new scheme or port other than an http to https upgrade on the
+/// default ports.
+fn strip_auth(old: &url::Url, new: &url::Url) -> bool {
+    if old.host_str() != new.host_str() {
+        return true;
+    }
+    if old.scheme() == "http" && new.scheme() == "https" && old.port().is_none() && new.port().is_none() {
+        return false;
+    }
+    old.scheme() != new.scheme() || old.port() != new.port()
+}
+
+/// download(): the file at save, or with part the inclusive (offset, end) of a ranged part written at its offset in
+/// the pre-sized save path, with only advance events. Some(bytes) once it is complete, None when stop ends it first.
+pub async fn download(client: &Client, ctx: &Ctx, seg: &Segment, save: &Path, part: Option<(u64, u64)>, stop: Stop<'_>) -> Result<Option<u64>, Fail> {
+    let t = &ctx.tuning;
+    let tmp = dev_path(save);
+    let base_headers = request_headers(ctx, seg);
+
+    let mut resume_offset = 0u64;
+    if part.is_none() {
+        if !ctx.segmented {
+            if let Some(parent) = save.parent() {
+                fs::create_dir_all(parent).map_err(Fail::file)?;
+            }
+        }
+        if save.exists() {
+            if tmp.exists() {
+                let _ = fs::remove_file(&tmp);
+                let _ = fs::remove_file(save);
+            } else {
+                return Ok(Some(file_len(save)));
+            }
+        } else if tmp.exists() {
+            resume_offset = file_len(&tmp);
+        }
+    }
+
+    let item_range = header(&base_headers, "range").is_some();
+    let mode = match part {
+        Some((offset, end)) => Mode::Part(offset, end),
+        None if item_range => Mode::Item,
+        None => Mode::Resume,
+    };
+    let mut budget = Budget::new();
+    let started = Instant::now();
+    let mut known_total: Option<u64> = None;
+    let mut seeded = false;
+    let mut written = 0u64;
+
+    loop {
+        if stop.now() {
+            return Ok(None);
+        }
+        if part.is_none() {
+            written = 0;
+        }
+        let mut secured = if part.is_some() { written } else { resume_offset };
+        let resume_start = resume_offset;
+
+        let step: Result<Step, Fail> = async {
+            let mut hdrs = base_headers.clone();
+            let mut chunk_end = None;
+            if let Some((offset, end)) = part {
+                let start = offset + written;
+                let last = match budget.request_limit {
+                    Some(lim) if end - start + 1 > lim => start + lim - 1,
+                    _ => end,
+                };
+                chunk_end = Some(last);
+                set_header(&mut hdrs, "Range", format!("bytes={start}-{last}"));
+            } else if resume_offset > 0 && !item_range {
+                let bounded = match (budget.request_limit, known_total) {
+                    (Some(lim), Some(tot)) if tot - resume_offset > lim => Some(resume_offset + lim - 1),
+                    _ => None,
+                };
+                let value = match bounded {
+                    Some(end) => format!("bytes={resume_offset}-{end}"),
+                    None => format!("bytes={resume_offset}-"),
+                };
+                set_header(&mut hdrs, "Range", value);
+            }
+            let range_value = header(&hdrs, "range").map(str::to_owned);
+            let resp = tokio::select! {
+                r = send(client, ctx, &seg.url, &hdrs) => r?,
+                _ = stop.wait() => return Ok(Step::Stopped),
+            };
+            let status = resp.status().as_u16();
+            let h = resp.headers();
+            let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let content_range = get("content-range");
+            let codings = codings(get("content-encoding").as_deref());
+            let encoded = !codings.is_empty();
+            let retry_after = get("retry-after").as_deref().and_then(retry_after_secs);
+            let length = if encoded { 0 } else { resp.content_length().unwrap_or(0) };
+            let ans = range_answer(mode, range_value.as_deref(), status, content_range.as_deref(), length, encoded, known_total);
+            known_total = ans.total;
+            match ans.verdict {
+                Verdict::Finished => {
+                    drop(resp);
+                    if !ctx.segmented && !seeded {
+                        seeded = true;
+                        emit(serde_json::json!({"ev": "total", "n": resume_offset}));
+                        emit(serde_json::json!({"ev": "advance", "n": resume_offset}));
+                    }
+                    fs::rename(&tmp, save).map_err(Fail::file)?;
+                    return Ok(Step::Done(resume_offset));
+                }
+                Verdict::Restart => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(Fail::io(ans.reason));
+                }
+                _ => {}
+            }
+            if status >= 400 {
+                let canonical = resp.status().canonical_reason().unwrap_or("");
+                return Err(Fail { message: format!("{status} {canonical}").trim().to_string(), kind: "status", status: Some(status), retry_after, ..Default::default() });
+            }
+            if ans.verdict == Verdict::Reject {
+                return Err(Fail::io(ans.reason));
+            }
+            let resumed = ans.verdict == Verdict::Append;
+            if part.is_none() && !resumed {
+                resume_offset = 0;
+            }
+            let content_length = ans.length;
+            secured = if part.is_some() { written } else { resume_offset };
+            if !ctx.segmented && part.is_none() && !seeded {
+                seeded = true;
+                let total_size = if resumed && content_length > 0 { resume_offset + content_length } else { content_length };
+                emit(serde_json::json!({"ev": "total", "n": if total_size > 0 { Some(total_size) } else { None }}));
+                if resumed && resume_offset > 0 {
+                    emit(serde_json::json!({"ev": "advance", "n": resume_offset}));
+                }
+            }
+
+            let file = match part {
+                Some((offset, _)) => OpenOptions::new().write(true).open(save).and_then(|mut f| f.seek(SeekFrom::Start(offset + written)).map(|_| f)),
+                None if resumed => OpenOptions::new().append(true).create(true).open(&tmp),
+                None => OpenOptions::new().write(true).create(true).truncate(true).open(&tmp),
+            }
+            .map_err(Fail::file)?;
+            let mut f = sink(file, &codings)?;
+            let mut body = resp.bytes_stream();
+            let read_timeout = Duration::from_secs_f64(t.read_timeout);
+            let slice = ctx.grants.as_ref().map_or(usize::MAX, |g| g.size as usize).max(1);
+            let mut last = Instant::now();
+            let mut since = 0u64;
+            let mut cut: Option<Fail> = None;
+            let stopped = stop.wait();
+            tokio::pin!(stopped);
+            // timed here, not by the client: a worker that waits for a grant does not poll the body
+            'read: loop {
+                let next = tokio::select! {
+                    c = tokio::time::timeout(read_timeout, body.next()) => c,
+                    _ = &mut stopped => break,
+                };
+                let chunk = match next {
+                    Ok(Some(Ok(c))) => c,
+                    Ok(None) => break,
+                    Ok(Some(Err(e))) => {
+                        cut = Some(Fail::io(reason(&e)));
+                        break;
+                    }
+                    Err(_) => {
+                        cut = Some(Fail::io("operation timed out"));
+                        break;
+                    }
+                };
+                for piece in chunk.chunks(slice) {
+                    let n = piece.len() as u64;
+                    if let Some(grants) = &ctx.grants {
+                        if !grants.take(n, stop).await {
+                            break 'read;
+                        }
+                    }
+                    f.write_all(piece).map_err(Fail::file)?;
+                    written += n;
+                    BYTES.fetch_add(n, Ordering::Relaxed);
+                }
+                let n = chunk.len() as u64;
+                if !ctx.segmented {
+                    since += n;
+                    if last.elapsed().as_secs_f64() > t.progress_window {
+                        emit(serde_json::json!({"ev": "advance", "n": since}));
+                        since = 0;
+                        last = Instant::now();
+                    }
+                }
+            }
+            if !ctx.segmented && since > 0 {
+                emit(serde_json::json!({"ev": "advance", "n": since}));
+            }
+            f.flush().map_err(|e| if encoded { Fail::io(format!("cannot decode the body: {e}")) } else { Fail::file(e) })?;
+            drop(f);
+            if let Some(fail) = cut {
+                return Err(fail);
+            }
+            if stop.now() && (content_length == 0 || written < content_length) {
+                return Ok(Step::Stopped);
+            }
+            if let (Some((offset, end)), Some(last)) = (part, chunk_end) {
+                let expected = end - offset + 1;
+                if written < last - offset + 1 {
+                    return Err(Fail::io(format!("Failed to read part {offset}-{end}: got {written}/{expected}")));
+                }
+                if written < expected {
+                    // the sub-range arrived whole, so the rest of the part is a new request, not a retry
+                    budget.refresh();
+                    return Ok(Step::Again);
+                }
+                return Ok(Step::Done(written));
+            }
+            if content_length > 0 && written < content_length {
+                return Err(Fail::io(format!("Failed to read {content_length} bytes from the track URI.")));
+            }
+            let incomplete = match known_total {
+                Some(tot) => resume_offset + written < tot,
+                None => written == 0 || (status == 206 && !item_range),
+            };
+            if incomplete {
+                if resume_offset + written <= resume_start {
+                    return Err(Fail::io(format!("range from byte {resume_start} returned no bytes past it")));
+                }
+                resume_offset += written;
+                budget.on_progress(resume_offset);
+                return Ok(Step::Again);
+            }
+            let total_written = if encoded { file_len(&tmp) } else { resume_offset + written };
+            fs::rename(&tmp, save).map_err(Fail::file)?;
+            Ok(Step::Done(total_written))
+        }
+        .await;
+
+        let mut fail = match step {
+            Ok(Step::Done(n)) => return Ok(Some(n)),
+            Ok(Step::Stopped) => return Ok(None),
+            Ok(Step::Again) => continue,
+            Err(f) => f,
+        };
+        if stop.now() {
+            return Ok(None);
+        }
+        let disk = fail.kind == "disk";
+        if part.is_none() && !disk {
+            resume_offset = if tmp.exists() { file_len(&tmp) } else { 0 };
+        }
+        let progress = if part.is_some() { written as i64 } else if item_range { 0 } else { resume_offset as i64 };
+        let (action, limit, tries) = budget.on_failure(t, fail.outage(), progress - secured as i64, item_range, disk);
+        if action == Action::GiveUp {
+            fail.note = Some(format!("gave up after {} failed attempts over {:.0}s", budget.failures, started.elapsed().as_secs_f64()));
+            return Err(fail);
+        }
+        if action == Action::Retry {
+            // on_retry: only a failure with no progress counts against the adaptive worker count
+            ctx.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        let delay = retry_delay(t, &fail, tries);
+        emit(serde_json::json!({
+            "ev": "retry", "index": seg.index, "file": save.file_name().map(|n| n.to_string_lossy()),
+            "action": if action == Action::Resume { "resume" } else { "retry" }, "kind": fail.kind,
+            "status": fail.status, "message": fail.message, "tries": tries, "limit": limit, "delay": delay,
+            "failures": budget.failures, "resumes": budget.resumes,
+        }));
+        if stop.nap(delay).await {
+            return Ok(None);
+        }
+    }
+}
+
+/// The error event of a segment that gave up.
+pub fn report(index: usize, fail: &Fail) {
+    emit(serde_json::json!({
+        "ev": "error", "index": index, "kind": fail.kind, "message": fail.message,
+        "status": fail.status, "errno": fail.errno, "note": fail.note,
+    }));
+}
+
+/// probe_ranged(): the complete length when bytes=0-0 gets a 206 with a numeric Content-Range total and no content
+/// coding. A small body is drained so the connection can go back to the pool.
+pub async fn probe(client: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
+    let mut hdrs = request_headers(ctx, seg);
+    set_header(&mut hdrs, "Range", "bytes=0-0".into());
+    let stop = Stop::default();
+    let resp = tokio::select! {
+        r = send(client, ctx, &seg.url, &hdrs) => r.ok()?,
+        _ = stop.wait() => return None,
+    };
+    let partial = resp.status().as_u16() == 206;
+    let get = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let total = get("content-range")
+        .filter(|_| partial && codings(get("content-encoding").as_deref()).is_empty())
+        .and_then(|cr| parse_content_range(&cr))
+        .and_then(|(_, _, total)| total);
+    let declared = resp.content_length().unwrap_or(0);
+    if partial && declared > 0 && declared <= ctx.tuning.probe_drain_limit {
+        let _ = resp.bytes().await;
+    }
+    total
+}
+
+/// split_ranges(): [0, size) as inclusive ranges of about target bytes each, at most max_parts of them when given,
+/// with no gap or overlap.
+pub fn split_ranges(size: u64, max_parts: Option<u64>, target: u64) -> Vec<(u64, u64)> {
+    if size == 0 {
+        return Vec::new();
+    }
+    let mut count = size.div_ceil(target.max(1)).max(1);
+    if let Some(max) = max_parts {
+        count = count.min(max).max(1);
+    }
+    let part = size.div_ceil(count);
+    (0..count).map(|i| (i * part, (size - 1).min((i + 1) * part - 1))).filter(|(s, e)| s <= e).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::tuning;
+    use std::sync::Arc;
+
+    #[test]
+    fn auth_goes_only_to_the_same_host_or_its_https_upgrade() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        assert!(!strip_auth(&u("http://a.example/x"), &u("https://a.example/y")));
+        assert!(!strip_auth(&u("http://a.example:80/x"), &u("http://a.example/y")));
+        assert!(strip_auth(&u("http://a.example/x"), &u("https://b.example/y")));
+        assert!(strip_auth(&u("https://a.example/x"), &u("http://a.example/y")));
+        assert!(strip_auth(&u("http://a.example:8080/x"), &u("https://a.example/y")));
+    }
+
+    #[test]
+    fn budget_gives_up_after_max_attempts() {
+        let t = tuning();
+        let mut b = Budget::new();
+        let actions: Vec<Action> = (0..5).map(|_| b.on_failure(&t, false, 0, false, false).0).collect();
+        assert_eq!(actions, vec![Action::Retry, Action::Retry, Action::Retry, Action::Retry, Action::GiveUp]);
+    }
+
+    #[test]
+    fn budget_outage_has_its_own_counter() {
+        let t = tuning();
+        let mut b = Budget::new();
+        let gave_up_at = (1..=20).find(|_| b.on_failure(&t, true, 0, false, false).0 == Action::GiveUp);
+        assert_eq!(gave_up_at, Some(9));
+    }
+
+    #[test]
+    fn budget_resume_halves_the_request_limit() {
+        let t = tuning();
+        let mut b = Budget::new();
+        assert_eq!(b.on_failure(&t, false, 2 << 20, false, false).0, Action::Resume);
+        assert_eq!(b.request_limit, Some(4 << 20));
+        b.on_failure(&t, false, 2 << 20, false, false);
+        assert_eq!(b.request_limit, Some(2 << 20));
+    }
+
+    #[test]
+    fn budget_progress_refreshes_attempts_only_past_high_water() {
+        let t = tuning();
+        let mut b = Budget::new();
+        b.on_failure(&t, false, 0, false, false);
+        b.on_progress(10);
+        assert_eq!(b.attempts, 1);
+        b.on_failure(&t, false, 0, false, false);
+        b.on_progress(5);
+        assert_eq!(b.attempts, 2);
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_and_dates() {
+        assert_eq!(retry_after_secs(" 7 "), Some(7.0));
+        assert_eq!(retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT"), Some(0.0));
+        let later = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(30));
+        let wait = retry_after_secs(&later).unwrap();
+        assert!(wait > 28.0 && wait <= 30.0, "{wait}");
+        assert_eq!(retry_after_secs("soon"), None);
+        assert_eq!(retry_after_secs("inf"), None);
+    }
+
+    #[test]
+    fn split_ranges_covers_the_file_without_gaps() {
+        assert_eq!(split_ranges(10, None, 4), vec![(0, 3), (4, 7), (8, 9)]);
+        assert_eq!(split_ranges(9, None, 3), vec![(0, 2), (3, 5), (6, 8)]);
+        assert_eq!(split_ranges(5, None, 100), vec![(0, 4)]);
+        assert_eq!(split_ranges(0, None, 4), vec![]);
+        assert_eq!(split_ranges(10, Some(2), 3), vec![(0, 4), (5, 9)]);
+    }
+
+    #[test]
+    fn a_permanent_status_is_a_client_error_but_408_and_429() {
+        let status = |s| Fail { status: Some(s), kind: "status", ..Default::default() }.permanent();
+        assert!(status(403) && status(404));
+        assert!(!status(408) && !status(429) && !status(500));
+        assert!(!Fail::io("cut").permanent());
+    }
+
+    #[tokio::test]
+    async fn grants_cover_every_byte_taken() {
+        let grants = Arc::new(Grants::new(100));
+        let taker = grants.clone();
+        let worker = tokio::spawn(async move {
+            for _ in 0..5 {
+                assert!(taker.take(70, Stop::default()).await);
+            }
+        });
+        let mut given = 0;
+        while !worker.is_finished() {
+            if grants.wanted.load(Ordering::SeqCst) {
+                grants.give(100);
+                given += 100;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        worker.await.unwrap();
+        assert!(given >= 350, "{given}");
+        assert_eq!(*grants.held.lock().unwrap(), given - 350);
+        assert!(given < 350 + 200, "{given}");
+    }
+
+    #[test]
+    fn a_claim_or_an_abort_stops_a_download() {
+        let (abort, claimed) = (AtomicBool::new(false), AtomicBool::new(false));
+        let stop = Stop { abort: Some(&abort), claimed: Some(&claimed) };
+        assert!(!stop.now());
+        claimed.store(true, Ordering::Relaxed);
+        assert!(stop.now());
+        claimed.store(false, Ordering::Relaxed);
+        abort.store(true, Ordering::Relaxed);
+        assert!(stop.now());
+    }
+}
