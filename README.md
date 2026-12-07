@@ -63,10 +63,10 @@ scripts/sync.sh ../unshackle feat/native-downloader
 ## Release
 
 1. Set the new version in `Cargo.toml`, run `cargo update --workspace`, and commit both files.
-2. Publish a GitHub release with the tag `v<version>`. The `release` workflow builds the five wheels and attaches them to the release. It attaches them only when all five builds pass, and a build fails when the version in `Cargo.toml` is not the version of the tag. After a failed build, re-run the failed jobs until all five builds pass. To build the wheels of a tag again, run `gh workflow run release.yml -f tag=v<version>`.
+2. Push the commit to `main`. The `release` workflow runs the tests and builds the five wheels. When all five builds pass and no release `v<version>` exists, it publishes that release with the five wheels. After a failed build, re-run the failed jobs.
 3. In unshackle, change the version in the five dependency lines.
 
-A push to `main` and a pull request run the tests and the five builds, but do not attach the wheels.
+A push to `main` that keeps a released version runs the tests and the builds, and publishes nothing. A pull request also publishes nothing.
 
 ## Licence
 
