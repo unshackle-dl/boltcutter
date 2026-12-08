@@ -60,7 +60,7 @@ pub fn split_ranges(size: u64, max_parts: Option<u64>, target: u64) -> Vec<(u64,
         count = count.min(max).max(1);
     }
     let part = size.div_ceil(count);
-    (0..count).map(|i| (i * part, (size - 1).min((i + 1) * part - 1))).filter(|(s, e)| s <= e).collect()
+    (0..count).map(|i| (i * part, (size - 1).min((i + 1).saturating_mul(part) - 1))).filter(|(s, e)| s <= e).collect()
 }
 
 #[cfg(test)]
@@ -76,6 +76,7 @@ mod tests {
         assert_eq!(split_ranges(5, None, 100), vec![(0, 4)]);
         assert_eq!(split_ranges(0, None, 4), vec![]);
         assert_eq!(split_ranges(10, Some(2), 3), vec![(0, 4), (5, 9)]);
+        assert_eq!(split_ranges(u64::MAX, Some(2), 1).last(), Some(&(u64::MAX.div_ceil(2), u64::MAX - 1)));
     }
 
     #[tokio::test]

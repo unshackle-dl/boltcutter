@@ -73,10 +73,12 @@ impl Budget {
             self.resumes += 1;
             self.attempts = 0;
             if !item_range {
-                self.request_limit = Some(match self.request_limit {
+                let limit = match self.request_limit {
                     None => t.request_chunk_size,
                     Some(l) => t.min_request_chunk.max(l / 2),
-                });
+                };
+                // a zero limit from the job would ask for no bytes
+                self.request_limit = Some(limit.max(1));
             }
         }
         let tries = if outage { self.outages } else { self.attempts.max(1) };
@@ -731,7 +733,7 @@ impl Transfer<'_> {
             return (None, None);
         }
         let value = match (self.budget.request_limit, self.known_total) {
-            (Some(lim), Some(tot)) if tot - from > lim => format!("bytes={from}-{}", from + lim - 1),
+            (Some(lim), Some(tot)) if tot.saturating_sub(from) > lim => format!("bytes={from}-{}", from + lim - 1),
             _ => format!("bytes={from}-"),
         };
         (Some(value), None)
@@ -817,8 +819,11 @@ impl Transfer<'_> {
             return;
         }
         self.seeded = true;
-        let total_size =
-            if resumed && content_length > 0 { self.resume_offset + content_length } else { content_length };
+        let total_size = if resumed && content_length > 0 {
+            self.resume_offset.saturating_add(content_length)
+        } else {
+            content_length
+        };
         emit(serde_json::json!({"ev": "total", "n": if total_size > 0 { Some(total_size) } else { None }}));
         if resumed && self.resume_offset > 0 {
             emit(serde_json::json!({"ev": "advance", "n": self.resume_offset}));

@@ -1,5 +1,7 @@
 //! Port of unshackle/core/downloaders/ranges.py.
 
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Resume,
@@ -38,16 +40,20 @@ pub fn request_range(value: &str) -> Option<(u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes=")?;
     let (start, end) = rest.split_once('-')?;
     let start: u64 = start.parse().ok()?;
-    let digits: String = end.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = end.chars().take_while(char::is_ascii_digit).collect();
     Some((start, if digits.is_empty() { None } else { digits.parse().ok() }))
+}
+
+/// A Content-Range value after its "bytes " unit, in any case.
+fn after_unit(value: &str) -> Option<&str> {
+    let v = value.trim();
+    v.get(..6).filter(|p| p.eq_ignore_ascii_case("bytes "))?;
+    v.get(6..).map(str::trim_start)
 }
 
 /// A 206's Content-Range as (start, end, total), total None for "*".
 pub fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
-    let v = value.trim();
-    v.get(..6).filter(|p| p.eq_ignore_ascii_case("bytes "))?;
-    let rest = v[6..].trim_start();
-    let (span, total) = rest.split_once('/')?;
+    let (span, total) = after_unit(value)?.split_once('/')?;
     let (a, b) = span.split_once('-')?;
     let total = if total == "*" { None } else { Some(total.parse().ok()?) };
     Some((a.parse().ok()?, b.parse().ok()?, total))
@@ -55,11 +61,7 @@ pub fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
 
 /// A 416's "bytes */N" as N.
 fn unsatisfied_length(value: &str) -> Option<u64> {
-    let v = value.trim();
-    if !v.get(..6)?.eq_ignore_ascii_case("bytes ") {
-        return None;
-    }
-    v[6..].trim_start().strip_prefix("*/")?.parse().ok()
+    after_unit(value)?.strip_prefix("*/")?.parse().ok()
 }
 
 fn fmt_cr(cr: Option<(u64, u64, Option<u64>)>) -> String {
@@ -119,13 +121,13 @@ fn part_answer(
 }
 
 fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: bool, mut total: Option<u64>) -> Answer {
-    let start = request_range(value).map(|r| r.0).unwrap_or(0);
+    let start = request_range(value).map_or(0, |r| r.0);
     if start > 0 && status == 416 {
         let complete = unsatisfied_length(header);
         if complete == Some(start) && (total.is_none() || total == Some(start)) {
             return answer(Verdict::Finished, total, length);
         }
-        let c = complete.map(|c| c.to_string()).unwrap_or_else(|| "None".into());
+        let c = complete.map_or_else(|| "None".into(), |c| c.to_string());
         return refuse(
             Verdict::Restart,
             total,
@@ -182,9 +184,8 @@ fn item_answer(value: &str, status: u16, header: &str, length: u64, encoded: boo
                 let exact = value
                     .trim()
                     .strip_prefix("bytes=")
-                    .map(|r| r.chars().all(|c| c.is_ascii_digit() || c == '-'))
-                    .unwrap_or(false);
-                if exact && length > 0 && length == end + 1 {
+                    .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '-'));
+                if exact && length > 0 && end.checked_add(1) == Some(length) {
                     return answer(Verdict::Write, total, length);
                 }
             }
@@ -195,23 +196,20 @@ fn item_answer(value: &str, status: u16, header: &str, length: u64, encoded: boo
         return answer(Verdict::Write, total, length);
     };
     let cr = parse_content_range(header);
-    let ok = match cr {
-        Some((s, e, t)) => {
-            s == start && (end.is_none() || Some(e) == end || matches!(t, Some(t) if e + 1 == t && end.unwrap() >= t))
-        }
-        None => false,
+    let fits = |&(s, e, t): &(u64, u64, Option<u64>)| {
+        s == start && end.is_none_or(|end| e == end || t.is_some_and(|t| e.checked_add(1) == Some(t) && end >= t))
     };
-    if !ok {
-        let expected = format!("{start}-{}", end.map(|e| e.to_string()).unwrap_or_default());
+    let Some((s, e, _)) = cr.filter(fits) else {
+        let expected = format!("{start}-{}", end.map_or_else(String::new, |e| e.to_string()));
         return refuse(
             Verdict::Reject,
             total,
             length,
             format!("byte-range segment got Content-Range {}, expected {expected}", fmt_cr(cr)),
         );
-    }
-    let (s, e, _) = cr.unwrap();
-    answer(Verdict::Write, total, if encoded { length } else { e - s + 1 })
+    };
+    // a span that ends before it starts has no length, as Python's negative one counts as none
+    answer(Verdict::Write, total, if encoded { length } else { e.checked_sub(s).map_or(0, |n| n.saturating_add(1)) })
 }
 
 #[cfg(test)]
@@ -266,6 +264,21 @@ mod tests {
         assert_eq!(not_whole.verdict, Verdict::Reject);
         let clamp = range_answer(Mode::Item, Some("bytes=90-200"), 206, Some("bytes 90-99/100"), 10, false, None);
         assert_eq!(clamp.verdict, Verdict::Write);
+    }
+
+    #[test]
+    fn a_span_that_ends_before_it_starts_or_at_the_last_byte_has_a_safe_length() {
+        let back = range_answer(Mode::Item, Some("bytes=10-"), 206, Some("bytes 10-5/100"), 0, false, None);
+        assert_eq!((back.verdict, back.length), (Verdict::Write, 0));
+        let max = format!("bytes 0-{}/*", u64::MAX);
+        let top = range_answer(Mode::Item, Some("bytes=0-"), 206, Some(&max), 0, false, None);
+        assert_eq!((top.verdict, top.length), (Verdict::Write, u64::MAX));
+        let cut =
+            range_answer(Mode::Item, Some("bytes=0-9"), 206, Some(&format!("bytes 0-{}/5", u64::MAX)), 0, false, None);
+        assert_eq!(cut.verdict, Verdict::Reject);
+        assert_eq!(parse_content_range("bytes"), None);
+        let whole = format!("bytes=0-{}", u64::MAX);
+        assert_eq!(range_answer(Mode::Item, Some(&whole), 200, None, 10, false, None).verdict, Verdict::Reject);
     }
 
     #[test]

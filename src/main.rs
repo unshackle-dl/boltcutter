@@ -400,7 +400,7 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
         }
     }
     let anywhere = (!anywhere.is_empty()).then(|| anywhere.join("; "));
-    let key = serde_json::to_string(&job).expect("a job serializes");
+    let key = serde_json::to_string(&job).unwrap_or_else(|e| fatal(format!("bad job: {e}")));
     let mut trust = None;
     // only the clients this job uses stay for the next one
     let mut earlier = std::mem::take(kept);
