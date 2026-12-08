@@ -46,7 +46,7 @@ batch; a temporary folder by default).
 
 1. Set the new version in `Cargo.toml`, run `cargo update --workspace`, and commit both files.
 2. Push the commit to `main`. The `release` workflow runs the tests and builds the five wheels. When all five builds pass and no release `v<version>` exists, it publishes that release with the five wheels. After a failed build, re-run the failed jobs.
-3. In unshackle, change the version and the sha256 in the five dependency lines, then run `uv lock`.
+3. In unshackle, change the version in the five dependency lines, then run `uv lock`.
 
 A push to `main` that keeps a released version runs the tests and the builds, and publishes nothing. A pull request also publishes nothing.
 
