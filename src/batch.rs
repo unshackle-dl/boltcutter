@@ -5,7 +5,9 @@
 //! slow segment with a second request. The first racer that finishes claims the segment; the other one stops, deletes
 //! its own partial and emits nothing.
 
-use crate::fetch::{dev_path, download, file_len, header, probe, rename, report, Client, Ctx, Fail, Flag, Stop};
+use crate::fetch::{
+    dev_path, download, file_len, header, probe, rename, report, Client, Ctx, Fail, Finish, Flag, Stop,
+};
 use crate::parts::{split_ranges, Parts};
 use crate::{emit, Segment, Tuning};
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -109,10 +111,11 @@ impl Drop for Slot<'_> {
 }
 
 /// The file a racer writes before it claims the segment: p for the first request, h for the hedge, tp for the tail
-/// parts. The .!dev suffix keeps a stray visible to the segment cleanup.
+/// parts. The racer writes <this>.!dev and renames it straight to the segment, so every file in the folder that is
+/// not a segment ends in .!dev, as download(in_place=True) of the Python downloader keeps it.
 fn racer_path(path: &Path, tag: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{tag}.!dev"));
+    name.push(format!(".{tag}"));
     path.with_file_name(name)
 }
 
@@ -165,17 +168,12 @@ impl Shared {
             self.starts.lock().unwrap().set(i, Instant::now());
         }
         let stop = Stop { cancel: &self.ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.done[i]) };
-        match download(self.client(i, &slot), &self.ctx, seg, &target, None, stop).await {
+        let claim = || self.claim(i);
+        let finish = Finish { to: &seg.path, claim: &claim };
+        match download(self.client(i, &slot), &self.ctx, seg, &target, None, stop, Some(finish)).await {
             Ok(Some(n)) => {
-                if self.claim(i) {
-                    let _ = fs::remove_file(&target);
-                    return End::Done;
-                }
                 if !hedge {
                     self.finished(i);
-                }
-                if let Err(fail) = rename(&target, &seg.path).await {
-                    return End::Failed(i, fail);
                 }
                 emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
                 End::Wrote(n)
@@ -399,6 +397,8 @@ struct Coordinator {
     remaining: VecDeque<usize>,
     pending: usize,
     total_bytes: u64,
+    /// Segments whose final file is in place; a claim alone does not count, since the rename after it can fail.
+    wrote: usize,
     controller: Option<Controller>,
     began: Instant,
     hedged: HashSet<usize>,
@@ -469,6 +469,7 @@ impl Coordinator {
         match end {
             End::Done => {}
             End::Wrote(n) => {
+                self.wrote += 1;
                 self.total_bytes += n;
                 let now = self.now();
                 if let Some(c) = &mut self.controller {
@@ -528,7 +529,7 @@ impl Coordinator {
                 self.skipped.insert(i);
                 continue;
             };
-            let parts = match Parts::create(racer_path(&s.segments[i].path, "tp"), size, ranges) {
+            let parts = match Parts::create(dev_path(&racer_path(&s.segments[i].path, "tp")), size, ranges) {
                 Ok(parts) => parts,
                 Err(fail) => {
                     self.fail(i, &fail);
@@ -617,7 +618,7 @@ impl Coordinator {
                 self.submit(self.window(self.workers) - self.pending, false);
             }
             self.hedge(target);
-            if self.claimed() == n {
+            if self.wrote == n {
                 break;
             }
             if let Ok(end) = tokio::time::timeout(Duration::from_millis(100), self.rx.recv()).await {
@@ -673,6 +674,7 @@ pub async fn run(
         remaining: (0..n).collect(),
         pending: 0,
         total_bytes: 0,
+        wrote: 0,
         controller,
         began: Instant::now(),
         hedged: HashSet::new(),
@@ -691,6 +693,56 @@ pub async fn run(
 mod tests {
     use super::*;
     use crate::tests::tuning;
+
+    /// A loopback server that answers every request with the 4 bytes "data".
+    fn serving() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata");
+                });
+            }
+        });
+        port
+    }
+
+    // a trailing slash fails the rename with ENOTDIR after the claim; Windows drops the slash
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_whose_last_rename_fails_after_its_claim_never_ends_ok() {
+        let port = serving();
+        let (n, workers) = (8, 8);
+        let client = Client { http: wreq::Client::new(), level: 0, checked: Arc::default() };
+        for round in 0..200 {
+            let dir = crate::tests::scratch(&format!("rename-{round}"));
+            let segments = (0..n)
+                .map(|i| {
+                    let mut path = dir.join(format!("{i}.mp4")).into_os_string();
+                    if i == n - 1 {
+                        path.push("/");
+                    }
+                    Segment {
+                        index: i,
+                        url: format!("http://127.0.0.1:{port}/{i}"),
+                        path: path.into(),
+                        headers: Vec::new(),
+                        proxy: None,
+                        ciphers: None,
+                    }
+                })
+                .collect();
+            let ctx = Arc::new(crate::fetch::tests::ctx());
+            let ok = run(ctx, vec![vec![client.clone(); workers]], vec![0; n], segments, workers, false).await;
+            assert!(!ok, "round {round} ended ok with a segment missing");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn the_tail_boost_engages_when_idle_workers_outnumber_the_remaining_segments() {

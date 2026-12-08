@@ -2,3 +2,5 @@ target/
 dist/
 .base-ast/
 .base-ast-cache/
+__pycache__/
+verify/
