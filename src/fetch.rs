@@ -112,14 +112,28 @@ impl Fail {
         Fail { message: e.to_string(), kind: if disk { "disk" } else { "io" }, errno: if disk { errno } else { None }, ..Default::default() }
     }
 
-    /// A send that got no response: an outage is a refused or unreachable connection or a failed lookup, never TLS,
-    /// a proxy or a timeout, the same split as is_outage().
+    /// A send that got no response: a failed proxy, its handshake included, names the proxy as requests' ProxyError
+    /// does; any other failed handshake is TLS, as requests raises SSLError for it; an outage is a refused or
+    /// unreachable connection or a failed lookup, never a timeout, the same split as is_outage().
     pub fn send(e: wreq::Error) -> Self {
+        if e.is_proxy_connect() {
+            return Fail::io(format!("connection through the proxy failed: {}", reason(&e)));
+        }
         // a failed handshake comes as a connect error with the BoringSSL error below it
-        let handshake = std::iter::successors(std::error::Error::source(&e), |s| s.source())
-            .any(|s| s.downcast_ref::<btls::ssl::Error>().is_some_and(|ssl| ssl.io_error().is_none()));
-        let outage = (e.is_connect() || e.is_connection_reset()) && !e.is_tls() && !handshake && !e.is_proxy_connect() && !e.is_timeout();
+        let handshake = || {
+            std::iter::successors(std::error::Error::source(&e), |s| s.source())
+                .any(|s| s.downcast_ref::<btls::ssl::Error>().is_some_and(|ssl| ssl.io_error().is_none()))
+        };
+        if e.is_tls() || handshake() {
+            let host = e.uri().and_then(|u| u.host()).unwrap_or_default();
+            return Fail::tls(format!("TLS handshake with {host} failed: {}", reason(&e)));
+        }
+        let outage = (e.is_connect() || e.is_connection_reset()) && !e.is_timeout();
         Fail { message: reason(&e), kind: if outage { "outage" } else { "io" }, ..Default::default() }
+    }
+
+    pub fn tls(message: impl Into<String>) -> Self {
+        Fail { message: message.into(), kind: "tls", ..Default::default() }
     }
 }
 
@@ -438,7 +452,7 @@ async fn send(client: &Client, ctx: &Ctx, url: &str, headers: &[(String, String)
         }
         cookie_event(resp.uri(), resp.headers());
         if let Some(refused) = weak_key(&resp, client) {
-            return Err(Fail { message: refused, kind: "tls", ..Default::default() });
+            return Err(Fail::tls(format!("{}: {refused}", resp.uri().host().unwrap_or_default())));
         }
         let Some(next) = ctx.prepared.then(|| redirect_target(&url, &resp)).flatten() else { return Ok(resp) };
         if hops == ctx.max_redirects {
@@ -881,6 +895,34 @@ mod tests {
         assert!(given >= 350, "{given}");
         assert_eq!(*grants.held.lock().unwrap(), given - 350);
         assert!(given < 350 + 200, "{given}");
+    }
+
+    /// A loopback port that answers a ClientHello with plain HTTP, so a TLS handshake with it fails.
+    fn not_tls() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_failed_handshake_is_a_tls_failure_that_names_the_host() {
+        let url = format!("https://127.0.0.1:{}/seg", not_tls());
+        let fail = Fail::send(wreq::Client::new().get(&url).send().await.unwrap_err());
+        assert_eq!(fail.kind, "tls");
+        assert!(fail.message.contains("127.0.0.1"), "{}", fail.message);
+    }
+
+    #[tokio::test]
+    async fn a_failed_handshake_with_the_proxy_is_a_proxy_failure() {
+        let proxy = wreq::Proxy::all(format!("https://127.0.0.1:{}", not_tls())).unwrap();
+        let client = wreq::Client::builder().proxy(proxy).build().unwrap();
+        let fail = Fail::send(client.get("https://media.example.invalid/seg").send().await.unwrap_err());
+        assert_eq!(fail.kind, "io");
+        assert!(fail.message.contains("proxy") && !fail.message.contains("media"), "{}", fail.message);
     }
 
     #[test]
