@@ -1,30 +1,6 @@
 # boltcutter
 
-boltcutter is the native downloader of [unshackle](https://github.com/unshackle-dl/unshackle). It downloads the segments of a track outside the Python process, with the TLS fingerprint of a browser.
-
-unshackle runs boltcutter as a subprocess when its native downloader is on (`--native-downloader`). It writes JSON job lines to the stdin of boltcutter, one job after another, and reads JSON-line events from its stdout. One boltcutter process serves one HTTP session, so a job reuses the connections of the job before it. The job protocol is in `unshackle/core/downloaders/helper.py` of unshackle. `boltcutter --protocol` prints the protocol version, and unshackle uses only a binary that prints its own version.
-
-## Version
-
-The version is in `Cargo.toml`, and the wheel takes it from there. boltcutter stays at 0.x until it does all that the Python downloader of unshackle does. Version 1.0.0 comes when unshackle removes its Python downloader.
-
-## Wheels
-
-Each GitHub release has five wheels. A wheel holds only the `boltcutter` executable and no Python code. It installs the executable into the `bin` (or `Scripts`) folder of the environment. The wheels are not on PyPI. unshackle gets them with one direct URL for each platform, and the environment markers select one wheel:
-
-| Wheel | Marker |
-| --- | --- |
-| `boltcutter-<version>-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl` | `sys_platform == 'linux' and platform_machine == 'x86_64'` |
-| `boltcutter-<version>-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl` | `sys_platform == 'linux' and platform_machine == 'aarch64'` |
-| `boltcutter-<version>-py3-none-win_amd64.whl` | `sys_platform == 'win32' and platform_machine == 'AMD64'` |
-| `boltcutter-<version>-py3-none-macosx_11_0_x86_64.whl` | `sys_platform == 'darwin' and platform_machine == 'x86_64'` |
-| `boltcutter-<version>-py3-none-macosx_11_0_arm64.whl` | `sys_platform == 'darwin' and platform_machine == 'arm64'` |
-
-The Linux wheels need glibc 2.17 or newer. The macOS wheels need macOS 11 or newer. A dependency line in `pyproject.toml` of unshackle looks like this:
-
-```toml
-"boltcutter @ https://github.com/unshackle-dl/boltcutter/releases/download/v0.1.0/boltcutter-0.1.0-py3-none-win_amd64.whl ; sys_platform == 'win32' and platform_machine == 'AMD64'",
-```
+The native downloader of [unshackle](https://github.com/unshackle-dl/unshackle), in Rust with BoringSSL.
 
 ## Build from source
 
@@ -40,7 +16,7 @@ Build the executable:
 cargo build --release
 ```
 
-The executable is `target/release/boltcutter` (`boltcutter.exe` on Windows). Run `target/release/boltcutter --protocol` to check it.
+The executable is `target/release/boltcutter` (`boltcutter.exe` on Windows). Run `target/release/boltcutter --version` to check it.
 
 To build a wheel, use [maturin](https://www.maturin.rs/):
 
@@ -52,11 +28,25 @@ The release workflow builds the Linux wheels with zig, which links against glibc
 
 If the build stops with `Unable to find libclang`, set `LIBCLANG_PATH` to the folder that holds `libclang.so` (`libclang.dll` on Windows, `libclang.dylib` on macOS). When that folder is not the libclang of your system, a build without zig also needs `BINDGEN_EXTRA_CLANG_ARGS` set to `-I<llvm>/lib/clang/<version>/include` of the same LLVM. Without it, the build stops with `'stddef.h' file not found`. Do not set `BINDGEN_EXTRA_CLANG_ARGS` for a zig build: there, it stops the build with `unknown type name 'uint8_t'`.
 
+## Bench
+
+`bash bench/run.sh <binary> [<other binary> ...]` starts five loopback origins (ports 18080-18083 and 18443) and
+compares the binaries on six workloads, interleaved.
+
+`bash bench/run.sh --e2e <unshackle checkout> <binary> [<old binary> <old checkout>]` times the same origins through
+unshackle: the Python downloader against the binary, and against the old binary through the old checkout, in
+interleaved rounds. It needs uv and a synced environment in the first checkout; the old checkout runs in that
+environment. Each checkout must speak the job protocol of its binary.
+
+Both forms need Linux, Python 3, openssl and the libclang variables above. `ROUNDS` and `RUNS` set the rounds and the
+runs per round, `JSON` names a file for every run, and `BENCH_DIR` names the folder for the downloads (up to 1 GiB per
+batch; a temporary folder by default).
+
 ## Release
 
 1. Set the new version in `Cargo.toml`, run `cargo update --workspace`, and commit both files.
 2. Push the commit to `main`. The `release` workflow runs the tests and builds the five wheels. When all five builds pass and no release `v<version>` exists, it publishes that release with the five wheels. After a failed build, re-run the failed jobs.
-3. In unshackle, change the version in the five dependency lines.
+3. In unshackle, change the version and the sha256 in the five dependency lines, then run `uv lock`.
 
 A push to `main` that keeps a released version runs the tests and the builds, and publishes nothing. A pull request also publishes nothing.
 

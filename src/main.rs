@@ -130,7 +130,7 @@ struct Job {
     /// The OpenSSL security level of a segment with no SSLCiphers adapter.
     #[serde(default)]
     level: u8,
-    /// A PEM CA bundle in place of the built-in roots.
+    /// A PEM CA bundle, or a folder of hashed certificate files, in place of the built-in roots.
     #[serde(default)]
     ca: Option<PathBuf>,
     /// The client certificate chain and its PKCS#8 key, both PEM.
@@ -246,10 +246,39 @@ struct Trust {
     identity: Option<wreq::tls::trust::Identity>,
 }
 
+/// The certificates of a CA folder as OpenSSL's capath reads them: only the files named by subject hash (<8 hex>.<n>),
+/// which c_rehash makes; a CRL (<hash>.r<n>) and any other file are not read.
+fn ca_folder(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let named = |name: &str| {
+        name.split_once('.').is_some_and(|(hash, n)| {
+            hash.len() == 8
+                && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+    };
+    let failed = |e: std::io::Error| format!("cannot read the CA folder {}: {e}", path.display());
+    let mut pem = Vec::new();
+    let mut entries: Vec<_> = fs::read_dir(path).map_err(failed)?.collect::<Result<_, _>>().map_err(failed)?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries.iter().filter(|e| e.file_name().to_str().is_some_and(named)) {
+        pem.extend(fs::read(entry.path()).map_err(failed)?);
+        pem.push(b'\n');
+    }
+    if pem.is_empty() {
+        return Err(format!("no hashed certificate files in the CA folder {}", path.display()));
+    }
+    Ok(pem)
+}
+
 fn load_trust(job: &Job) -> Result<Trust, String> {
     let mut trust = Trust::default();
     if let Some(path) = &job.ca {
-        let pem = fs::read(path).map_err(|e| format!("cannot read the CA bundle {}: {e}", path.display()))?;
+        let pem = if path.is_dir() {
+            ca_folder(path)?
+        } else {
+            fs::read(path).map_err(|e| format!("cannot read the CA bundle {}: {e}", path.display()))?
+        };
         let store = wreq::tls::trust::CertStore::from_pem_stack(pem)
             .map_err(|e| format!("bad CA bundle {}: {}", path.display(), reason(&e)))?;
         trust.store = Some(store);
@@ -331,7 +360,7 @@ fn build_client(
 }
 
 /// The job protocol version; helper.py runs `boltcutter --protocol` and uses only a binary that answers its own.
-const PROTOCOL: u32 = 5;
+const PROTOCOL: u32 = 6;
 
 /// One URL as requests() downloads it: ranged parts when the job allows them, else one sequential download.
 async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bool) -> bool {
@@ -364,7 +393,7 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
             }
         }
     }
-    match download(&clients[0], &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel)).await {
+    match download(&clients[0], &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel), None).await {
         Ok(Some(n)) => {
             emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
             true
@@ -481,9 +510,36 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
 
 #[tokio::main]
 async fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--protocol") {
-        println!("{PROTOCOL}");
-        return;
+    const USAGE: &str = "usage: boltcutter [--protocol | --version | -V | --help | -h], with JSON job lines on stdin";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(extra) = args.get(1) {
+        eprintln!("unknown argument {extra}\n{USAGE}");
+        std::process::exit(2);
+    }
+    match args.first().map(String::as_str) {
+        None if std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+        None => {}
+        Some("--protocol") => {
+            println!("{PROTOCOL}");
+            return;
+        }
+        Some("--version" | "-V") => {
+            println!("boltcutter {} (job protocol {PROTOCOL})", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "boltcutter, the native downloader of unshackle: unshackle starts it and sends it the jobs\n{USAGE}"
+            );
+            return;
+        }
+        Some(other) => {
+            eprintln!("unknown argument {other}\n{USAGE}");
+            std::process::exit(2);
+        }
     }
     let (send, mut jobs) = tokio::sync::mpsc::unbounded_channel::<Result<(u64, Job), String>>();
     std::thread::spawn(move || {
@@ -539,11 +595,33 @@ mod tests {
     }
 
     /// A fresh empty folder under the temp folder.
-    pub fn scratch(name: &str) -> PathBuf {
+    /// A fresh folder in the system temp folder, removed when the test drops it.
+    pub struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn scratch(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("boltcutter-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch(dir)
     }
 
     fn job(extra: &str) -> Job {
@@ -572,6 +650,21 @@ mod tests {
         let mut nan = job("");
         nan.tuning.read_timeout = f64::NAN;
         assert_eq!(nan.check().unwrap_err(), "bad job: read_timeout is NaN, not 0 to 1000000000 seconds");
+    }
+
+    #[test]
+    fn a_ca_folder_reads_only_the_hashed_certificate_files() {
+        let dir = scratch("cafolder");
+        assert!(ca_folder(&dir).unwrap_err().starts_with("no hashed certificate files"));
+        fs::write(dir.join("readme.txt"), b"not a cert").unwrap();
+        fs::write(dir.join("0a1b2c3d.r0"), b"a crl").unwrap();
+        fs::write(dir.join("0A1B2C3E.0"), b"upper case").unwrap();
+        fs::write(dir.join("0a1b2c3d4.0"), b"nine digits").unwrap();
+        // written in reverse, so a folder read in its own order shows
+        for i in (0..10).rev() {
+            fs::write(dir.join(format!("0a1b2c3d.{i}")), format!("{i}")).unwrap();
+        }
+        assert_eq!(ca_folder(&dir).unwrap(), b"0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
     }
 
     #[test]

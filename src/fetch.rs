@@ -418,6 +418,30 @@ enum Step {
     Done(u64),
     Again,
     Stopped,
+    /// A failure that no retry may follow: the claim is won, so a retry would stop at it and leave no file.
+    Fatal(Fail),
+}
+
+/// The claim a racer must win before its complete partial becomes the segment, which it then renames straight to to.
+#[derive(Clone, Copy)]
+pub struct Finish<'a> {
+    pub to: &'a Path,
+    /// Claims the segment; true when the other racer claimed it first.
+    pub claim: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// Moves the complete file at from to its final name: save, or for a racer the segment once it won the claim. A lost
+/// claim deletes the file and stops.
+async fn complete(finish: Option<Finish<'_>>, from: &Path, save: &Path, n: u64) -> Result<Step, Fail> {
+    let Some(finish) = finish else {
+        rename(from, save).await?;
+        return Ok(Step::Done(n));
+    };
+    if (finish.claim)() {
+        let _ = fs::remove_file(from);
+        return Ok(Step::Stopped);
+    }
+    Ok(rename(from, finish.to).await.map_or_else(Step::Fatal, |()| Step::Done(n)))
 }
 
 /// The job headers with the segment's own headers over them, and Accept-Encoding identity unless one is given.
@@ -677,6 +701,7 @@ struct Transfer<'a> {
     tmp: PathBuf,
     part: Option<(u64, u64)>,
     stop: Stop<'a>,
+    finish: Option<Finish<'a>>,
     headers: Vec<(String, String)>,
     item_range: bool,
     budget: Budget,
@@ -809,8 +834,7 @@ impl Transfer<'_> {
             emit(serde_json::json!({"ev": "total", "n": self.resume_offset}));
             emit(serde_json::json!({"ev": "advance", "n": self.resume_offset}));
         }
-        rename(&self.tmp, self.save).await?;
-        Ok(Step::Done(self.resume_offset))
+        complete(self.finish, &self.tmp, self.save, self.resume_offset).await
     }
 
     /// The first total event of a whole file outside a batch, and the advance of the bytes a resume keeps.
@@ -946,8 +970,7 @@ impl Transfer<'_> {
             return Ok(Step::Again);
         }
         let total_written = if head.encoded() { file_len(&self.tmp) } else { self.resume_offset + written };
-        rename(&self.tmp, self.save).await?;
-        Ok(Step::Done(total_written))
+        complete(self.finish, &self.tmp, self.save, total_written).await
     }
 
     /// The retry decision after a failed try: the wait before the next one, or the failure with its give-up note.
@@ -973,8 +996,10 @@ impl Transfer<'_> {
             self.ctx.errors.fetch_add(1, Ordering::Relaxed);
         }
         let delay = retry_delay(t, &fail, tries);
+        // a racer writes its .!dev file in place, as download(in_place=True) does, so that is the file it names
+        let file = if self.finish.is_some() { &self.tmp } else { self.save };
         emit(serde_json::json!({
-            "ev": "retry", "index": self.seg.index, "file": self.save.file_name().map(|n| n.to_string_lossy()),
+            "ev": "retry", "index": self.seg.index, "file": file.file_name().map(|n| n.to_string_lossy()),
             "action": if action == Action::Resume { "resume" } else { "retry" }, "kind": fail.kind,
             "status": fail.status, "message": fail.message, "tries": tries, "limit": limit, "delay": delay,
             "failures": self.budget.failures, "resumes": self.budget.resumes,
@@ -985,6 +1010,7 @@ impl Transfer<'_> {
 
 /// download(): the file at save, or with part the inclusive (offset, end) of a ranged part written at its offset in
 /// the pre-sized save path, with only advance events. Some(bytes) once it is complete, None when stop ends it first.
+/// With finish, the complete file goes to finish.to instead of save, and only after its claim is won.
 pub async fn download(
     client: &Client,
     ctx: &Ctx,
@@ -992,12 +1018,20 @@ pub async fn download(
     save: &Path,
     part: Option<(u64, u64)>,
     stop: Stop<'_>,
+    finish: Option<Finish<'_>>,
 ) -> Result<Option<u64>, Fail> {
     let tmp = dev_path(save);
     let resume_offset = match part {
         Some(_) => 0,
         None => match start(ctx, save, &tmp)? {
-            Start::Done(n) => return Ok(Some(n)),
+            Start::Done(n) if finish.is_none() => return Ok(Some(n)),
+            Start::Done(n) => {
+                return match complete(finish, save, save, n).await? {
+                    Step::Done(n) => Ok(Some(n)),
+                    Step::Fatal(fail) => Err(fail),
+                    _ => Ok(None),
+                }
+            }
             Start::At(n) => n,
         },
     };
@@ -1010,6 +1044,7 @@ pub async fn download(
         tmp,
         part,
         stop,
+        finish,
         item_range: header(&headers, "range").is_some(),
         headers,
         budget: Budget::new(),
@@ -1028,6 +1063,7 @@ pub async fn download(
             Ok(Step::Done(n)) => return Ok(Some(n)),
             Ok(Step::Stopped) => return Ok(None),
             Ok(Step::Again) => continue,
+            Ok(Step::Fatal(f)) => return Err(f),
             Err(f) => f,
         };
         if stop.now() {
@@ -1071,7 +1107,7 @@ pub async fn probe(client: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tests::{scratch, tuning};
     use std::sync::Arc;
@@ -1268,6 +1304,157 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap();
             assert!(stop.now() && flags[which].set());
         }
+    }
+
+    pub(crate) fn ctx() -> Ctx {
+        Ctx {
+            tuning: tuning(),
+            cancel: Flag::default(),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            segmented: true,
+            headers: Vec::new(),
+            grants: None,
+            set: wreq::cookie::Jar::default(),
+            jar: Arc::default(),
+            anywhere: None,
+            prepared: false,
+            max_redirects: 10,
+            errors: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// A loopback HTTP/1.1 origin that sends the body "data" one byte per gap, with stall in place of the second gap
+    /// on its first answer. Gives the port and the count of requests.
+    fn dripping(gap: Duration, stall: Duration) -> (u16, Arc<AtomicU32>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicU32::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n");
+                    for (i, byte) in b"data".iter().enumerate() {
+                        std::thread::sleep(if first && i == 1 { stall } else { gap });
+                        if stream.write_all(&[*byte]).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, count)
+    }
+
+    #[tokio::test]
+    async fn the_read_timeout_runs_from_the_last_byte_not_from_the_head() {
+        let mut ctx = ctx();
+        ctx.tuning.read_timeout = 0.4;
+        ctx.tuning.retry_wait = 0.0;
+        let dir = scratch("drip");
+        let client = Client { http: wreq::Client::new(), level: 0, checked: Arc::default() };
+        let gap = Duration::from_millis(250);
+        for (stall, requests) in [(gap, 1), (Duration::from_millis(1200), 2)] {
+            let (port, count) = dripping(gap, stall);
+            let path = dir.join(format!("{requests}.mp4"));
+            let url = format!("http://127.0.0.1:{port}/seg");
+            let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None, ciphers: None };
+            let got = download(&client, &ctx, &seg, &path, None, Stop::new(&ctx.cancel), None).await;
+            assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
+            assert_eq!(fs::read(&path).unwrap(), b"data");
+            assert_eq!(count.load(Ordering::SeqCst), requests, "stall {stall:?}");
+        }
+    }
+
+    /// A chunked body with no length: the first request sends "da" and stalls for stall, the next ones send "data".
+    fn chunked(stall: Duration) -> (u16, Arc<AtomicU32>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicU32::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    if first {
+                        let _ = stream.write_all(head).and_then(|()| stream.write_all(b"2\r\nda\r\n"));
+                        std::thread::sleep(stall);
+                        return;
+                    }
+                    let _ = stream.write_all(head).and_then(|()| stream.write_all(b"4\r\ndata\r\n0\r\n\r\n"));
+                });
+            }
+        });
+        (port, count)
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_that_stalls_times_out_and_is_fetched_again_whole() {
+        let mut ctx = ctx();
+        ctx.tuning.read_timeout = 0.4;
+        ctx.tuning.retry_wait = 0.0;
+        let dir = scratch("chunked");
+        let client = Client { http: wreq::Client::new(), level: 0, checked: Arc::default() };
+        let (port, count) = chunked(Duration::from_millis(1500));
+        let path = dir.join("seg.mp4");
+        let url = format!("http://127.0.0.1:{port}/seg");
+        let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None, ciphers: None };
+        let got = download(&client, &ctx, &seg, &path, None, Stop::new(&ctx.cancel), None).await;
+        assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_racer_moves_its_partial_to_the_segment_only_with_the_claim() {
+        let dir = scratch("claim");
+        let (partial, seg) = (dir.join("seg.mp4.p.!dev"), dir.join("seg.mp4"));
+        fs::write(&partial, b"data").unwrap();
+        let lost = || true;
+        let step = complete(Some(Finish { to: &seg, claim: &lost }), &partial, &partial, 4).await;
+        assert!(matches!(step, Ok(Step::Stopped)));
+        assert!(!partial.exists() && !seg.exists());
+        fs::write(&partial, b"data").unwrap();
+        let won = || false;
+        let step = complete(Some(Finish { to: &seg, claim: &won }), &partial, &partial, 4).await;
+        assert!(matches!(step, Ok(Step::Done(4))));
+        assert!(!partial.exists());
+        assert_eq!(fs::read(&seg).unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn a_won_claim_whose_rename_fails_is_an_error_not_a_stop() {
+        let dir = scratch("claimfail");
+        let target = dir.join("seg.mp4.p");
+        fs::write(&target, b"data").unwrap();
+        let seg = dir.join("absent").join("seg.mp4");
+        let done = Flag::default();
+        let claim = || done.set();
+        let ctx = ctx();
+        let segment = Segment {
+            index: 0,
+            url: String::new(),
+            path: seg.clone(),
+            headers: Vec::new(),
+            proxy: None,
+            ciphers: None,
+        };
+        let client = Client { http: wreq::Client::new(), level: 0, checked: Arc::default() };
+        let stop = Stop { cancel: &ctx.cancel, abort: None, claimed: Some(&done) };
+        let finish = Finish { to: &seg, claim: &claim };
+        let fail = download(&client, &ctx, &segment, &target, None, stop, Some(finish)).await.unwrap_err();
+        assert!(fail.message.contains("seg.mp4"), "{}", fail.message);
+        assert!(done.is_set());
     }
 
     #[tokio::test]

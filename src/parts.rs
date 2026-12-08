@@ -41,7 +41,7 @@ impl Parts {
             if stop.now() {
                 break;
             }
-            if let Err(fail) = download(client, ctx, seg, &self.path, Some(part), stop).await {
+            if let Err(fail) = download(client, ctx, seg, &self.path, Some(part), stop, None).await {
                 return Err(PartFail { first: !self.abort.set(), fail });
             }
         }
@@ -98,7 +98,8 @@ mod tests {
             max_redirects: 10,
             errors: AtomicU32::new(0),
         };
-        let path = crate::tests::scratch("parts").join("file");
+        let dir = crate::tests::scratch("parts");
+        let path = dir.join("file");
         let seg = Segment {
             index: 0,
             url: format!("http://127.0.0.1:{refused}/file"),
