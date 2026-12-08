@@ -8,7 +8,7 @@
 use crate::fetch::{dev_path, download, file_len, header, probe, rename, report, Client, Ctx, Fail, Flag, Stop};
 use crate::parts::{split_ranges, Parts};
 use crate::{emit, Segment, Tuning};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,13 +36,60 @@ struct Tail {
     left: AtomicUsize,
 }
 
+/// The start time of the first racer of each segment, and the started segments that hedge() may race, oldest first.
+/// hedge() drops a claimed segment from the order when it meets it.
+struct Starts {
+    at: Vec<Option<Instant>>,
+    order: BTreeSet<(Instant, usize)>,
+}
+
+impl Starts {
+    fn set(&mut self, i: usize, now: Instant) {
+        if let Some(old) = self.at[i].replace(now) {
+            self.order.remove(&(old, i));
+        }
+        self.order.insert((now, i));
+    }
+
+    /// Up to want segments started more than threshold before now, oldest first, which leave the order. A segment
+    /// that is gone (claimed or hedged) leaves it too; a busy one (tail-boosted) stays in it.
+    fn stragglers(
+        &mut self,
+        now: Instant,
+        threshold: Duration,
+        want: usize,
+        gone: impl Fn(usize) -> bool,
+        busy: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        let mut picked = Vec::new();
+        let mut drop = Vec::new();
+        for &(at, i) in &self.order {
+            if picked.len() == want || now.saturating_duration_since(at) <= threshold {
+                break;
+            }
+            if gone(i) {
+                drop.push((at, i));
+            } else if !busy(i) {
+                picked.push(i);
+                drop.push((at, i));
+            }
+        }
+        for key in &drop {
+            self.order.remove(key);
+        }
+        picked
+    }
+}
+
 pub struct Shared {
     pub ctx: Arc<Ctx>,
     pub groups: Vec<Vec<Client>>,
     pub client_of: Vec<usize>,
     pub segments: Vec<Segment>,
     done: Vec<Flag>,
-    starts: Mutex<Vec<Option<Instant>>>,
+    /// The count of the done flags that are set.
+    claimed: AtomicUsize,
+    starts: Mutex<Starts>,
     durations: Mutex<Vec<f64>>,
     abort: Flag,
     free: Mutex<Vec<usize>>,
@@ -82,8 +129,17 @@ impl Shared {
         &self.groups[self.client_of[i]][slot.index]
     }
 
+    /// Claims segment i for the racer that finished it; true when it was claimed already.
+    fn claim(&self, i: usize) -> bool {
+        let was = self.done[i].set();
+        if !was {
+            self.claimed.fetch_add(1, Ordering::Relaxed);
+        }
+        was
+    }
+
     fn finished(&self, i: usize) {
-        let started = self.starts.lock().unwrap()[i];
+        let started = self.starts.lock().unwrap().at[i];
         if let Some(at) = started {
             self.durations.lock().unwrap().push(at.elapsed().as_secs_f64());
         }
@@ -97,7 +153,7 @@ impl Shared {
         }
         let seg = &self.segments[i];
         if seg.path.exists() {
-            if self.done[i].set() {
+            if self.claim(i) {
                 return End::Done;
             }
             let n = file_len(&seg.path);
@@ -106,12 +162,12 @@ impl Shared {
         }
         let target = racer_path(&seg.path, if hedge { "h" } else { "p" });
         if !hedge {
-            self.starts.lock().unwrap()[i] = Some(Instant::now());
+            self.starts.lock().unwrap().set(i, Instant::now());
         }
         let stop = Stop { cancel: &self.ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.done[i]) };
         match download(self.client(i, &slot), &self.ctx, seg, &target, None, stop).await {
             Ok(Some(n)) => {
-                if self.done[i].set() {
+                if self.claim(i) {
                     let _ = fs::remove_file(&target);
                     return End::Done;
                 }
@@ -156,7 +212,7 @@ impl Shared {
         if !last {
             return End::Done;
         }
-        if self.done[i].set() {
+        if self.claim(i) {
             let _ = fs::remove_file(&parts.path);
             return End::Done;
         }
@@ -183,8 +239,8 @@ impl Shared {
 
 /// tail_boost_engages(): idle workers outnumber the segments that no worker has started.
 pub fn tail_boost_engages(remaining: usize, pending: usize, target: usize) -> bool {
-    let spare = target as i64 - pending as i64;
-    remaining > 0 && spare >= 2 && remaining as i64 <= spare
+    let spare = target.saturating_sub(pending);
+    remaining > 0 && spare >= 2 && remaining <= spare
 }
 
 /// plan_tail_parts(): the ranged parts of a tail segment, none when it is too small or fewer than two workers are idle.
@@ -203,7 +259,7 @@ fn median(values: &[f64]) -> f64 {
     if sorted.len() % 2 == 1 {
         sorted[mid]
     } else {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
+        f64::midpoint(sorted[mid - 1], sorted[mid])
     }
 }
 
@@ -388,14 +444,20 @@ impl Coordinator {
 
     /// submit(): the first count segments not started yet, or with only_skipped only those the tail boost declined.
     fn submit(&mut self, count: usize, only_skipped: bool) {
-        let mut picked = Vec::new();
-        self.remaining.retain(|&i| {
-            let take = picked.len() < count && (!only_skipped || self.skipped.contains(&i));
-            if take {
-                picked.push(i);
-            }
-            !take
-        });
+        let picked: Vec<usize> = if only_skipped {
+            // run() asks for this only once no more segments remain than the target
+            let mut picked = Vec::new();
+            self.remaining.retain(|&i| {
+                let take = picked.len() < count && self.skipped.contains(&i);
+                if take {
+                    picked.push(i);
+                }
+                !take
+            });
+            picked
+        } else {
+            self.remaining.drain(..count.min(self.remaining.len())).collect()
+        };
         for i in picked {
             self.queue(Work::Race(i, false));
         }
@@ -434,7 +496,7 @@ impl Coordinator {
     }
 
     fn claimed(&self) -> usize {
-        self.s.done.iter().filter(|d| d.is_set()).count()
+        self.s.claimed.load(Ordering::Relaxed)
     }
 
     /// maybe_tail_boost(): split the last segments no worker has started into ranged parts for the idle workers.
@@ -474,7 +536,7 @@ impl Coordinator {
                 }
             };
             self.remaining.retain(|&r| r != i);
-            s.starts.lock().unwrap()[i] = Some(Instant::now());
+            s.starts.lock().unwrap().set(i, Instant::now());
             self.boosted.insert(i);
             let runners = parts.count();
             let tail = Arc::new(Tail { parts, left: AtomicUsize::new(runners) });
@@ -504,22 +566,14 @@ impl Coordinator {
         }
         self.last_hedge = Some(Instant::now());
         let threshold = Duration::from_secs_f64((t.hedge_factor * self.median.1).max(t.hedge_min_wait));
-        let mut stuck: Vec<(Instant, usize)> = {
-            let starts = self.s.starts.lock().unwrap();
-            starts
-                .iter()
-                .enumerate()
-                .filter_map(|(i, at)| Some(((*at)?, i)))
-                .filter(|&(at, i)| {
-                    !self.s.done[i].is_set()
-                        && !self.hedged.contains(&i)
-                        && !self.boosted.contains(&i)
-                        && at.elapsed() > threshold
-                })
-                .collect()
-        };
-        stuck.sort();
-        for (_, i) in stuck.into_iter().take(target - self.pending) {
+        let stuck = self.s.starts.lock().unwrap().stragglers(
+            Instant::now(),
+            threshold,
+            target - self.pending,
+            |i| self.s.done[i].is_set() || self.hedged.contains(&i),
+            |i| self.boosted.contains(&i),
+        );
+        for i in stuck {
             self.hedged.insert(i);
             self.queue(Work::Race(i, true));
         }
@@ -605,7 +659,8 @@ pub async fn run(
         client_of,
         segments,
         done: (0..n).map(|_| Flag::default()).collect(),
-        starts: Mutex::new(vec![None; n]),
+        claimed: AtomicUsize::new(0),
+        starts: Mutex::new(Starts { at: vec![None; n], order: BTreeSet::new() }),
         durations: Mutex::new(Vec::new()),
         abort: Flag::default(),
         free: Mutex::new((0..workers).rev().collect()),
@@ -654,6 +709,35 @@ mod tests {
         let parts = plan_tail_parts(&t, 10 << 20, 2);
         assert_eq!(parts, vec![(0, (5 << 20) - 1), (5 << 20, (10 << 20) - 1)]);
         assert_eq!(plan_tail_parts(&t, 8 << 20, 16).len(), 2);
+    }
+
+    #[test]
+    fn a_new_start_replaces_the_old_one_in_the_hedge_order() {
+        let mut starts = Starts { at: vec![None; 3], order: BTreeSet::new() };
+        let t0 = Instant::now();
+        starts.set(2, t0);
+        starts.set(0, t0 + Duration::from_millis(1));
+        starts.set(2, t0 + Duration::from_millis(2));
+        let order: Vec<usize> = starts.order.iter().map(|&(_, i)| i).collect();
+        assert_eq!(order, vec![0, 2]);
+        assert_eq!(starts.at[2], Some(t0 + Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn stragglers_are_the_oldest_past_the_threshold_and_skip_gone_and_busy_ones() {
+        let t0 = Instant::now();
+        let mut starts = Starts { at: vec![None; 6], order: BTreeSet::new() };
+        for i in 0..6 {
+            starts.set(i, t0 + Duration::from_secs(i as u64));
+        }
+        let now = t0 + Duration::from_secs(10);
+        let threshold = Duration::from_secs(6);
+        // 0 to 3 are past it: 0 is claimed, 1 is boosted
+        let picked = starts.stragglers(now, threshold, 9, |i| i == 0, |i| i == 1);
+        assert_eq!(picked, vec![2, 3]);
+        let left: Vec<usize> = starts.order.iter().map(|&(_, i)| i).collect();
+        assert_eq!(left, vec![1, 4, 5]);
+        assert_eq!(starts.stragglers(now + Duration::from_secs(9), threshold, 1, |_| false, |_| false), vec![1]);
     }
 
     #[test]
