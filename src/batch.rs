@@ -6,13 +6,13 @@
 //! its own partial and emits nothing.
 
 use crate::fetch::{
-    dev_path, download, file_len, header, probe, rename, report, split_ranges, Client, Ctx, Fail, Stop,
+    dev_path, download, file_len, header, probe, rename, report, split_ranges, Client, Ctx, Fail, Flag, Stop,
 };
-use crate::{emit, Segment, Tuning, CANCEL};
+use crate::{emit, Segment, Tuning};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -35,7 +35,7 @@ enum End {
 struct Tail {
     path: PathBuf,
     size: u64,
-    abort: AtomicBool,
+    abort: Flag,
     left: AtomicUsize,
 }
 
@@ -44,10 +44,10 @@ pub struct Shared {
     pub groups: Vec<Vec<Client>>,
     pub client_of: Vec<usize>,
     pub segments: Vec<Segment>,
-    done: Vec<AtomicBool>,
+    done: Vec<Flag>,
     starts: Mutex<Vec<Option<Instant>>>,
     durations: Mutex<Vec<f64>>,
-    abort: AtomicBool,
+    abort: Flag,
     free: Mutex<Vec<usize>>,
     tx: mpsc::UnboundedSender<End>,
 }
@@ -78,7 +78,7 @@ impl Shared {
     }
 
     fn halted(&self) -> bool {
-        CANCEL.load(Ordering::Relaxed) || self.abort.load(Ordering::Relaxed)
+        self.ctx.cancel.is_set() || self.abort.is_set()
     }
 
     fn client(&self, i: usize, slot: &Slot) -> &Client {
@@ -100,7 +100,7 @@ impl Shared {
         }
         let seg = &self.segments[i];
         if seg.path.exists() {
-            if self.done[i].swap(true, Ordering::SeqCst) {
+            if self.done[i].set() {
                 return End::Done;
             }
             let n = file_len(&seg.path);
@@ -111,10 +111,10 @@ impl Shared {
         if !hedge {
             self.starts.lock().unwrap()[i] = Some(Instant::now());
         }
-        let stop = Stop { abort: Some(&self.abort), claimed: Some(&self.done[i]) };
+        let stop = Stop { cancel: &self.ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.done[i]) };
         match download(self.client(i, &slot), &self.ctx, seg, &target, None, stop).await {
             Ok(Some(n)) => {
-                if self.done[i].swap(true, Ordering::SeqCst) {
+                if self.done[i].set() {
                     let _ = fs::remove_file(&target);
                     return End::Done;
                 }
@@ -129,7 +129,7 @@ impl Shared {
             }
             Ok(None) => {
                 // the loser of a race: the winner holds the segment, so this partial is never resumed
-                if self.done[i].load(Ordering::SeqCst) {
+                if self.done[i].is_set() {
                     let _ = fs::remove_file(dev_path(&target));
                     let _ = fs::remove_file(&target);
                 }
@@ -143,17 +143,17 @@ impl Shared {
     async fn tail_part(&self, i: usize, tail: &Tail, part: (u64, u64), worker: usize) -> End {
         let slot = self.slot(worker);
         let seg = &self.segments[i];
-        let stop = Stop { abort: Some(&tail.abort), claimed: None };
+        let stop = Stop { cancel: &self.ctx.cancel, abort: Some(&tail.abort), claimed: None };
         let failure = download(self.client(i, &slot), &self.ctx, seg, &tail.path, Some(part), stop).await.err();
         drop(slot);
         if failure.is_some() {
-            tail.abort.store(true, Ordering::SeqCst);
+            tail.abort.set();
         }
         let last = tail.left.fetch_sub(1, Ordering::SeqCst) == 1;
-        if CANCEL.load(Ordering::Relaxed) {
+        if self.ctx.cancel.is_set() {
             return End::Done;
         }
-        if failure.is_some() || tail.abort.load(Ordering::SeqCst) {
+        if failure.is_some() || tail.abort.is_set() {
             if last {
                 let _ = fs::remove_file(&tail.path);
             }
@@ -162,7 +162,7 @@ impl Shared {
         if !last {
             return End::Done;
         }
-        if self.done[i].swap(true, Ordering::SeqCst) {
+        if self.done[i].set() {
             let _ = fs::remove_file(&tail.path);
             return End::Done;
         }
@@ -423,19 +423,19 @@ impl Coordinator {
         if !self.failed {
             report(self.s.segments[i].index, fail);
             self.failed = true;
-            CANCEL.store(true, Ordering::Relaxed);
+            self.s.ctx.cancel.set();
         }
     }
 
     fn claimed(&self) -> usize {
-        self.s.done.iter().filter(|d| d.load(Ordering::SeqCst)).count()
+        self.s.done.iter().filter(|d| d.is_set()).count()
     }
 
     /// maybe_tail_boost(): split the last segments no worker has started into ranged parts for the idle workers.
     async fn tail_boost(&mut self, target: usize) {
         let s = self.s.clone();
         let t = &s.ctx.tuning;
-        if CANCEL.load(Ordering::Relaxed) || !tail_boost_engages(self.remaining.len(), self.pending, target) {
+        if s.ctx.cancel.is_set() || !tail_boost_engages(self.remaining.len(), self.pending, target) {
             return;
         }
         // the finished segments predict the size of the rest: below the minimum every probe would decline
@@ -476,8 +476,7 @@ impl Coordinator {
             self.remaining.retain(|&r| r != i);
             s.starts.lock().unwrap()[i] = Some(Instant::now());
             self.boosted.insert(i);
-            let tail =
-                Arc::new(Tail { path, size, abort: AtomicBool::new(false), left: AtomicUsize::new(parts.len()) });
+            let tail = Arc::new(Tail { path, size, abort: Flag::default(), left: AtomicUsize::new(parts.len()) });
             self.tails.push(tail.clone());
             for part in parts {
                 self.queue(Work::Part(i, tail.clone(), part));
@@ -490,7 +489,7 @@ impl Coordinator {
     fn hedge(&mut self, target: usize) {
         let t = &self.s.ctx.tuning;
         let due = self.last_hedge.is_none_or(|at| at.elapsed() > Duration::from_millis(500));
-        if self.pending >= target || self.s.ctx.grants.is_some() || !due || CANCEL.load(Ordering::Relaxed) {
+        if self.pending >= target || self.s.ctx.grants.is_some() || !due || self.s.ctx.cancel.is_set() {
             return;
         }
         {
@@ -511,7 +510,7 @@ impl Coordinator {
                 .enumerate()
                 .filter_map(|(i, at)| Some(((*at)?, i)))
                 .filter(|&(at, i)| {
-                    !self.s.done[i].load(Ordering::SeqCst)
+                    !self.s.done[i].is_set()
                         && !self.hedged.contains(&i)
                         && !self.boosted.contains(&i)
                         && at.elapsed() > threshold
@@ -540,7 +539,7 @@ impl Coordinator {
             if self.failed {
                 break;
             }
-            if CANCEL.load(Ordering::Relaxed) {
+            if self.s.ctx.cancel.is_set() {
                 self.remaining.clear();
             }
             let mut target = self.workers;
@@ -571,9 +570,9 @@ impl Coordinator {
             }
         }
         // stops the losers and the parts still running; each deletes its own partial
-        self.s.abort.store(true, Ordering::SeqCst);
+        self.s.abort.set();
         for tail in &self.tails {
-            tail.abort.store(true, Ordering::SeqCst);
+            tail.abort.set();
         }
         self.pending -= self.waiting.len();
         self.waiting.clear();
@@ -583,7 +582,7 @@ impl Coordinator {
                 None => break,
             }
         }
-        !self.failed && !CANCEL.load(Ordering::Relaxed)
+        !self.failed && !self.s.ctx.cancel.is_set()
     }
 }
 
@@ -604,10 +603,10 @@ pub async fn run(
         groups,
         client_of,
         segments,
-        done: (0..n).map(|_| AtomicBool::new(false)).collect(),
+        done: (0..n).map(|_| Flag::default()).collect(),
         starts: Mutex::new(vec![None; n]),
         durations: Mutex::new(Vec::new()),
-        abort: AtomicBool::new(false),
+        abort: Flag::default(),
         free: Mutex::new((0..workers).rev().collect()),
         tx,
     });

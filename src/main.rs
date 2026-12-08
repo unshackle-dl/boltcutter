@@ -8,7 +8,7 @@ mod batch;
 mod fetch;
 mod ranges;
 
-use fetch::{dev_path, download, probe, reason, report, split_ranges, Client, Ctx, Fail, Grants, Stop};
+use fetch::{dev_path, download, probe, reason, report, split_ranges, Client, Ctx, Fail, Flag, Grants, Stop};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
@@ -18,13 +18,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-static CANCEL: AtomicBool = AtomicBool::new(false);
-static BYTES: AtomicU64 = AtomicU64::new(0);
+/// Set once a write to stdout fails: the parent is gone, and the rate ticker cancels the job.
+static GONE: AtomicBool = AtomicBool::new(false);
 
 fn emit(v: serde_json::Value) {
     let mut out = std::io::stdout().lock();
     if writeln!(out, "{v}").and_then(|_| out.flush()).is_err() {
-        CANCEL.store(true, Ordering::Relaxed);
+        GONE.store(true, Ordering::Relaxed);
     }
 }
 
@@ -139,6 +139,29 @@ struct Job {
     segments: Vec<Segment>,
 }
 
+/// The longest time a job may give, in seconds: Duration::from_secs_f64 panics on a negative, NaN or huge value.
+const MAX_SECS: f64 = 1e9;
+
+impl Job {
+    /// A one-line error for the first time value outside 0 to MAX_SECS.
+    fn check(&self) -> Result<(), String> {
+        let t = &self.tuning;
+        let times = [
+            ("connect_timeout", Some(t.connect_timeout)),
+            ("read_timeout", Some(t.read_timeout)),
+            ("timeout", self.timeout),
+            ("retry_wait", Some(t.retry_wait)),
+            ("max_backoff", Some(t.max_backoff)),
+            ("hedge_factor", Some(t.hedge_factor)),
+            ("hedge_min_wait", Some(t.hedge_min_wait)),
+        ];
+        match times.into_iter().find(|(_, v)| v.is_some_and(|v| !(0.0..=MAX_SECS).contains(&v))) {
+            Some((name, Some(v))) => Err(format!("bad job: {name} is {v}, not 0 to {MAX_SECS} seconds")),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -164,21 +187,21 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
     emit(serde_json::json!({"ev": "total", "n": size}));
     let next = Arc::new(AtomicUsize::new(0));
     // stops the sibling parts, not the batch: the sequential fallback still runs
-    let abort = Arc::new(AtomicBool::new(false));
+    let abort = Arc::new(Flag::default());
     let tasks: Vec<_> = clients
         .into_iter()
         .take(parts.len())
         .map(|client| {
             let (ctx, seg, parts, next, abort) = (ctx.clone(), seg.clone(), parts.clone(), next.clone(), abort.clone());
             tokio::spawn(async move {
-                let stop = Stop { abort: Some(&abort), claimed: None };
+                let stop = Stop { cancel: &ctx.cancel, abort: Some(&abort), claimed: None };
                 while let Some(&part) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if stop.now() {
                         break;
                     }
                     if let Err(fail) = download(&client, &ctx, &seg, &seg.path, Some(part), stop).await {
                         // only the first failure in time counts, as in dispatch_parts
-                        return if abort.swap(true, Ordering::SeqCst) { Ok(()) } else { Err(fail) };
+                        return if abort.set() { Ok(()) } else { Err(fail) };
                     }
                 }
                 Ok(())
@@ -191,7 +214,7 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
             first.get_or_insert(fail);
         }
     }
-    first.map_or(Ok(!CANCEL.load(Ordering::Relaxed)), Err)
+    first.map_or(Ok(!ctx.cancel.is_set()), Err)
 }
 
 /// The CA bundle and the client certificate of the job, read once for every client.
@@ -301,12 +324,12 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
                         let _ = fs::remove_file(dev_path(&seg.path));
                         emit(serde_json::json!({"ev": "file", "index": seg.index, "written": size}));
                     }
-                    return done || CANCEL.load(Ordering::Relaxed);
+                    return done || ctx.cancel.is_set();
                 }
                 Err(fail) => {
                     let _ = fs::remove_file(&seg.path);
                     let _ = fs::remove_file(dev_path(&seg.path));
-                    if CANCEL.load(Ordering::Relaxed) {
+                    if ctx.cancel.is_set() {
                         return true;
                     }
                     emit(serde_json::json!({
@@ -320,7 +343,7 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
             }
         }
     }
-    match download(&clients[0], &ctx, &seg, &seg.path, None, Stop::default()).await {
+    match download(&clients[0], &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel)).await {
         Ok(Some(n)) => {
             emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
             true
@@ -349,6 +372,7 @@ async fn main() {
         fatal(format!("cannot read the job: {e}"));
     }
     let job: Job = serde_json::from_str(&input).unwrap_or_else(|e| fatal(format!("bad job: {e}")));
+    job.check().unwrap_or_else(|m| fatal(m));
     // one client, so one connection pool, per worker: a shared client puts every worker on one HTTP/2 connection
     let workers = job.workers.max(1);
     let jar = Arc::new(wreq::cookie::Jar::default());
@@ -381,6 +405,8 @@ async fn main() {
     let grants = (job.grant > 0).then(|| Grants::new(job.grant));
     let ctx = Arc::new(Ctx {
         tuning: job.tuning,
+        cancel: Flag::default(),
+        bytes: AtomicU64::new(0),
         segmented: job.segmented,
         headers: job.headers,
         grants,
@@ -400,17 +426,21 @@ async fn main() {
                 grants.give(n);
             }
         }
-        CANCEL.store(true, Ordering::Relaxed);
+        reader.cancel.set();
     });
 
+    let rated = ctx.clone();
     let ticker = tokio::spawn(async move {
         let (mut last_t, mut last_b) = (Instant::now(), 0u64);
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let b = BYTES.load(Ordering::Relaxed);
+            let b = rated.bytes.load(Ordering::Relaxed);
             let dt = last_t.elapsed().as_secs_f64();
             // a tick with no bytes still goes out: the parent checks its cancel on each line
             emit(serde_json::json!({"ev": "rate", "bps": (b - last_b) as f64 / dt}));
+            if GONE.load(Ordering::Relaxed) {
+                rated.cancel.set();
+            }
             (last_t, last_b) = (Instant::now(), b);
         }
     });
@@ -443,6 +473,19 @@ mod tests {
 
     fn job(extra: &str) -> Job {
         serde_json::from_str(&format!(r#"{{"workers":1,"tuning":{TUNING},"segments":[]{extra}}}"#)).unwrap()
+    }
+
+    #[test]
+    fn a_time_value_that_would_panic_is_refused() {
+        assert!(job("").check().is_ok());
+        assert!(job(r#","timeout":null"#).check().is_ok());
+        for (extra, name) in [(r#","timeout":-1"#, "timeout"), (r#","timeout":1e300"#, "timeout")] {
+            let message = job(extra).check().unwrap_err();
+            assert!(message.starts_with(&format!("bad job: {name} is ")), "{message}");
+        }
+        let mut nan = job("");
+        nan.tuning.read_timeout = f64::NAN;
+        assert_eq!(nan.check().unwrap_err(), "bad job: read_timeout is NaN, not 0 to 1000000000 seconds");
     }
 
     #[test]

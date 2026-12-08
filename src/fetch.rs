@@ -3,13 +3,13 @@
 //! and the per-segment proxy.
 
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
-use crate::{emit, Segment, Tuning, BYTES, CANCEL};
+use crate::{emit, Segment, Tuning};
 use futures_util::StreamExt;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wreq::header::HeaderMap;
@@ -254,24 +254,70 @@ pub fn retry_after_secs(value: &str) -> Option<f64> {
     Some(at.duration_since(std::time::SystemTime::now()).map_or(0.0, |d| d.as_secs_f64()))
 }
 
-/// What ends a download early besides the batch cancel: a local abort (the parts of one file, or the end of a batch)
-/// and the claim of a raced segment by its other racer.
-#[derive(Clone, Copy, Default)]
-pub struct Stop<'a> {
-    pub abort: Option<&'a AtomicBool>,
-    pub claimed: Option<&'a AtomicBool>,
+/// A flag that stays set once set and wakes every task that waits for it.
+#[derive(Default)]
+pub struct Flag {
+    on: AtomicBool,
+    changed: tokio::sync::Notify,
 }
 
-impl Stop<'_> {
+impl Flag {
+    /// Sets the flag; true when it was set already.
+    pub fn set(&self) -> bool {
+        let was = self.on.swap(true, Ordering::SeqCst);
+        if !was {
+            self.changed.notify_waiters();
+        }
+        was
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.is_set() {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+/// What ends a download early: the cancel of the job, a local abort (the parts of one file, or the end of a batch)
+/// and the claim of a raced segment by its other racer.
+#[derive(Clone, Copy)]
+pub struct Stop<'a> {
+    pub cancel: &'a Flag,
+    pub abort: Option<&'a Flag>,
+    pub claimed: Option<&'a Flag>,
+}
+
+impl<'a> Stop<'a> {
+    pub fn new(cancel: &'a Flag) -> Self {
+        Stop { cancel, abort: None, claimed: None }
+    }
+
     pub fn now(&self) -> bool {
-        let set = |flag: Option<&AtomicBool>| flag.is_some_and(|f| f.load(Ordering::Relaxed));
-        CANCEL.load(Ordering::Relaxed) || set(self.abort) || set(self.claimed)
+        self.cancel.is_set() || self.abort.is_some_and(Flag::is_set) || self.claimed.is_some_and(Flag::is_set)
     }
 
     /// Resolves once the download must stop.
     pub async fn wait(&self) {
-        while !self.now() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let on = |flag: Option<&'a Flag>| async move {
+            match flag {
+                Some(f) => f.wait().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = self.cancel.wait() => {}
+            _ = on(self.abort) => {}
+            _ = on(self.claimed) => {}
         }
     }
 
@@ -295,6 +341,10 @@ pub struct Client {
 
 pub struct Ctx {
     pub tuning: Tuning,
+    /// Set by the end of stdin, a failed segment of the batch or a lost stdout.
+    pub cancel: Flag,
+    /// The body bytes written in this job, for the rate events.
+    pub bytes: AtomicU64,
     pub segmented: bool,
     pub headers: Vec<(String, String)>,
     pub grants: Option<Grants>,
@@ -738,7 +788,7 @@ pub async fn download(
                     }
                     f.write_all(piece).map_err(|e| Fail::write(e, dest, encoded))?;
                     written += n;
-                    BYTES.fetch_add(n, Ordering::Relaxed);
+                    ctx.bytes.fetch_add(n, Ordering::Relaxed);
                 }
                 let n = chunk.len() as u64;
                 if !ctx.segmented {
@@ -853,7 +903,7 @@ pub fn report(index: usize, fail: &Fail) {
 pub async fn probe(client: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
     let mut hdrs = request_headers(ctx, seg);
     set_header(&mut hdrs, "Range", "bytes=0-0".into());
-    let stop = Stop::default();
+    let stop = Stop::new(&ctx.cancel);
     let resp = tokio::select! {
         r = send(client, ctx, &seg.url, &hdrs) => r.ok()?,
         _ = stop.wait() => return None,
@@ -972,8 +1022,9 @@ mod tests {
         let grants = Arc::new(Grants::new(100));
         let taker = grants.clone();
         let worker = tokio::spawn(async move {
+            let cancel = Flag::default();
             for _ in 0..5 {
-                assert!(taker.take(70, Stop::default()).await);
+                assert!(taker.take(70, Stop::new(&cancel)).await);
             }
         });
         let mut given = 0;
@@ -1086,15 +1137,28 @@ mod tests {
         assert!(fail.message.contains("(os error 32)"), "{}", fail.message);
     }
 
-    #[test]
-    fn a_claim_or_an_abort_stops_a_download() {
-        let (abort, claimed) = (AtomicBool::new(false), AtomicBool::new(false));
-        let stop = Stop { abort: Some(&abort), claimed: Some(&claimed) };
-        assert!(!stop.now());
-        claimed.store(true, Ordering::Relaxed);
-        assert!(stop.now());
-        claimed.store(false, Ordering::Relaxed);
-        abort.store(true, Ordering::Relaxed);
-        assert!(stop.now());
+    #[tokio::test]
+    async fn each_flag_stops_a_download_and_wakes_its_wait() {
+        for which in 0..3 {
+            let flags: [Flag; 3] = Default::default();
+            let stop = Stop { cancel: &flags[0], abort: Some(&flags[1]), claimed: Some(&flags[2]) };
+            assert!(!stop.now());
+            let waiting = stop.wait();
+            tokio::pin!(waiting);
+            assert!(tokio::time::timeout(Duration::from_millis(20), waiting.as_mut()).await.is_err());
+            assert!(!flags[which].set());
+            tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap();
+            assert!(stop.now() && flags[which].set());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nap_ends_at_the_cancel_not_at_its_end() {
+        let cancel = Arc::new(Flag::default());
+        let setter = cancel.clone();
+        tokio::spawn(async move { setter.set() });
+        let started = Instant::now();
+        assert!(Stop::new(&cancel).nap(30.0).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
