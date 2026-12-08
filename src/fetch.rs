@@ -111,16 +111,26 @@ impl Fail {
         matches!(self.status, Some(s) if (400..500).contains(&s) && s != 408 && s != 429)
     }
 
-    pub fn file(e: std::io::Error) -> Self {
+    /// An OSError of one file; the message names it, as Python's does.
+    pub fn file(e: std::io::Error, path: &Path) -> Self {
         let errno = e.raw_os_error();
         // ENOSPC, EDQUOT, EROFS on Linux; ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL on Windows
         let disk = (cfg!(unix) && matches!(errno, Some(28) | Some(122) | Some(30)))
             || (cfg!(windows) && matches!(errno, Some(112) | Some(39)));
         Fail {
-            message: e.to_string(),
+            message: format!("{e}: '{}'", path.display()),
             kind: if disk { "disk" } else { "io" },
             errno: if disk { errno } else { None },
             ..Default::default()
+        }
+    }
+
+    /// A failed write of a body to dest: an encoded body that does not decode is no file error.
+    pub fn write(e: std::io::Error, dest: &Path, encoded: bool) -> Self {
+        if encoded && e.raw_os_error().is_none() {
+            Fail::io(format!("cannot decode the body: {e}"))
+        } else {
+            Fail::file(e, dest)
         }
     }
 
@@ -181,13 +191,15 @@ pub fn codings(value: Option<&str>) -> Vec<String> {
 /// The file writer for a body: the server may encode it even when asked for identity, and download() stores the
 /// decoded bytes, so decode on the way to disk.
 pub fn sink(file: fs::File, codings: &[String]) -> Result<Box<dyn Write + Send>, Fail> {
-    let out = BufWriter::with_capacity(1 << 20, file);
+    let out = BufWriter::with_capacity(256 << 10, file);
     Ok(match codings {
         [] => Box::new(out),
         [c] if c == "gzip" || c == "x-gzip" => Box::new(flate2::write::GzDecoder::new(out)),
         [c] if c == "deflate" => Box::new(flate2::write::ZlibDecoder::new(out)),
         [c] if c == "br" => Box::new(brotli::DecompressorWriter::new(out, 64 * 1024)),
-        [c] if c == "zstd" => Box::new(zstd::stream::write::Decoder::new(out).map_err(Fail::file)?.auto_flush()),
+        [c] if c == "zstd" => {
+            Box::new(zstd::stream::write::Decoder::new(out).map_err(|e| Fail::io(e.to_string()))?.auto_flush())
+        }
         _ => return Err(Fail::io(format!("unsupported Content-Encoding {}", codings.join(", ")))),
     })
 }
@@ -207,6 +219,25 @@ pub fn dev_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".!dev");
     path.with_file_name(name)
+}
+
+/// os.replace() that names both files. Windows refuses a rename while another process (a scanner, an indexer) holds
+/// the file open, with error 5 or 32, so those retry for 630 ms before the rename fails.
+pub async fn rename(from: &Path, to: &Path) -> Result<(), Fail> {
+    let named = |e| {
+        let mut fail = Fail::file(e, from);
+        fail.message.push_str(&format!(" -> '{}'", to.display()));
+        fail
+    };
+    for ms in [10, 20, 40, 80, 160, 320] {
+        match fs::rename(from, to) {
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            r => return r.map_err(named),
+        }
+    }
+    fs::rename(from, to).map_err(named)
 }
 
 pub fn file_len(p: &Path) -> u64 {
@@ -533,7 +564,7 @@ pub async fn download(
     if part.is_none() {
         if !ctx.segmented {
             if let Some(parent) = save.parent() {
-                fs::create_dir_all(parent).map_err(Fail::file)?;
+                fs::create_dir_all(parent).map_err(|e| Fail::file(e, parent))?;
             }
         }
         if save.exists() {
@@ -623,7 +654,7 @@ pub async fn download(
                         emit(serde_json::json!({"ev": "total", "n": resume_offset}));
                         emit(serde_json::json!({"ev": "advance", "n": resume_offset}));
                     }
-                    fs::rename(&tmp, save).map_err(Fail::file)?;
+                    rename(&tmp, save).await?;
                     return Ok(Step::Done(resume_offset));
                 }
                 Verdict::Restart => {
@@ -661,6 +692,7 @@ pub async fn download(
                 }
             }
 
+            let dest = if part.is_some() { save } else { &tmp };
             let file = match part {
                 Some((offset, _)) => OpenOptions::new()
                     .write(true)
@@ -669,7 +701,7 @@ pub async fn download(
                 None if resumed => OpenOptions::new().append(true).create(true).open(&tmp),
                 None => OpenOptions::new().write(true).create(true).truncate(true).open(&tmp),
             }
-            .map_err(Fail::file)?;
+            .map_err(|e| Fail::file(e, dest))?;
             let mut f = sink(file, &codings)?;
             let mut body = resp.bytes_stream();
             let read_timeout = Duration::from_secs_f64(t.read_timeout);
@@ -704,7 +736,7 @@ pub async fn download(
                             break 'read;
                         }
                     }
-                    f.write_all(piece).map_err(Fail::file)?;
+                    f.write_all(piece).map_err(|e| Fail::write(e, dest, encoded))?;
                     written += n;
                     BYTES.fetch_add(n, Ordering::Relaxed);
                 }
@@ -721,13 +753,7 @@ pub async fn download(
             if !ctx.segmented && since > 0 {
                 emit(serde_json::json!({"ev": "advance", "n": since}));
             }
-            f.flush().map_err(|e| {
-                if encoded {
-                    Fail::io(format!("cannot decode the body: {e}"))
-                } else {
-                    Fail::file(e)
-                }
-            })?;
+            f.flush().map_err(|e| Fail::write(e, dest, encoded))?;
             drop(f);
             if let Some(fail) = cut {
                 return Err(fail);
@@ -763,7 +789,7 @@ pub async fn download(
                 return Ok(Step::Again);
             }
             let total_written = if encoded { file_len(&tmp) } else { resume_offset + written };
-            fs::rename(&tmp, save).map_err(Fail::file)?;
+            rename(&tmp, save).await?;
             Ok(Step::Done(total_written))
         }
         .await;
@@ -964,13 +990,19 @@ mod tests {
         assert!(given < 350 + 200, "{given}");
     }
 
-    /// A loopback port that answers a ClientHello with plain HTTP, so a TLS handshake with it fails.
+    /// A loopback port that answers a ClientHello with plain HTTP, so a TLS handshake with it fails. It reads the
+    /// ClientHello first and holds the socket until the client closes it: Windows resets a socket closed with unread
+    /// data, and the client would see a reset instead of the failed handshake.
     fn not_tls() -> u16 {
+        use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
         });
         port
     }
@@ -990,6 +1022,68 @@ mod tests {
         let fail = Fail::send(client.get("https://media.example.invalid/seg").send().await.unwrap_err());
         assert_eq!(fail.kind, "io");
         assert!(fail.message.contains("proxy") && !fail.message.contains("media"), "{}", fail.message);
+    }
+
+    /// A fresh empty folder under the temp folder.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("boltcutter-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_body_that_does_not_decode_is_no_file_error() {
+        let dir = scratch("decode");
+        let dest = dir.join("seg.mp4.!dev");
+        let mut f = sink(fs::File::create(&dest).unwrap(), &["gzip".into()]).map_err(|f| f.message).unwrap();
+        let e = f
+            .write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])
+            .and_then(|_| f.flush())
+            .unwrap_err();
+        let fail = Fail::write(e, &dest, true);
+        assert!(fail.message.starts_with("cannot decode the body: "), "{}", fail.message);
+        assert!(!fail.message.contains("seg.mp4"), "{}", fail.message);
+    }
+
+    #[tokio::test]
+    async fn a_failed_rename_names_both_files() {
+        let dir = std::env::temp_dir().join("boltcutter-absent");
+        let (from, to) = (dir.join("seg.mp4.!dev"), dir.join("seg.mp4"));
+        let fail = rename(&from, &to).await.unwrap_err();
+        assert!(fail.message.ends_with(&format!(": '{}' -> '{}'", from.display(), to.display())), "{}", fail.message);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_rename_waits_for_a_short_lived_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("held");
+        let (from, to) = (dir.join("seg.mp4.!dev"), dir.join("seg.mp4"));
+        fs::write(&from, b"data").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(0).open(&from).unwrap();
+        assert_eq!(fs::rename(&from, &to).unwrap_err().raw_os_error(), Some(32));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        rename(&from, &to).await.map_err(|f| f.message).unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"data");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_rename_gives_up_on_a_handle_that_stays() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("kept");
+        let (from, to) = (dir.join("seg.mp4.!dev"), dir.join("seg.mp4"));
+        fs::write(&from, b"data").unwrap();
+        let _held = OpenOptions::new().read(true).share_mode(0).open(&from).unwrap();
+        let started = Instant::now();
+        let fail = rename(&from, &to).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(fail.message.contains("(os error 32)"), "{}", fail.message);
     }
 
     #[test]

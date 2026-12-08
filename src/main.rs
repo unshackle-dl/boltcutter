@@ -153,10 +153,11 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
     let t = &ctx.tuning;
     let save = &seg.path;
     if let Some(parent) = save.parent() {
-        fs::create_dir_all(parent).map_err(Fail::file)?;
+        fs::create_dir_all(parent).map_err(|e| Fail::file(e, parent))?;
     }
-    fs::write(dev_path(save), b"").map_err(Fail::file)?;
-    fs::File::create(save).and_then(|f| f.set_len(size)).map_err(Fail::file)?;
+    let control = dev_path(save);
+    fs::write(&control, b"").map_err(|e| Fail::file(e, &control))?;
+    fs::File::create(save).and_then(|f| f.set_len(size)).map_err(|e| Fail::file(e, save))?;
     let target =
         t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(clients.len() as u64)));
     let parts = Arc::new(split_ranges(size, None, target));

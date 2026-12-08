@@ -5,7 +5,9 @@
 //! slow segment with a second request. The first racer that finishes claims the segment; the other one stops, deletes
 //! its own partial and emits nothing.
 
-use crate::fetch::{dev_path, download, file_len, header, probe, report, split_ranges, Client, Ctx, Fail, Stop};
+use crate::fetch::{
+    dev_path, download, file_len, header, probe, rename, report, split_ranges, Client, Ctx, Fail, Stop,
+};
 use crate::{emit, Segment, Tuning, CANCEL};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -119,8 +121,8 @@ impl Shared {
                 if !hedge {
                     self.finished(i);
                 }
-                if let Err(e) = fs::rename(&target, &seg.path) {
-                    return End::Failed(i, Fail::file(e));
+                if let Err(fail) = rename(&target, &seg.path).await {
+                    return End::Failed(i, fail);
                 }
                 emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
                 End::Wrote(n)
@@ -165,8 +167,8 @@ impl Shared {
             return End::Done;
         }
         self.finished(i);
-        if let Err(e) = fs::rename(&tail.path, &seg.path) {
-            return End::Failed(i, Fail::file(e));
+        if let Err(fail) = rename(&tail.path, &seg.path).await {
+            return End::Failed(i, fail);
         }
         emit(serde_json::json!({"ev": "file", "index": seg.index, "written": tail.size}));
         End::Wrote(tail.size)
@@ -468,7 +470,7 @@ impl Coordinator {
             };
             let path = racer_path(&seg.path, "tp");
             if let Err(e) = fs::File::create(&path).and_then(|f| f.set_len(size)) {
-                self.fail(i, &Fail::file(e));
+                self.fail(i, &Fail::file(e, &path));
                 return;
             }
             self.remaining.retain(|&r| r != i);
