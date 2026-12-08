@@ -1065,24 +1065,10 @@ pub async fn probe(client: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
     total
 }
 
-/// split_ranges(): [0, size) as inclusive ranges of about target bytes each, at most max_parts of them when given,
-/// with no gap or overlap.
-pub fn split_ranges(size: u64, max_parts: Option<u64>, target: u64) -> Vec<(u64, u64)> {
-    if size == 0 {
-        return Vec::new();
-    }
-    let mut count = size.div_ceil(target.max(1)).max(1);
-    if let Some(max) = max_parts {
-        count = count.min(max).max(1);
-    }
-    let part = size.div_ceil(count);
-    (0..count).map(|i| (i * part, (size - 1).min((i + 1) * part - 1))).filter(|(s, e)| s <= e).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::tuning;
+    use crate::tests::{scratch, tuning};
     use std::sync::Arc;
 
     #[test]
@@ -1142,15 +1128,6 @@ mod tests {
         assert!(wait > 28.0 && wait <= 30.0, "{wait}");
         assert_eq!(retry_after_secs("soon"), None);
         assert_eq!(retry_after_secs("inf"), None);
-    }
-
-    #[test]
-    fn split_ranges_covers_the_file_without_gaps() {
-        assert_eq!(split_ranges(10, None, 4), vec![(0, 3), (4, 7), (8, 9)]);
-        assert_eq!(split_ranges(9, None, 3), vec![(0, 2), (3, 5), (6, 8)]);
-        assert_eq!(split_ranges(5, None, 100), vec![(0, 4)]);
-        assert_eq!(split_ranges(0, None, 4), vec![]);
-        assert_eq!(split_ranges(10, Some(2), 3), vec![(0, 4), (5, 9)]);
     }
 
     #[test]
@@ -1217,14 +1194,6 @@ mod tests {
         let fail = Fail::send(client.get("https://media.example.invalid/seg").send().await.unwrap_err());
         assert_eq!(fail.kind, "io");
         assert!(fail.message.contains("proxy") && !fail.message.contains("media"), "{}", fail.message);
-    }
-
-    /// A fresh empty folder under the temp folder.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("boltcutter-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]

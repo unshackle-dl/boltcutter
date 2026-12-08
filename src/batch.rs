@@ -5,9 +5,8 @@
 //! slow segment with a second request. The first racer that finishes claims the segment; the other one stops, deletes
 //! its own partial and emits nothing.
 
-use crate::fetch::{
-    dev_path, download, file_len, header, probe, rename, report, split_ranges, Client, Ctx, Fail, Flag, Stop,
-};
+use crate::fetch::{dev_path, download, file_len, header, probe, rename, report, Client, Ctx, Fail, Flag, Stop};
+use crate::parts::{split_ranges, Parts};
 use crate::{emit, Segment, Tuning};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -17,10 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// The work of one worker task: a segment, as a hedge or not, or one ranged part of a tail-boosted segment.
+/// The work of one worker task: a segment, as a hedge or not, or a part runner of a tail-boosted segment.
 enum Work {
     Race(usize, bool),
-    Part(usize, Arc<Tail>, (u64, u64)),
+    Part(usize, Arc<Tail>),
 }
 
 /// The end of one worker task: every task sends one.
@@ -31,11 +30,9 @@ enum End {
     PartFailed(usize, Fail),
 }
 
-/// The parts of one tail-boosted segment, in a pre-sized file of their own.
+/// The parts of one tail-boosted segment, in a pre-sized file of their own, and the count of its runners still running.
 struct Tail {
-    path: PathBuf,
-    size: u64,
-    abort: Flag,
+    parts: Parts,
     left: AtomicUsize,
 }
 
@@ -139,39 +136,48 @@ impl Shared {
         }
     }
 
-    /// tail_part_worker(): one part of a tail-boosted segment; the last part to end finishes the segment.
-    async fn tail_part(&self, i: usize, tail: &Tail, part: (u64, u64), worker: usize) -> End {
+    /// tail_part_worker(): one part runner of a tail-boosted segment; the last runner to end finishes the segment.
+    async fn tail_part(&self, i: usize, tail: &Tail, worker: usize) -> End {
         let slot = self.slot(worker);
         let seg = &self.segments[i];
-        let stop = Stop { cancel: &self.ctx.cancel, abort: Some(&tail.abort), claimed: None };
-        let failure = download(self.client(i, &slot), &self.ctx, seg, &tail.path, Some(part), stop).await.err();
+        let failure = tail.parts.run(self.client(i, &slot), &self.ctx, seg).await.err();
         drop(slot);
-        if failure.is_some() {
-            tail.abort.set();
-        }
         let last = tail.left.fetch_sub(1, Ordering::SeqCst) == 1;
+        let parts = &tail.parts;
         if self.ctx.cancel.is_set() {
             return End::Done;
         }
-        if failure.is_some() || tail.abort.is_set() {
+        if failure.is_some() || parts.abort.is_set() {
             if last {
-                let _ = fs::remove_file(&tail.path);
+                let _ = fs::remove_file(&parts.path);
             }
-            return failure.map_or(End::Done, |fail| End::PartFailed(i, fail));
+            return failure.map_or(End::Done, |f| End::PartFailed(i, f.fail));
         }
         if !last {
             return End::Done;
         }
         if self.done[i].set() {
-            let _ = fs::remove_file(&tail.path);
+            let _ = fs::remove_file(&parts.path);
             return End::Done;
         }
         self.finished(i);
-        if let Err(fail) = rename(&tail.path, &seg.path).await {
+        if let Err(fail) = rename(&parts.path, &seg.path).await {
             return End::Failed(i, fail);
         }
-        emit(serde_json::json!({"ev": "file", "index": seg.index, "written": tail.size}));
-        End::Wrote(tail.size)
+        emit(serde_json::json!({"ev": "file", "index": seg.index, "written": parts.size}));
+        End::Wrote(parts.size)
+    }
+
+    /// The probe of the tail boost: the size and the ranged parts of segment i, or None when it stays one download.
+    async fn tail_plan(&self, i: usize, spare: usize) -> Option<(u64, Vec<(u64, u64)>)> {
+        let seg = &self.segments[i];
+        // a byte-range slice item: a part would overwrite its Range
+        if seg.path.exists() || header(&seg.headers, "range").is_some() {
+            return None;
+        }
+        let size = probe(&self.groups[self.client_of[i]][0], &self.ctx, seg).await?;
+        let parts = plan_tail_parts(&self.ctx.tuning, size, spare);
+        (!parts.is_empty()).then_some((size, parts))
     }
 }
 
@@ -373,7 +379,7 @@ impl Coordinator {
             tokio::spawn(async move {
                 let end = match work {
                     Work::Race(i, hedge) => s.race(i, hedge, worker).await,
-                    Work::Part(i, tail, part) => s.tail_part(i, &tail, part, worker).await,
+                    Work::Part(i, tail) => s.tail_part(i, &tail, worker).await,
                 };
                 let _ = s.tx.send(end);
             });
@@ -456,30 +462,25 @@ impl Coordinator {
             if self.boosted.contains(&i) || self.skipped.contains(&i) {
                 continue;
             }
-            let seg = &s.segments[i];
-            // a byte-range slice item: a part would overwrite its Range
-            if seg.path.exists() || header(&seg.headers, "range").is_some() {
-                self.skipped.insert(i);
-                continue;
-            }
-            let size = probe(&s.groups[s.client_of[i]][0], &s.ctx, seg).await;
-            let parts = size.map_or_else(Vec::new, |n| plan_tail_parts(t, n, spare));
-            let Some(size) = size.filter(|_| !parts.is_empty()) else {
+            let Some((size, ranges)) = s.tail_plan(i, spare).await else {
                 self.skipped.insert(i);
                 continue;
             };
-            let path = racer_path(&seg.path, "tp");
-            if let Err(e) = fs::File::create(&path).and_then(|f| f.set_len(size)) {
-                self.fail(i, &Fail::file(e, &path));
-                return;
-            }
+            let parts = match Parts::create(racer_path(&s.segments[i].path, "tp"), size, ranges) {
+                Ok(parts) => parts,
+                Err(fail) => {
+                    self.fail(i, &fail);
+                    return;
+                }
+            };
             self.remaining.retain(|&r| r != i);
             s.starts.lock().unwrap()[i] = Some(Instant::now());
             self.boosted.insert(i);
-            let tail = Arc::new(Tail { path, size, abort: Flag::default(), left: AtomicUsize::new(parts.len()) });
+            let runners = parts.count();
+            let tail = Arc::new(Tail { parts, left: AtomicUsize::new(runners) });
             self.tails.push(tail.clone());
-            for part in parts {
-                self.queue(Work::Part(i, tail.clone(), part));
+            for _ in 0..runners {
+                self.queue(Work::Part(i, tail.clone()));
             }
             boosted += 1;
         }
@@ -572,7 +573,7 @@ impl Coordinator {
         // stops the losers and the parts still running; each deletes its own partial
         self.s.abort.set();
         for tail in &self.tails {
-            tail.abort.set();
+            tail.parts.abort.set();
         }
         self.pending -= self.waiting.len();
         self.waiting.clear();

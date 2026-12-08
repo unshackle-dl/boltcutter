@@ -8,15 +8,17 @@
 
 mod batch;
 mod fetch;
+mod parts;
 mod ranges;
 
-use fetch::{dev_path, download, probe, reason, report, split_ranges, Client, Ctx, Fail, Flag, Grants, Stop};
+use fetch::{dev_path, download, probe, reason, report, Client, Ctx, Fail, Flag, Grants, Stop};
+use parts::{split_ranges, PartFail, Parts};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -209,38 +211,29 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
     }
     let control = dev_path(save);
     fs::write(&control, b"").map_err(|e| Fail::file(e, &control))?;
-    fs::File::create(save).and_then(|f| f.set_len(size)).map_err(|e| Fail::file(e, save))?;
     let target =
         t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(clients.len() as u64)));
-    let parts = Arc::new(split_ranges(size, None, target));
+    let parts = Arc::new(Parts::create(save.clone(), size, split_ranges(size, None, target))?);
     emit(serde_json::json!({"ev": "total", "n": size}));
-    let next = Arc::new(AtomicUsize::new(0));
-    // stops the sibling parts, not the batch: the sequential fallback still runs
-    let abort = Arc::new(Flag::default());
     let tasks: Vec<_> = clients
         .into_iter()
-        .take(parts.len())
+        .take(parts.count())
         .map(|client| {
-            let (ctx, seg, parts, next, abort) = (ctx.clone(), seg.clone(), parts.clone(), next.clone(), abort.clone());
-            tokio::spawn(async move {
-                let stop = Stop { cancel: &ctx.cancel, abort: Some(&abort), claimed: None };
-                while let Some(&part) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if stop.now() {
-                        break;
-                    }
-                    if let Err(fail) = download(&client, &ctx, &seg, &seg.path, Some(part), stop).await {
-                        // only the first failure in time counts, as in dispatch_parts
-                        return if abort.set() { Ok(()) } else { Err(fail) };
-                    }
-                }
-                Ok(())
-            })
+            let (ctx, seg, parts) = (ctx.clone(), seg.clone(), parts.clone());
+            tokio::spawn(async move { parts.run(&client, &ctx, &seg).await })
         })
         .collect();
     let mut first = None;
     for task in tasks {
-        if let Err(fail) = task.await.unwrap_or_else(|e| Err(Fail::io(e.to_string()))) {
-            first.get_or_insert(fail);
+        match task.await {
+            // only the first failure in time counts, as in dispatch_parts
+            Ok(Err(PartFail { fail, first: true })) => {
+                first.get_or_insert(fail);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                first.get_or_insert(Fail::io(e.to_string()));
+            }
         }
     }
     first.map_or(Ok(!ctx.cancel.is_set()), Err)
@@ -543,6 +536,14 @@ mod tests {
 
     pub fn tuning() -> Tuning {
         serde_json::from_str(TUNING).unwrap()
+    }
+
+    /// A fresh empty folder under the temp folder.
+    pub fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("boltcutter-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     fn job(extra: &str) -> Job {
