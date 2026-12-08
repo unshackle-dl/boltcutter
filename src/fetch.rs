@@ -49,12 +49,13 @@ impl Budget {
         self.outages = 0;
     }
 
-    /// Returns the action, the limit and the try number the retry wait is computed from.
+    /// progress is the bytes the failed try added, None when it lost some. Returns the action, the limit and the try
+    /// number the retry wait is computed from.
     pub fn on_failure(
         &mut self,
         t: &Tuning,
         outage: bool,
-        progress: i64,
+        progress: Option<u64>,
         item_range: bool,
         stop: bool,
     ) -> (Action, u32, u32) {
@@ -67,7 +68,7 @@ impl Budget {
             return (Action::GiveUp, limit, 0);
         }
         let mut action = Action::Retry;
-        if progress >= t.min_resume_progress as i64 && self.resumes < t.max_resumes {
+        if progress.is_some_and(|p| p >= t.min_resume_progress) && self.resumes < t.max_resumes {
             action = Action::Resume;
             self.resumes += 1;
             self.attempts = 0;
@@ -115,8 +116,8 @@ impl Fail {
     pub fn file(e: std::io::Error, path: &Path) -> Self {
         let errno = e.raw_os_error();
         // ENOSPC, EDQUOT, EROFS on Linux; ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL on Windows
-        let disk = (cfg!(unix) && matches!(errno, Some(28) | Some(122) | Some(30)))
-            || (cfg!(windows) && matches!(errno, Some(112) | Some(39)));
+        let disk =
+            (cfg!(unix) && matches!(errno, Some(28 | 122 | 30))) || (cfg!(windows) && matches!(errno, Some(112 | 39)));
         Fail {
             message: format!("{e}: '{}'", path.display()),
             kind: if disk { "disk" } else { "io" },
@@ -209,7 +210,7 @@ pub fn retry_delay(t: &Tuning, fail: &Fail, tries: u32) -> f64 {
     if let Some(wait) = fail.retry_after {
         return wait.clamp(0.0, t.max_backoff);
     }
-    let backoff = t.retry_wait * 2f64.powi(tries as i32 - 1);
+    let backoff = t.retry_wait * 2f64.powi(i32::try_from(tries).unwrap_or(i32::MAX) - 1);
     let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
     let jitter = (random % 1_000_000) as f64 / 1e6 * backoff * 0.1;
     (backoff + jitter).min(t.max_backoff)
@@ -241,7 +242,7 @@ pub async fn rename(from: &Path, to: &Path) -> Result<(), Fail> {
 }
 
 pub fn file_len(p: &Path) -> u64 {
-    fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    fs::metadata(p).map_or(0, |m| m.len())
 }
 
 /// Retry-After as delay-seconds or an HTTP-date (RFC 9110 10.2.3), in seconds from now.
@@ -315,20 +316,23 @@ impl<'a> Stop<'a> {
             }
         };
         tokio::select! {
-            _ = self.cancel.wait() => {}
-            _ = on(self.abort) => {}
-            _ = on(self.claimed) => {}
+            () = self.cancel.wait() => {}
+            () = on(self.abort) => {}
+            () = on(self.claimed) => {}
         }
     }
 
     /// Sleep that a stop cuts short; true when stopped.
     pub async fn nap(&self, secs: f64) -> bool {
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs_f64(secs.max(0.0))) => self.now(),
-            _ = self.wait() => true,
+            () = tokio::time::sleep(Duration::from_secs_f64(secs.max(0.0))) => self.now(),
+            () = self.wait() => true,
         }
     }
 }
+
+/// A leaf certificate as DER and the verdict of weak_key() on its chain.
+pub type Checked = Option<(Vec<u8>, Option<String>)>;
 
 /// The client of one worker, and the OpenSSL security level that Python would hold the server certificates to.
 #[derive(Clone)]
@@ -336,7 +340,7 @@ pub struct Client {
     pub http: wreq::Client,
     pub level: u8,
     /// The last leaf certificate weak_key() checked, and its verdict: a pooled connection repeats it on each response.
-    pub checked: Arc<Mutex<Option<(Vec<u8>, Option<String>)>>>,
+    pub checked: Arc<Mutex<Checked>>,
 }
 
 pub struct Ctx {
@@ -401,8 +405,8 @@ impl Grants {
                 emit(serde_json::json!({"ev": "want", "n": self.size.max(n)}));
             }
             tokio::select! {
-                _ = ready => {}
-                _ = stop.wait() => return false,
+                () = ready => {}
+                () = stop.wait() => return false,
             }
         }
     }
@@ -596,6 +600,384 @@ fn strip_auth(old: &url::Url, new: &url::Url) -> bool {
     old.scheme() != new.scheme() || old.port() != new.port()
 }
 
+/// The headers of a response that download() acts on.
+struct Head {
+    status: wreq::StatusCode,
+    content_range: Option<String>,
+    codings: Vec<String>,
+    retry_after: Option<f64>,
+    /// Content-Length, 0 when absent or when the body is encoded.
+    length: u64,
+}
+
+impl Head {
+    fn read(resp: &wreq::Response) -> Self {
+        let get = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok());
+        let codings = codings(get("content-encoding"));
+        let length = if codings.is_empty() { resp.content_length().unwrap_or(0) } else { 0 };
+        Head {
+            status: resp.status(),
+            content_range: get("content-range").map(str::to_owned),
+            codings,
+            retry_after: get("retry-after").and_then(retry_after_secs),
+            length,
+        }
+    }
+
+    fn encoded(&self) -> bool {
+        !self.codings.is_empty()
+    }
+
+    /// The failure of an error status.
+    fn failure(&self) -> Fail {
+        let canonical = self.status.canonical_reason().unwrap_or("");
+        Fail {
+            message: format!("{} {canonical}", self.status.as_u16()).trim().to_string(),
+            kind: "status",
+            status: Some(self.status.as_u16()),
+            retry_after: self.retry_after,
+            ..Default::default()
+        }
+    }
+}
+
+/// Where a whole file starts: at the end of its partial, or done when it is there with no partial beside it.
+enum Start {
+    At(u64),
+    Done(u64),
+}
+
+/// The resume decision of download() for a whole file: a file beside its partial starts over, a partial resumes.
+fn start(ctx: &Ctx, save: &Path, tmp: &Path) -> Result<Start, Fail> {
+    if !ctx.segmented {
+        if let Some(parent) = save.parent() {
+            fs::create_dir_all(parent).map_err(|e| Fail::file(e, parent))?;
+        }
+    }
+    if save.exists() {
+        if !tmp.exists() {
+            return Ok(Start::Done(file_len(save)));
+        }
+        let _ = fs::remove_file(tmp);
+        let _ = fs::remove_file(save);
+        return Ok(Start::At(0));
+    }
+    Ok(Start::At(file_len(tmp)))
+}
+
+/// The state that the tries of one download() share.
+struct Transfer<'a> {
+    client: &'a Client,
+    ctx: &'a Ctx,
+    seg: &'a Segment,
+    save: &'a Path,
+    /// The .!dev partial of a whole file; a part writes into save itself.
+    tmp: PathBuf,
+    part: Option<(u64, u64)>,
+    stop: Stop<'a>,
+    headers: Vec<(String, String)>,
+    item_range: bool,
+    budget: Budget,
+    started: Instant,
+    known_total: Option<u64>,
+    /// The total and advance events of a whole file went out.
+    seeded: bool,
+    /// The bytes of this try, or of the whole part for a part.
+    written: u64,
+    resume_offset: u64,
+    /// The bytes on disk before this try's body; the progress of a failed try is counted from here.
+    secured: u64,
+}
+
+impl Transfer<'_> {
+    fn mode(&self) -> Mode {
+        match self.part {
+            Some((offset, end)) => Mode::Part(offset, end),
+            None if self.item_range => Mode::Item,
+            None => Mode::Resume,
+        }
+    }
+
+    /// The bytes on disk that count as progress: of the part, or of the partial.
+    fn kept(&self) -> u64 {
+        if self.part.is_some() {
+            self.written
+        } else {
+            self.resume_offset
+        }
+    }
+
+    fn dest(&self) -> &Path {
+        if self.part.is_some() {
+            self.save
+        } else {
+            &self.tmp
+        }
+    }
+
+    /// The Range of the next request, with the last byte it asks for when it is a part: the rest of the part or of the
+    /// partial, cut to the request limit of the budget.
+    fn range(&self) -> (Option<String>, Option<u64>) {
+        if let Some((offset, end)) = self.part {
+            let start = offset + self.written;
+            let last = match self.budget.request_limit {
+                Some(lim) if end - start + 1 > lim => start + lim - 1,
+                _ => end,
+            };
+            return (Some(format!("bytes={start}-{last}")), Some(last));
+        }
+        let from = self.resume_offset;
+        if from == 0 || self.item_range {
+            return (None, None);
+        }
+        let value = match (self.budget.request_limit, self.known_total) {
+            (Some(lim), Some(tot)) if tot - from > lim => format!("bytes={from}-{}", from + lim - 1),
+            _ => format!("bytes={from}-"),
+        };
+        (Some(value), None)
+    }
+
+    /// One request and its body.
+    async fn attempt(&mut self) -> Result<Step, Fail> {
+        if self.part.is_none() {
+            self.written = 0;
+        }
+        self.secured = self.kept();
+        let resume_start = self.resume_offset;
+        let (range, chunk_end) = self.range();
+        let mut headers = self.headers.clone();
+        if let Some(value) = range {
+            set_header(&mut headers, "Range", value);
+        }
+        let range_value = header(&headers, "range");
+        let resp = tokio::select! {
+            r = send(self.client, self.ctx, &self.seg.url, &headers) => r?,
+            () = self.stop.wait() => return Ok(Step::Stopped),
+        };
+        let head = Head::read(&resp);
+        let status = head.status.as_u16();
+        let ans = range_answer(
+            self.mode(),
+            range_value,
+            status,
+            head.content_range.as_deref(),
+            head.length,
+            head.encoded(),
+            self.known_total,
+        );
+        self.known_total = ans.total;
+        match ans.verdict {
+            Verdict::Finished => {
+                drop(resp);
+                return self.finished().await;
+            }
+            Verdict::Restart => {
+                let _ = fs::remove_file(&self.tmp);
+                return Err(Fail::io(ans.reason));
+            }
+            _ => {}
+        }
+        if status >= 400 {
+            return Err(head.failure());
+        }
+        if ans.verdict == Verdict::Reject {
+            return Err(Fail::io(ans.reason));
+        }
+        let resumed = ans.verdict == Verdict::Append;
+        if self.part.is_none() && !resumed {
+            self.resume_offset = 0;
+        }
+        self.secured = self.kept();
+        self.seed(resumed, ans.length);
+        let mut f = sink(self.open(resumed)?, &head.codings)?;
+        let encoded = head.encoded();
+        let cut = self.write_body(resp, f.as_mut(), encoded).await?;
+        f.flush().map_err(|e| Fail::write(e, self.dest(), encoded))?;
+        drop(f);
+        if let Some(fail) = cut {
+            return Err(fail);
+        }
+        self.settle(&head, ans.length, chunk_end, resume_start).await
+    }
+
+    /// A resume that finds the partial complete already.
+    async fn finished(&mut self) -> Result<Step, Fail> {
+        if !self.ctx.segmented && !self.seeded {
+            self.seeded = true;
+            emit(serde_json::json!({"ev": "total", "n": self.resume_offset}));
+            emit(serde_json::json!({"ev": "advance", "n": self.resume_offset}));
+        }
+        rename(&self.tmp, self.save).await?;
+        Ok(Step::Done(self.resume_offset))
+    }
+
+    /// The first total event of a whole file outside a batch, and the advance of the bytes a resume keeps.
+    fn seed(&mut self, resumed: bool, content_length: u64) {
+        if self.ctx.segmented || self.part.is_some() || self.seeded {
+            return;
+        }
+        self.seeded = true;
+        let total_size =
+            if resumed && content_length > 0 { self.resume_offset + content_length } else { content_length };
+        emit(serde_json::json!({"ev": "total", "n": if total_size > 0 { Some(total_size) } else { None }}));
+        if resumed && self.resume_offset > 0 {
+            emit(serde_json::json!({"ev": "advance", "n": self.resume_offset}));
+        }
+    }
+
+    /// The file the body goes to: the part's offset in the pre-sized file, the end of a resumed partial, or a new one.
+    fn open(&self, resumed: bool) -> Result<fs::File, Fail> {
+        match self.part {
+            Some((offset, _)) => OpenOptions::new()
+                .write(true)
+                .open(self.save)
+                .and_then(|mut f| f.seek(SeekFrom::Start(offset + self.written)).map(|_| f)),
+            None if resumed => OpenOptions::new().append(true).create(true).open(&self.tmp),
+            None => OpenOptions::new().write(true).create(true).truncate(true).open(&self.tmp),
+        }
+        .map_err(|e| Fail::file(e, self.dest()))
+    }
+
+    /// The write loop: the body into f, one grant at a time in a speed-limited batch, with the advance events of a
+    /// whole file. Gives the failure that cut the body short; a stop ends it with none.
+    async fn write_body(
+        &mut self,
+        resp: wreq::Response,
+        f: &mut (dyn Write + Send),
+        encoded: bool,
+    ) -> Result<Option<Fail>, Fail> {
+        let (ctx, stop) = (self.ctx, self.stop);
+        let t = &ctx.tuning;
+        let mut body = resp.bytes_stream();
+        let read_timeout = Duration::from_secs_f64(t.read_timeout);
+        let slice = ctx.grants.as_ref().map_or(usize::MAX, |g| usize::try_from(g.size).unwrap_or(usize::MAX)).max(1);
+        let mut last = Instant::now();
+        let mut since = 0u64;
+        let mut cut = None;
+        let stopped = stop.wait();
+        tokio::pin!(stopped);
+        // timed here, not by the client: a worker that waits for a grant does not poll the body
+        'read: loop {
+            let next = tokio::select! {
+                c = tokio::time::timeout(read_timeout, body.next()) => c,
+                () = &mut stopped => break,
+            };
+            let chunk = match next {
+                Ok(Some(Ok(c))) => c,
+                Ok(None) => break,
+                Ok(Some(Err(e))) => {
+                    cut = Some(Fail::io(reason(&e)));
+                    break;
+                }
+                Err(_) => {
+                    cut = Some(Fail::io("operation timed out"));
+                    break;
+                }
+            };
+            for piece in chunk.chunks(slice) {
+                let n = piece.len() as u64;
+                if let Some(grants) = &ctx.grants {
+                    if !grants.take(n, stop).await {
+                        break 'read;
+                    }
+                }
+                f.write_all(piece).map_err(|e| Fail::write(e, self.dest(), encoded))?;
+                self.written += n;
+                ctx.bytes.fetch_add(n, Ordering::Relaxed);
+            }
+            if !ctx.segmented {
+                since += chunk.len() as u64;
+                if last.elapsed().as_secs_f64() > t.progress_window {
+                    emit(serde_json::json!({"ev": "advance", "n": since}));
+                    since = 0;
+                    last = Instant::now();
+                }
+            }
+        }
+        if !ctx.segmented && since > 0 {
+            emit(serde_json::json!({"ev": "advance", "n": since}));
+        }
+        Ok(cut)
+    }
+
+    /// The verdict on a body that ended: done, continued by a new request, or a failure.
+    async fn settle(
+        &mut self,
+        head: &Head,
+        content_length: u64,
+        chunk_end: Option<u64>,
+        resume_start: u64,
+    ) -> Result<Step, Fail> {
+        let written = self.written;
+        let status = head.status.as_u16();
+        if self.stop.now() && (content_length == 0 || written < content_length) {
+            return Ok(Step::Stopped);
+        }
+        if let (Some((offset, end)), Some(last)) = (self.part, chunk_end) {
+            let expected = end - offset + 1;
+            if written < last - offset + 1 {
+                return Err(Fail::io(format!("Failed to read part {offset}-{end}: got {written}/{expected}")));
+            }
+            if written < expected {
+                // the sub-range arrived whole, so the rest of the part is a new request, not a retry
+                self.budget.refresh();
+                return Ok(Step::Again);
+            }
+            return Ok(Step::Done(written));
+        }
+        if content_length > 0 && written < content_length {
+            return Err(Fail::io(format!("Failed to read {content_length} bytes from the track URI.")));
+        }
+        let incomplete = match self.known_total {
+            Some(tot) => self.resume_offset + written < tot,
+            None => written == 0 || (status == 206 && !self.item_range),
+        };
+        if incomplete {
+            if self.resume_offset + written <= resume_start {
+                return Err(Fail::io(format!("range from byte {resume_start} returned no bytes past it")));
+            }
+            self.resume_offset += written;
+            self.budget.on_progress(self.resume_offset);
+            return Ok(Step::Again);
+        }
+        let total_written = if head.encoded() { file_len(&self.tmp) } else { self.resume_offset + written };
+        rename(&self.tmp, self.save).await?;
+        Ok(Step::Done(total_written))
+    }
+
+    /// The retry decision after a failed try: the wait before the next one, or the failure with its give-up note.
+    fn retry(&mut self, mut fail: Fail) -> Result<f64, Fail> {
+        let t = &self.ctx.tuning;
+        let disk = fail.kind == "disk";
+        if self.part.is_none() && !disk {
+            self.resume_offset = file_len(&self.tmp);
+        }
+        let progress = if self.item_range && self.part.is_none() { 0 } else { self.kept() };
+        let gain = progress.checked_sub(self.secured);
+        let (action, limit, tries) = self.budget.on_failure(t, fail.outage(), gain, self.item_range, disk);
+        if action == Action::GiveUp {
+            fail.note = Some(format!(
+                "gave up after {} failed attempts over {:.0}s",
+                self.budget.failures,
+                self.started.elapsed().as_secs_f64()
+            ));
+            return Err(fail);
+        }
+        if action == Action::Retry {
+            // on_retry: only a failure with no progress counts against the adaptive worker count
+            self.ctx.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        let delay = retry_delay(t, &fail, tries);
+        emit(serde_json::json!({
+            "ev": "retry", "index": self.seg.index, "file": self.save.file_name().map(|n| n.to_string_lossy()),
+            "action": if action == Action::Resume { "resume" } else { "retry" }, "kind": fail.kind,
+            "status": fail.status, "message": fail.message, "tries": tries, "limit": limit, "delay": delay,
+            "failures": self.budget.failures, "resumes": self.budget.resumes,
+        }));
+        Ok(delay)
+    }
+}
+
 /// download(): the file at save, or with part the inclusive (offset, end) of a ranged part written at its offset in
 /// the pre-sized save path, with only advance events. Some(bytes) once it is complete, None when stop ends it first.
 pub async fn download(
@@ -606,245 +988,38 @@ pub async fn download(
     part: Option<(u64, u64)>,
     stop: Stop<'_>,
 ) -> Result<Option<u64>, Fail> {
-    let t = &ctx.tuning;
     let tmp = dev_path(save);
-    let base_headers = request_headers(ctx, seg);
-
-    let mut resume_offset = 0u64;
-    if part.is_none() {
-        if !ctx.segmented {
-            if let Some(parent) = save.parent() {
-                fs::create_dir_all(parent).map_err(|e| Fail::file(e, parent))?;
-            }
-        }
-        if save.exists() {
-            if tmp.exists() {
-                let _ = fs::remove_file(&tmp);
-                let _ = fs::remove_file(save);
-            } else {
-                return Ok(Some(file_len(save)));
-            }
-        } else if tmp.exists() {
-            resume_offset = file_len(&tmp);
-        }
-    }
-
-    let item_range = header(&base_headers, "range").is_some();
-    let mode = match part {
-        Some((offset, end)) => Mode::Part(offset, end),
-        None if item_range => Mode::Item,
-        None => Mode::Resume,
+    let resume_offset = match part {
+        Some(_) => 0,
+        None => match start(ctx, save, &tmp)? {
+            Start::Done(n) => return Ok(Some(n)),
+            Start::At(n) => n,
+        },
     };
-    let mut budget = Budget::new();
-    let started = Instant::now();
-    let mut known_total: Option<u64> = None;
-    let mut seeded = false;
-    let mut written = 0u64;
-
+    let headers = request_headers(ctx, seg);
+    let mut transfer = Transfer {
+        client,
+        ctx,
+        seg,
+        save,
+        tmp,
+        part,
+        stop,
+        item_range: header(&headers, "range").is_some(),
+        headers,
+        budget: Budget::new(),
+        started: Instant::now(),
+        known_total: None,
+        seeded: false,
+        written: 0,
+        resume_offset,
+        secured: 0,
+    };
     loop {
         if stop.now() {
             return Ok(None);
         }
-        if part.is_none() {
-            written = 0;
-        }
-        let mut secured = if part.is_some() { written } else { resume_offset };
-        let resume_start = resume_offset;
-
-        let step: Result<Step, Fail> = async {
-            let mut hdrs = base_headers.clone();
-            let mut chunk_end = None;
-            if let Some((offset, end)) = part {
-                let start = offset + written;
-                let last = match budget.request_limit {
-                    Some(lim) if end - start + 1 > lim => start + lim - 1,
-                    _ => end,
-                };
-                chunk_end = Some(last);
-                set_header(&mut hdrs, "Range", format!("bytes={start}-{last}"));
-            } else if resume_offset > 0 && !item_range {
-                let bounded = match (budget.request_limit, known_total) {
-                    (Some(lim), Some(tot)) if tot - resume_offset > lim => Some(resume_offset + lim - 1),
-                    _ => None,
-                };
-                let value = match bounded {
-                    Some(end) => format!("bytes={resume_offset}-{end}"),
-                    None => format!("bytes={resume_offset}-"),
-                };
-                set_header(&mut hdrs, "Range", value);
-            }
-            let range_value = header(&hdrs, "range").map(str::to_owned);
-            let resp = tokio::select! {
-                r = send(client, ctx, &seg.url, &hdrs) => r?,
-                _ = stop.wait() => return Ok(Step::Stopped),
-            };
-            let status = resp.status().as_u16();
-            let h = resp.headers();
-            let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
-            let content_range = get("content-range");
-            let codings = codings(get("content-encoding").as_deref());
-            let encoded = !codings.is_empty();
-            let retry_after = get("retry-after").as_deref().and_then(retry_after_secs);
-            let length = if encoded { 0 } else { resp.content_length().unwrap_or(0) };
-            let ans = range_answer(
-                mode,
-                range_value.as_deref(),
-                status,
-                content_range.as_deref(),
-                length,
-                encoded,
-                known_total,
-            );
-            known_total = ans.total;
-            match ans.verdict {
-                Verdict::Finished => {
-                    drop(resp);
-                    if !ctx.segmented && !seeded {
-                        seeded = true;
-                        emit(serde_json::json!({"ev": "total", "n": resume_offset}));
-                        emit(serde_json::json!({"ev": "advance", "n": resume_offset}));
-                    }
-                    rename(&tmp, save).await?;
-                    return Ok(Step::Done(resume_offset));
-                }
-                Verdict::Restart => {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(Fail::io(ans.reason));
-                }
-                _ => {}
-            }
-            if status >= 400 {
-                let canonical = resp.status().canonical_reason().unwrap_or("");
-                return Err(Fail {
-                    message: format!("{status} {canonical}").trim().to_string(),
-                    kind: "status",
-                    status: Some(status),
-                    retry_after,
-                    ..Default::default()
-                });
-            }
-            if ans.verdict == Verdict::Reject {
-                return Err(Fail::io(ans.reason));
-            }
-            let resumed = ans.verdict == Verdict::Append;
-            if part.is_none() && !resumed {
-                resume_offset = 0;
-            }
-            let content_length = ans.length;
-            secured = if part.is_some() { written } else { resume_offset };
-            if !ctx.segmented && part.is_none() && !seeded {
-                seeded = true;
-                let total_size =
-                    if resumed && content_length > 0 { resume_offset + content_length } else { content_length };
-                emit(serde_json::json!({"ev": "total", "n": if total_size > 0 { Some(total_size) } else { None }}));
-                if resumed && resume_offset > 0 {
-                    emit(serde_json::json!({"ev": "advance", "n": resume_offset}));
-                }
-            }
-
-            let dest = if part.is_some() { save } else { &tmp };
-            let file = match part {
-                Some((offset, _)) => OpenOptions::new()
-                    .write(true)
-                    .open(save)
-                    .and_then(|mut f| f.seek(SeekFrom::Start(offset + written)).map(|_| f)),
-                None if resumed => OpenOptions::new().append(true).create(true).open(&tmp),
-                None => OpenOptions::new().write(true).create(true).truncate(true).open(&tmp),
-            }
-            .map_err(|e| Fail::file(e, dest))?;
-            let mut f = sink(file, &codings)?;
-            let mut body = resp.bytes_stream();
-            let read_timeout = Duration::from_secs_f64(t.read_timeout);
-            let slice = ctx.grants.as_ref().map_or(usize::MAX, |g| g.size as usize).max(1);
-            let mut last = Instant::now();
-            let mut since = 0u64;
-            let mut cut: Option<Fail> = None;
-            let stopped = stop.wait();
-            tokio::pin!(stopped);
-            // timed here, not by the client: a worker that waits for a grant does not poll the body
-            'read: loop {
-                let next = tokio::select! {
-                    c = tokio::time::timeout(read_timeout, body.next()) => c,
-                    _ = &mut stopped => break,
-                };
-                let chunk = match next {
-                    Ok(Some(Ok(c))) => c,
-                    Ok(None) => break,
-                    Ok(Some(Err(e))) => {
-                        cut = Some(Fail::io(reason(&e)));
-                        break;
-                    }
-                    Err(_) => {
-                        cut = Some(Fail::io("operation timed out"));
-                        break;
-                    }
-                };
-                for piece in chunk.chunks(slice) {
-                    let n = piece.len() as u64;
-                    if let Some(grants) = &ctx.grants {
-                        if !grants.take(n, stop).await {
-                            break 'read;
-                        }
-                    }
-                    f.write_all(piece).map_err(|e| Fail::write(e, dest, encoded))?;
-                    written += n;
-                    ctx.bytes.fetch_add(n, Ordering::Relaxed);
-                }
-                let n = chunk.len() as u64;
-                if !ctx.segmented {
-                    since += n;
-                    if last.elapsed().as_secs_f64() > t.progress_window {
-                        emit(serde_json::json!({"ev": "advance", "n": since}));
-                        since = 0;
-                        last = Instant::now();
-                    }
-                }
-            }
-            if !ctx.segmented && since > 0 {
-                emit(serde_json::json!({"ev": "advance", "n": since}));
-            }
-            f.flush().map_err(|e| Fail::write(e, dest, encoded))?;
-            drop(f);
-            if let Some(fail) = cut {
-                return Err(fail);
-            }
-            if stop.now() && (content_length == 0 || written < content_length) {
-                return Ok(Step::Stopped);
-            }
-            if let (Some((offset, end)), Some(last)) = (part, chunk_end) {
-                let expected = end - offset + 1;
-                if written < last - offset + 1 {
-                    return Err(Fail::io(format!("Failed to read part {offset}-{end}: got {written}/{expected}")));
-                }
-                if written < expected {
-                    // the sub-range arrived whole, so the rest of the part is a new request, not a retry
-                    budget.refresh();
-                    return Ok(Step::Again);
-                }
-                return Ok(Step::Done(written));
-            }
-            if content_length > 0 && written < content_length {
-                return Err(Fail::io(format!("Failed to read {content_length} bytes from the track URI.")));
-            }
-            let incomplete = match known_total {
-                Some(tot) => resume_offset + written < tot,
-                None => written == 0 || (status == 206 && !item_range),
-            };
-            if incomplete {
-                if resume_offset + written <= resume_start {
-                    return Err(Fail::io(format!("range from byte {resume_start} returned no bytes past it")));
-                }
-                resume_offset += written;
-                budget.on_progress(resume_offset);
-                return Ok(Step::Again);
-            }
-            let total_written = if encoded { file_len(&tmp) } else { resume_offset + written };
-            rename(&tmp, save).await?;
-            Ok(Step::Done(total_written))
-        }
-        .await;
-
-        let mut fail = match step {
+        let fail = match transfer.attempt().await {
             Ok(Step::Done(n)) => return Ok(Some(n)),
             Ok(Step::Stopped) => return Ok(None),
             Ok(Step::Again) => continue,
@@ -853,37 +1028,7 @@ pub async fn download(
         if stop.now() {
             return Ok(None);
         }
-        let disk = fail.kind == "disk";
-        if part.is_none() && !disk {
-            resume_offset = if tmp.exists() { file_len(&tmp) } else { 0 };
-        }
-        let progress = if part.is_some() {
-            written as i64
-        } else if item_range {
-            0
-        } else {
-            resume_offset as i64
-        };
-        let (action, limit, tries) = budget.on_failure(t, fail.outage(), progress - secured as i64, item_range, disk);
-        if action == Action::GiveUp {
-            fail.note = Some(format!(
-                "gave up after {} failed attempts over {:.0}s",
-                budget.failures,
-                started.elapsed().as_secs_f64()
-            ));
-            return Err(fail);
-        }
-        if action == Action::Retry {
-            // on_retry: only a failure with no progress counts against the adaptive worker count
-            ctx.errors.fetch_add(1, Ordering::Relaxed);
-        }
-        let delay = retry_delay(t, &fail, tries);
-        emit(serde_json::json!({
-            "ev": "retry", "index": seg.index, "file": save.file_name().map(|n| n.to_string_lossy()),
-            "action": if action == Action::Resume { "resume" } else { "retry" }, "kind": fail.kind,
-            "status": fail.status, "message": fail.message, "tries": tries, "limit": limit, "delay": delay,
-            "failures": budget.failures, "resumes": budget.resumes,
-        }));
+        let delay = transfer.retry(fail)?;
         if stop.nap(delay).await {
             return Ok(None);
         }
@@ -906,14 +1051,13 @@ pub async fn probe(client: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
     let stop = Stop::new(&ctx.cancel);
     let resp = tokio::select! {
         r = send(client, ctx, &seg.url, &hdrs) => r.ok()?,
-        _ = stop.wait() => return None,
+        () = stop.wait() => return None,
     };
-    let partial = resp.status().as_u16() == 206;
-    let get = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let total = get("content-range")
-        .filter(|_| partial && codings(get("content-encoding").as_deref()).is_empty())
-        .and_then(|cr| parse_content_range(&cr))
-        .and_then(|(_, _, total)| total);
+    let head = Head::read(&resp);
+    let partial = head.status.as_u16() == 206;
+    let usable = partial && !head.encoded();
+    let total =
+        head.content_range.filter(|_| usable).and_then(|cr| parse_content_range(&cr)).and_then(|(_, _, total)| total);
     let declared = resp.content_length().unwrap_or(0);
     if partial && declared > 0 && declared <= ctx.tuning.probe_drain_limit {
         let _ = resp.bytes().await;
@@ -955,7 +1099,7 @@ mod tests {
     fn budget_gives_up_after_max_attempts() {
         let t = tuning();
         let mut b = Budget::new();
-        let actions: Vec<Action> = (0..5).map(|_| b.on_failure(&t, false, 0, false, false).0).collect();
+        let actions: Vec<Action> = (0..5).map(|_| b.on_failure(&t, false, Some(0), false, false).0).collect();
         assert_eq!(actions, vec![Action::Retry, Action::Retry, Action::Retry, Action::Retry, Action::GiveUp]);
     }
 
@@ -963,7 +1107,7 @@ mod tests {
     fn budget_outage_has_its_own_counter() {
         let t = tuning();
         let mut b = Budget::new();
-        let gave_up_at = (1..=20).find(|_| b.on_failure(&t, true, 0, false, false).0 == Action::GiveUp);
+        let gave_up_at = (1..=20).find(|_| b.on_failure(&t, true, Some(0), false, false).0 == Action::GiveUp);
         assert_eq!(gave_up_at, Some(9));
     }
 
@@ -971,9 +1115,9 @@ mod tests {
     fn budget_resume_halves_the_request_limit() {
         let t = tuning();
         let mut b = Budget::new();
-        assert_eq!(b.on_failure(&t, false, 2 << 20, false, false).0, Action::Resume);
+        assert_eq!(b.on_failure(&t, false, Some(2 << 20), false, false).0, Action::Resume);
         assert_eq!(b.request_limit, Some(4 << 20));
-        b.on_failure(&t, false, 2 << 20, false, false);
+        b.on_failure(&t, false, Some(2 << 20), false, false);
         assert_eq!(b.request_limit, Some(2 << 20));
     }
 
@@ -981,10 +1125,10 @@ mod tests {
     fn budget_progress_refreshes_attempts_only_past_high_water() {
         let t = tuning();
         let mut b = Budget::new();
-        b.on_failure(&t, false, 0, false, false);
+        b.on_failure(&t, false, Some(0), false, false);
         b.on_progress(10);
         assert_eq!(b.attempts, 1);
-        b.on_failure(&t, false, 0, false, false);
+        b.on_failure(&t, false, Some(0), false, false);
         b.on_progress(5);
         assert_eq!(b.attempts, 2);
     }
@@ -1090,7 +1234,7 @@ mod tests {
         let mut f = sink(fs::File::create(&dest).unwrap(), &["gzip".into()]).map_err(|f| f.message).unwrap();
         let e = f
             .write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])
-            .and_then(|_| f.flush())
+            .and_then(|()| f.flush())
             .unwrap_err();
         let fail = Fail::write(e, &dest, true);
         assert!(fail.message.starts_with("cannot decode the body: "), "{}", fail.message);

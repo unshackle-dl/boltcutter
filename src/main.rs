@@ -37,7 +37,7 @@ fn end() {
 
 fn emit(v: serde_json::Value) {
     let mut out = std::io::stdout().lock();
-    if writeln!(out, "{v}").and_then(|_| out.flush()).is_err() {
+    if writeln!(out, "{v}").and_then(|()| out.flush()).is_err() {
         drop(out);
         end();
     }
@@ -334,7 +334,7 @@ fn build_client(
         None if !job.prepared => b,
         None => b.no_proxy(),
     };
-    b.build().map(|http| Client { http, level, checked: Default::default() }).map_err(|e| reason(&e))
+    b.build().map(|http| Client { http, level, checked: Arc::default() }).map_err(|e| reason(&e))
 }
 
 /// The job protocol version; helper.py runs `boltcutter --protocol` and uses only a binary that answers its own.
