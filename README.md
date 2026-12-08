@@ -2,7 +2,7 @@
 
 boltcutter is the native downloader of [unshackle](https://github.com/unshackle-dl/unshackle). It downloads the segments of a track outside the Python process, with the TLS fingerprint of a browser.
 
-unshackle runs boltcutter as a subprocess when its native downloader is on (`--native-downloader`). It writes one JSON job line to the stdin of boltcutter and reads JSON-line events from its stdout. The job protocol is in `unshackle/core/downloaders/helper.py` of unshackle. `boltcutter --protocol` prints the protocol version, and unshackle uses only a binary that prints its own version.
+unshackle runs boltcutter as a subprocess when its native downloader is on (`--native-downloader`). It writes JSON job lines to the stdin of boltcutter, one job after another, and reads JSON-line events from its stdout. One boltcutter process serves one HTTP session, so a job reuses the connections of the job before it. The job protocol is in `unshackle/core/downloaders/helper.py` of unshackle. `boltcutter --protocol` prints the protocol version, and unshackle uses only a binary that prints its own version.
 
 ## Version
 

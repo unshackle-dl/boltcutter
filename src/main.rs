@@ -1,7 +1,9 @@
 //! boltcutter: download a segment list outside the Python process.
 //!
-//! Reads one JSON job line from stdin and writes JSON-line events to stdout. End of stdin, or a stdout write that
-//! fails, cancels the batch, so the helper never outlives its parent. A batch runs as requests() in
+//! Reads JSON job lines from stdin, one job after another, and writes JSON-line events to stdout; the events of a job
+//! end with a done event that names it. The clients, and so their connection pools, stay for the next job. End of
+//! stdin, or a stdout write that fails, cancels the running job and ends the process, so the helper never outlives its
+//! parent. A batch runs as requests() in
 //! unshackle/core/downloaders/requests.py runs it (batch.rs), and each file follows download() (fetch.rs).
 
 mod batch;
@@ -9,27 +11,40 @@ mod fetch;
 mod ranges;
 
 use fetch::{dev_path, download, probe, reason, report, split_ranges, Client, Ctx, Fail, Flag, Grants, Stop};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Set once a write to stdout fails: the parent is gone, and the rate ticker cancels the job.
-static GONE: AtomicBool = AtomicBool::new(false);
+/// Set when stdin ends or a write to stdout fails: the parent is done with this process, which ends after its job.
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// The running job and its id, which a grant line names.
+static CURRENT: Mutex<Option<(u64, Arc<Ctx>)>> = Mutex::new(None);
+
+/// The parent is done with this process: cancel the running job.
+fn end() {
+    let current = CURRENT.lock().unwrap();
+    ENDED.store(true, Ordering::SeqCst);
+    if let Some((_, ctx)) = current.as_ref() {
+        ctx.cancel.set();
+    }
+}
 
 fn emit(v: serde_json::Value) {
     let mut out = std::io::stdout().lock();
     if writeln!(out, "{v}").and_then(|_| out.flush()).is_err() {
-        GONE.store(true, Ordering::Relaxed);
+        drop(out);
+        end();
     }
 }
 
 /// The constants of requests.py, sent by helper.tuning() so that Python stays their one source.
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 struct Tuning {
     max_attempts: u32,
     outage_attempts: u32,
@@ -78,11 +93,14 @@ struct Segment {
 /// The cipher list of an SSLCiphers adapter and the security level of its context.
 type Cipher = (String, u8);
 
-#[derive(Deserialize)]
+/// A job. It serializes only the fields its clients are built from, as the key of the clients kept between jobs: a
+/// field of one job only is skip_serializing.
+#[derive(Deserialize, Serialize)]
 struct Job {
+    #[serde(skip_serializing)]
     workers: usize,
     /// Run the batch with the adaptive worker count and the tail boost of requests(adaptive=True).
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     adaptive: bool,
     #[serde(default)]
     emulation: Option<String>,
@@ -100,12 +118,12 @@ struct Job {
     prepared: bool,
     /// The cookies of the HTTP session, as (URL, Set-Cookie value) pairs for the jar; an empty URL marks a name=value
     /// pair with no domain. A redirect drops the Cookie header and takes the cookies of the new URL from the jar.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     cookies: Vec<(String, String)>,
     #[serde(default = "ten")]
     max_redirects: usize,
     /// The cipher lists of the SSLCiphers adapters, by the index a segment names.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     ciphers: Vec<Cipher>,
     /// The OpenSSL security level of a segment with no SSLCiphers adapter.
     #[serde(default)]
@@ -121,21 +139,22 @@ struct Job {
     timeout: Option<f64>,
     #[serde(default = "yes")]
     verify: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     segmented: bool,
     #[serde(default)]
     http1_only: bool,
     #[serde(default)]
     http2_only: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     headers: Vec<(String, String)>,
     /// Split the one URL into ranged parts when the server allows it.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     ranged: bool,
     /// Bytes to ask for in each want event of a speed-limited batch; 0 is no limit.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     grant: u64,
     tuning: Tuning,
+    #[serde(skip_serializing)]
     segments: Vec<Segment>,
 }
 
@@ -160,6 +179,16 @@ impl Job {
             _ => Ok(()),
         }
     }
+}
+
+/// A line on stdin: a job, or a grant of bytes for the job of that id.
+#[derive(Deserialize)]
+struct Line {
+    id: u64,
+    #[serde(default)]
+    job: Option<Job>,
+    #[serde(default)]
+    grant: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -251,7 +280,6 @@ fn build_client(
     // OpenSSL checks key sizes while it verifies the chain, so an unverified session has no level
     let level = if job.verify { ciphers.map_or(job.level, |c| c.1) } else { 0 };
     let mut b = wreq::Client::builder()
-        .pool_max_idle_per_host(job.workers)
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs_f64(t.connect_timeout))
         .tls_cert_verification(job.verify)
@@ -310,7 +338,7 @@ fn build_client(
 }
 
 /// The job protocol version; helper.py runs `boltcutter --protocol` and uses only a binary that answers its own.
-const PROTOCOL: u32 = 4;
+const PROTOCOL: u32 = 5;
 
 /// One URL as requests() downloads it: ranged parts when the job allows them, else one sequential download.
 async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bool) -> bool {
@@ -361,21 +389,15 @@ fn fatal(message: String) -> ! {
     std::process::exit(2);
 }
 
-#[tokio::main]
-async fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--protocol") {
-        println!("{PROTOCOL}");
-        return;
-    }
-    let mut input = String::new();
-    if let Err(e) = std::io::stdin().lock().read_line(&mut input) {
-        fatal(format!("cannot read the job: {e}"));
-    }
-    let job: Job = serde_json::from_str(&input).unwrap_or_else(|e| fatal(format!("bad job: {e}")));
-    job.check().unwrap_or_else(|m| fatal(m));
+/// The clients of the earlier jobs, with their connection pools, by the serialized job, proxy and cipher list.
+type Kept = HashMap<(String, Option<String>, Option<Cipher>), Vec<Client>>;
+
+/// Runs one job on the kept clients, building those it lacks; true when every file downloaded and nothing cancelled it.
+async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kept) -> bool {
     // one client, so one connection pool, per worker: a shared client puts every worker on one HTTP/2 connection
     let workers = job.workers.max(1);
-    let jar = Arc::new(wreq::cookie::Jar::default());
+    // the jar of the clients holds only the cookies of this job, and those its responses set
+    jar.clear();
     let mut anywhere = Vec::new();
     for (url, cookie) in &job.cookies {
         if url.is_empty() {
@@ -385,18 +407,29 @@ async fn main() {
         }
     }
     let anywhere = (!anywhere.is_empty()).then(|| anywhere.join("; "));
-    let trust = load_trust(&job).unwrap_or_else(|m| fatal(m));
+    let key = serde_json::to_string(&job).expect("a job serializes");
+    let mut trust = None;
+    // only the clients this job uses stay for the next one
+    let mut earlier = std::mem::take(kept);
     // a client group per proxy and cipher list; client_of names the group of each segment
     let mut groups: Vec<Vec<Client>> = Vec::new();
     let mut client_of = Vec::with_capacity(job.segments.len());
     let mut known: HashMap<(Option<&str>, Option<usize>), usize> = HashMap::new();
     for seg in &job.segments {
         let group = *known.entry((seg.proxy.as_deref(), seg.ciphers)).or_insert_with(|| {
-            let built =
-                seg.ciphers.map(|i| job.ciphers.get(i).ok_or(format!("no cipher list {i}"))).transpose().and_then(
-                    |list| (0..workers).map(|_| build_client(&job, &trust, &jar, seg.proxy.as_deref(), list)).collect(),
-                );
-            groups.push(built.unwrap_or_else(|m| fatal(m)));
+            let list = seg
+                .ciphers
+                .map(|i| job.ciphers.get(i).ok_or(format!("no cipher list {i}")))
+                .transpose()
+                .unwrap_or_else(|m| fatal(m));
+            let id = (key.clone(), seg.proxy.clone(), list.cloned());
+            let mut clients = earlier.remove(&id).unwrap_or_default();
+            while clients.len() < workers {
+                let trust = trust.get_or_insert_with(|| load_trust(&job).unwrap_or_else(|m| fatal(m)));
+                clients.push(build_client(&job, trust, jar, seg.proxy.as_deref(), list).unwrap_or_else(|m| fatal(m)));
+            }
+            groups.push(clients[..workers].to_vec());
+            kept.insert(id, clients);
             groups.len() - 1
         });
         client_of.push(group);
@@ -411,24 +444,21 @@ async fn main() {
         headers: job.headers,
         grants,
         set: wreq::cookie::Jar::default(),
-        jar,
+        jar: jar.clone(),
         anywhere,
         prepared: job.prepared,
         max_redirects: job.max_redirects,
         errors: AtomicU32::new(0),
     });
-    let reader = ctx.clone();
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            let grant = serde_json::from_str::<serde_json::Value>(&line).ok().and_then(|v| v["grant"].as_u64());
-            if let (Some(grants), Some(n)) = (&reader.grants, grant) {
-                grants.give(n);
-            }
+    {
+        let mut current = CURRENT.lock().unwrap();
+        if ENDED.load(Ordering::SeqCst) {
+            ctx.cancel.set();
         }
-        reader.cancel.set();
-    });
+        *current = Some((id, ctx.clone()));
+    }
 
+    let job_ctx = ctx.clone();
     let rated = ctx.clone();
     let ticker = tokio::spawn(async move {
         let (mut last_t, mut last_b) = (Instant::now(), 0u64);
@@ -438,21 +468,65 @@ async fn main() {
             let dt = last_t.elapsed().as_secs_f64();
             // a tick with no bytes still goes out: the parent checks its cancel on each line
             emit(serde_json::json!({"ev": "rate", "bps": (b - last_b) as f64 / dt}));
-            if GONE.load(Ordering::Relaxed) {
-                rated.cancel.set();
-            }
             (last_t, last_b) = (Instant::now(), b);
         }
     });
 
     let ok = if job.segmented {
         batch::run(ctx, groups, client_of, job.segments, workers, job.adaptive).await
-    } else {
-        let Some(seg) = job.segments.into_iter().next() else { std::process::exit(0) };
+    } else if let Some(seg) = job.segments.into_iter().next() {
         single(ctx, groups.swap_remove(client_of[0]), seg, job.ranged).await
+    } else {
+        true
     };
     ticker.abort();
-    std::process::exit(if ok { 0 } else { 1 });
+    // no rate event of this job may follow its done event
+    let _ = ticker.await;
+    *CURRENT.lock().unwrap() = None;
+    ok && !job_ctx.cancel.is_set()
+}
+
+#[tokio::main]
+async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--protocol") {
+        println!("{PROTOCOL}");
+        return;
+    }
+    let (send, mut jobs) = tokio::sync::mpsc::unbounded_channel::<Result<(u64, Job), String>>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let job = match serde_json::from_str::<Line>(&line) {
+                Ok(Line { id, job: Some(job), .. }) => Ok((id, job)),
+                Ok(Line { id, grant: Some(n), .. }) => {
+                    // a grant for a job that has ended goes nowhere
+                    if let Some((_, ctx)) = CURRENT.lock().unwrap().as_ref().filter(|(job, _)| *job == id) {
+                        if let Some(grants) = &ctx.grants {
+                            grants.give(n);
+                        }
+                    }
+                    continue;
+                }
+                Ok(_) => Err("a line with no job and no grant".to_owned()),
+                Err(e) => Err(e.to_string()),
+            };
+            if send.send(job).is_err() {
+                break;
+            }
+        }
+        end();
+    });
+    let jar = Arc::new(wreq::cookie::Jar::default());
+    let mut kept = Kept::new();
+    while let Some(job) = jobs.recv().await {
+        let (id, job) = job.unwrap_or_else(|e| fatal(format!("bad job: {e}")));
+        job.check().unwrap_or_else(|m| fatal(m));
+        let ok = run_job(id, job, &jar, &mut kept).await;
+        emit(serde_json::json!({"ev": "done", "job": id, "ok": ok}));
+        if ENDED.load(Ordering::SeqCst) {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -473,6 +547,17 @@ mod tests {
 
     fn job(extra: &str) -> Job {
         serde_json::from_str(&format!(r#"{{"workers":1,"tuning":{TUNING},"segments":[]{extra}}}"#)).unwrap()
+    }
+
+    #[test]
+    fn a_job_serializes_only_what_its_clients_are_built_from() {
+        let client_key = |job: &Job| serde_json::to_string(job).unwrap();
+        let key = client_key(&job(""));
+        let per_job = r#","headers":[["X-Id","1"]],"cookies":[["","a=1"]],"grant":100,"segmented":true,"ranged":true"#;
+        assert_eq!(client_key(&job(per_job)), key);
+        for setting in [r#","http1_only":true"#, r#","verify":false"#, r#","timeout":5"#, r#","prepared":true"#] {
+            assert_ne!(client_key(&job(setting)), key, "{setting}");
+        }
     }
 
     #[test]
