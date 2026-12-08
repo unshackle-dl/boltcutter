@@ -11,8 +11,8 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use wreq::header::HeaderMap;
 use std::time::{Duration, Instant};
+use wreq::header::HeaderMap;
 
 /// Port of RetryBudget: progress refreshes the attempts, failures never reset.
 pub struct Budget {
@@ -50,7 +50,14 @@ impl Budget {
     }
 
     /// Returns the action, the limit and the try number the retry wait is computed from.
-    pub fn on_failure(&mut self, t: &Tuning, outage: bool, progress: i64, item_range: bool, stop: bool) -> (Action, u32, u32) {
+    pub fn on_failure(
+        &mut self,
+        t: &Tuning,
+        outage: bool,
+        progress: i64,
+        item_range: bool,
+        stop: bool,
+    ) -> (Action, u32, u32) {
         self.failures += 1;
         if outage {
             self.outages += 1;
@@ -109,7 +116,12 @@ impl Fail {
         // ENOSPC, EDQUOT, EROFS on Linux; ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL on Windows
         let disk = (cfg!(unix) && matches!(errno, Some(28) | Some(122) | Some(30)))
             || (cfg!(windows) && matches!(errno, Some(112) | Some(39)));
-        Fail { message: e.to_string(), kind: if disk { "disk" } else { "io" }, errno: if disk { errno } else { None }, ..Default::default() }
+        Fail {
+            message: e.to_string(),
+            kind: if disk { "disk" } else { "io" },
+            errno: if disk { errno } else { None },
+            ..Default::default()
+        }
     }
 
     /// A send that got no response: a failed proxy, its handshake included, names the proxy as requests' ProxyError
@@ -379,15 +391,23 @@ fn chain_verdict(info: &wreq::tls::TlsInfo, level: u8) -> Option<String> {
     if level == 0 {
         return None;
     }
-    let sent: Vec<X509> =
-        info.peer_certificate().into_iter().chain(info.peer_certificate_chain().into_iter().flatten()).filter_map(|der| X509::from_der(der).ok()).collect();
+    let sent: Vec<X509> = info
+        .peer_certificate()
+        .into_iter()
+        .chain(info.peer_certificate_chain().into_iter().flatten())
+        .filter_map(|der| X509::from_der(der).ok())
+        .collect();
     let self_signed = |c: &X509| c.issued(c).is_ok();
     let mut chain = Vec::new();
     let mut next = (!sent.is_empty()).then_some(0);
     while let Some(i) = next {
         chain.push(i);
         let last = &sent[i];
-        next = if self_signed(last) { None } else { (0..sent.len()).find(|j| !chain.contains(j) && sent[*j].issued(last).is_ok()) };
+        next = if self_signed(last) {
+            None
+        } else {
+            (0..sent.len()).find(|j| !chain.contains(j) && sent[*j].issued(last).is_ok())
+        };
     }
     for (n, cert) in chain.iter().map(|&i| &sent[i]).enumerate() {
         if !self_signed(cert) {
@@ -405,7 +425,10 @@ fn chain_verdict(info: &wreq::tls::TlsInfo, level: u8) -> Option<String> {
         };
         if key.bits() < min {
             let which = if n == 0 { "EE" } else { "CA" };
-            return Some(format!("certificate verify failed: {which} certificate key too weak ({} bits at security level {level})", key.bits()));
+            return Some(format!(
+                "certificate verify failed: {which} certificate key too weak ({} bits at security level {level})",
+                key.bits()
+            ));
         }
     }
     None
@@ -438,7 +461,10 @@ async fn send(client: &Client, ctx: &Ctx, url: &str, headers: &[(String, String)
         if let Some(value) = &cookie {
             rb = rb.header("Cookie", value.as_str());
         }
-        let resp = tokio::time::timeout(limit, rb.send()).await.map_err(|_| Fail::io("operation timed out"))?.map_err(Fail::send)?;
+        let resp = tokio::time::timeout(limit, rb.send())
+            .await
+            .map_err(|_| Fail::io("operation timed out"))?
+            .map_err(Fail::send)?;
         // the HTTP session keeps the cookies of each redirect hop and of the response, as it keeps those of its own
         if let Some(history) = resp.extensions().get::<wreq::redirect::History>() {
             for hop in history {
@@ -491,7 +517,14 @@ fn strip_auth(old: &url::Url, new: &url::Url) -> bool {
 
 /// download(): the file at save, or with part the inclusive (offset, end) of a ranged part written at its offset in
 /// the pre-sized save path, with only advance events. Some(bytes) once it is complete, None when stop ends it first.
-pub async fn download(client: &Client, ctx: &Ctx, seg: &Segment, save: &Path, part: Option<(u64, u64)>, stop: Stop<'_>) -> Result<Option<u64>, Fail> {
+pub async fn download(
+    client: &Client,
+    ctx: &Ctx,
+    seg: &Segment,
+    save: &Path,
+    part: Option<(u64, u64)>,
+    stop: Stop<'_>,
+) -> Result<Option<u64>, Fail> {
     let t = &ctx.tuning;
     let tmp = dev_path(save);
     let base_headers = request_headers(ctx, seg);
@@ -572,7 +605,15 @@ pub async fn download(client: &Client, ctx: &Ctx, seg: &Segment, save: &Path, pa
             let encoded = !codings.is_empty();
             let retry_after = get("retry-after").as_deref().and_then(retry_after_secs);
             let length = if encoded { 0 } else { resp.content_length().unwrap_or(0) };
-            let ans = range_answer(mode, range_value.as_deref(), status, content_range.as_deref(), length, encoded, known_total);
+            let ans = range_answer(
+                mode,
+                range_value.as_deref(),
+                status,
+                content_range.as_deref(),
+                length,
+                encoded,
+                known_total,
+            );
             known_total = ans.total;
             match ans.verdict {
                 Verdict::Finished => {
@@ -593,7 +634,13 @@ pub async fn download(client: &Client, ctx: &Ctx, seg: &Segment, save: &Path, pa
             }
             if status >= 400 {
                 let canonical = resp.status().canonical_reason().unwrap_or("");
-                return Err(Fail { message: format!("{status} {canonical}").trim().to_string(), kind: "status", status: Some(status), retry_after, ..Default::default() });
+                return Err(Fail {
+                    message: format!("{status} {canonical}").trim().to_string(),
+                    kind: "status",
+                    status: Some(status),
+                    retry_after,
+                    ..Default::default()
+                });
             }
             if ans.verdict == Verdict::Reject {
                 return Err(Fail::io(ans.reason));
@@ -606,7 +653,8 @@ pub async fn download(client: &Client, ctx: &Ctx, seg: &Segment, save: &Path, pa
             secured = if part.is_some() { written } else { resume_offset };
             if !ctx.segmented && part.is_none() && !seeded {
                 seeded = true;
-                let total_size = if resumed && content_length > 0 { resume_offset + content_length } else { content_length };
+                let total_size =
+                    if resumed && content_length > 0 { resume_offset + content_length } else { content_length };
                 emit(serde_json::json!({"ev": "total", "n": if total_size > 0 { Some(total_size) } else { None }}));
                 if resumed && resume_offset > 0 {
                     emit(serde_json::json!({"ev": "advance", "n": resume_offset}));
@@ -614,7 +662,10 @@ pub async fn download(client: &Client, ctx: &Ctx, seg: &Segment, save: &Path, pa
             }
 
             let file = match part {
-                Some((offset, _)) => OpenOptions::new().write(true).open(save).and_then(|mut f| f.seek(SeekFrom::Start(offset + written)).map(|_| f)),
+                Some((offset, _)) => OpenOptions::new()
+                    .write(true)
+                    .open(save)
+                    .and_then(|mut f| f.seek(SeekFrom::Start(offset + written)).map(|_| f)),
                 None if resumed => OpenOptions::new().append(true).create(true).open(&tmp),
                 None => OpenOptions::new().write(true).create(true).truncate(true).open(&tmp),
             }
@@ -670,7 +721,13 @@ pub async fn download(client: &Client, ctx: &Ctx, seg: &Segment, save: &Path, pa
             if !ctx.segmented && since > 0 {
                 emit(serde_json::json!({"ev": "advance", "n": since}));
             }
-            f.flush().map_err(|e| if encoded { Fail::io(format!("cannot decode the body: {e}")) } else { Fail::file(e) })?;
+            f.flush().map_err(|e| {
+                if encoded {
+                    Fail::io(format!("cannot decode the body: {e}"))
+                } else {
+                    Fail::file(e)
+                }
+            })?;
             drop(f);
             if let Some(fail) = cut {
                 return Err(fail);
@@ -724,10 +781,20 @@ pub async fn download(client: &Client, ctx: &Ctx, seg: &Segment, save: &Path, pa
         if part.is_none() && !disk {
             resume_offset = if tmp.exists() { file_len(&tmp) } else { 0 };
         }
-        let progress = if part.is_some() { written as i64 } else if item_range { 0 } else { resume_offset as i64 };
+        let progress = if part.is_some() {
+            written as i64
+        } else if item_range {
+            0
+        } else {
+            resume_offset as i64
+        };
         let (action, limit, tries) = budget.on_failure(t, fail.outage(), progress - secured as i64, item_range, disk);
         if action == Action::GiveUp {
-            fail.note = Some(format!("gave up after {} failed attempts over {:.0}s", budget.failures, started.elapsed().as_secs_f64()));
+            fail.note = Some(format!(
+                "gave up after {} failed attempts over {:.0}s",
+                budget.failures,
+                started.elapsed().as_secs_f64()
+            ));
             return Err(fail);
         }
         if action == Action::Retry {

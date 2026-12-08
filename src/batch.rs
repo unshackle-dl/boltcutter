@@ -474,7 +474,8 @@ impl Coordinator {
             self.remaining.retain(|&r| r != i);
             s.starts.lock().unwrap()[i] = Some(Instant::now());
             self.boosted.insert(i);
-            let tail = Arc::new(Tail { path, size, abort: AtomicBool::new(false), left: AtomicUsize::new(parts.len()) });
+            let tail =
+                Arc::new(Tail { path, size, abort: AtomicBool::new(false), left: AtomicUsize::new(parts.len()) });
             self.tails.push(tail.clone());
             for part in parts {
                 self.queue(Work::Part(i, tail.clone(), part));
@@ -585,7 +586,14 @@ impl Coordinator {
 }
 
 /// Runs the batch with workers clients per group; true when every segment downloaded.
-pub async fn run(ctx: Arc<Ctx>, groups: Vec<Vec<Client>>, client_of: Vec<usize>, segments: Vec<Segment>, workers: usize, adaptive: bool) -> bool {
+pub async fn run(
+    ctx: Arc<Ctx>,
+    groups: Vec<Vec<Client>>,
+    client_of: Vec<usize>,
+    segments: Vec<Segment>,
+    workers: usize,
+    adaptive: bool,
+) -> bool {
     let n = segments.len();
     let (tx, rx) = mpsc::unbounded_channel();
     let controller = adaptive.then(|| Controller::new(&ctx.tuning, workers, workers));

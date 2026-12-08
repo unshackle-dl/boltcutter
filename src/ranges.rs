@@ -90,7 +90,15 @@ pub fn range_answer(
 
 /// A part needs a 206 at its own start that ends within the request, from a resource still longer than the part.
 /// Unlike Python it refuses a content-encoded body: the bytes written must be the bytes at the part's offset.
-fn part_answer(value: &str, status: u16, header: &str, length: u64, encoded: bool, total: Option<u64>, (offset, end): (u64, u64)) -> Answer {
+fn part_answer(
+    value: &str,
+    status: u16,
+    header: &str,
+    length: u64,
+    encoded: bool,
+    total: Option<u64>,
+    (offset, end): (u64, u64),
+) -> Answer {
     if status != 206 {
         return refuse(Verdict::Reject, total, length, format!("expected 206 for ranged part, got {status}"));
     }
@@ -99,7 +107,9 @@ fn part_answer(value: &str, status: u16, header: &str, length: u64, encoded: boo
     }
     let cr = parse_content_range(header);
     let fits = match (request_range(value), cr) {
-        (Some((start, last)), Some((s, e, t))) => s == start && last.is_none_or(|l| e <= l) && t.is_none_or(|t| t > end),
+        (Some((start, last)), Some((s, e, t))) => {
+            s == start && last.is_none_or(|l| e <= l) && t.is_none_or(|t| t > end)
+        }
         _ => false,
     };
     if !fits {
@@ -116,7 +126,12 @@ fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: b
             return answer(Verdict::Finished, total, length);
         }
         let c = complete.map(|c| c.to_string()).unwrap_or_else(|| "None".into());
-        return refuse(Verdict::Restart, total, length, format!("resume from byte {start} got a 416, complete length {c}"));
+        return refuse(
+            Verdict::Restart,
+            total,
+            length,
+            format!("resume from byte {start} got a 416, complete length {c}"),
+        );
     }
     let cr = parse_content_range(header);
     if start > 0 && status == 206 {
@@ -126,14 +141,24 @@ fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: b
                     total = t;
                 }
                 if encoded {
-                    return refuse(Verdict::Restart, total, length, format!("resume from byte {start} came back content-encoded"));
+                    return refuse(
+                        Verdict::Restart,
+                        total,
+                        length,
+                        format!("resume from byte {start} came back content-encoded"),
+                    );
                 }
                 return answer(Verdict::Append, total, length);
             }
         }
         let whole = matches!(cr, Some((0, e, Some(t))) if t > 0 && e == t - 1);
         if !whole {
-            return refuse(Verdict::Restart, total, length, format!("resume from byte {start} got Content-Range {}", fmt_cr(cr)));
+            return refuse(
+                Verdict::Restart,
+                total,
+                length,
+                format!("resume from byte {start} got Content-Range {}", fmt_cr(cr)),
+            );
         }
     }
     if total.is_none() && status == 200 {
@@ -154,7 +179,11 @@ fn item_answer(value: &str, status: u16, header: &str, length: u64, encoded: boo
     if status != 206 {
         if status == 200 {
             if let Some((0, Some(end))) = request_range(value) {
-                let exact = value.trim().strip_prefix("bytes=").map(|r| r.chars().all(|c| c.is_ascii_digit() || c == '-')).unwrap_or(false);
+                let exact = value
+                    .trim()
+                    .strip_prefix("bytes=")
+                    .map(|r| r.chars().all(|c| c.is_ascii_digit() || c == '-'))
+                    .unwrap_or(false);
                 if exact && length > 0 && length == end + 1 {
                     return answer(Verdict::Write, total, length);
                 }
@@ -168,14 +197,18 @@ fn item_answer(value: &str, status: u16, header: &str, length: u64, encoded: boo
     let cr = parse_content_range(header);
     let ok = match cr {
         Some((s, e, t)) => {
-            s == start
-                && (end.is_none() || Some(e) == end || matches!(t, Some(t) if e + 1 == t && end.unwrap() >= t))
+            s == start && (end.is_none() || Some(e) == end || matches!(t, Some(t) if e + 1 == t && end.unwrap() >= t))
         }
         None => false,
     };
     if !ok {
         let expected = format!("{start}-{}", end.map(|e| e.to_string()).unwrap_or_default());
-        return refuse(Verdict::Reject, total, length, format!("byte-range segment got Content-Range {}, expected {expected}", fmt_cr(cr)));
+        return refuse(
+            Verdict::Reject,
+            total,
+            length,
+            format!("byte-range segment got Content-Range {}, expected {expected}", fmt_cr(cr)),
+        );
     }
     let (s, e, _) = cr.unwrap();
     answer(Verdict::Write, total, if encoded { length } else { e - s + 1 })

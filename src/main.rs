@@ -157,7 +157,8 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
     }
     fs::write(dev_path(save), b"").map_err(Fail::file)?;
     fs::File::create(save).and_then(|f| f.set_len(size)).map_err(Fail::file)?;
-    let target = t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(clients.len() as u64)));
+    let target =
+        t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(clients.len() as u64)));
     let parts = Arc::new(split_ranges(size, None, target));
     emit(serde_json::json!({"ev": "total", "n": size}));
     let next = Arc::new(AtomicUsize::new(0));
@@ -203,7 +204,8 @@ fn load_trust(job: &Job) -> Result<Trust, String> {
     let mut trust = Trust::default();
     if let Some(path) = &job.ca {
         let pem = fs::read(path).map_err(|e| format!("cannot read the CA bundle {}: {e}", path.display()))?;
-        let store = wreq::tls::trust::CertStore::from_pem_stack(pem).map_err(|e| format!("bad CA bundle {}: {}", path.display(), reason(&e)))?;
+        let store = wreq::tls::trust::CertStore::from_pem_stack(pem)
+            .map_err(|e| format!("bad CA bundle {}: {}", path.display(), reason(&e)))?;
         trust.store = Some(store);
     }
     if let Some((chain, key)) = &job.identity {
@@ -214,7 +216,13 @@ fn load_trust(job: &Job) -> Result<Trust, String> {
     Ok(trust)
 }
 
-fn build_client(job: &Job, trust: &Trust, jar: &Arc<wreq::cookie::Jar>, proxy: Option<&str>, ciphers: Option<&Cipher>) -> Result<Client, String> {
+fn build_client(
+    job: &Job,
+    trust: &Trust,
+    jar: &Arc<wreq::cookie::Jar>,
+    proxy: Option<&str>,
+    ciphers: Option<&Cipher>,
+) -> Result<Client, String> {
     let t = &job.tuning;
     // OpenSSL checks key sizes while it verifies the chain, so an unverified session has no level
     let level = if job.verify { ciphers.map_or(job.level, |c| c.1) } else { 0 };
@@ -224,14 +232,20 @@ fn build_client(job: &Job, trust: &Trust, jar: &Arc<wreq::cookie::Jar>, proxy: O
         .connect_timeout(Duration::from_secs_f64(t.connect_timeout))
         .tls_cert_verification(job.verify)
         .cookie_provider(jar.clone())
-        .redirect(if job.prepared { wreq::redirect::Policy::none() } else { wreq::redirect::Policy::limited(job.max_redirects) })
+        .redirect(if job.prepared {
+            wreq::redirect::Policy::none()
+        } else {
+            wreq::redirect::Policy::limited(job.max_redirects)
+        })
         .tls_info(level > 0);
     if let Some(name) = &job.emulation {
         let named = |kind: &str, value: &str| format!("unknown emulation {kind} {value}");
         let profile: wreq_util::Profile =
             serde_json::from_value(serde_json::Value::String(name.clone())).map_err(|_| named("profile", name))?;
         let platform: wreq_util::Platform = match &job.platform {
-            Some(p) => serde_json::from_value(serde_json::Value::String(p.clone())).map_err(|_| named("platform", p))?,
+            Some(p) => {
+                serde_json::from_value(serde_json::Value::String(p.clone())).map_err(|_| named("platform", p))?
+            }
             None => wreq_util::Platform::default(),
         };
         let emulation = wreq_util::Emulation::builder()
@@ -244,7 +258,8 @@ fn build_client(job: &Job, trust: &Trust, jar: &Arc<wreq::cookie::Jar>, proxy: O
     }
     if let Some((list, _)) = ciphers {
         // the TLS 1.3 suites stay in the given order, as OpenSSL offers them
-        let options = wreq::tls::TlsOptions::builder().cipher_list(list.clone()).preserve_tls13_cipher_list(true).build();
+        let options =
+            wreq::tls::TlsOptions::builder().cipher_list(list.clone()).preserve_tls13_cipher_list(true).build();
         b = b.tls_options(options);
     }
     if let Some(store) = &trust.store {
@@ -352,11 +367,10 @@ async fn main() {
     let mut known: HashMap<(Option<&str>, Option<usize>), usize> = HashMap::new();
     for seg in &job.segments {
         let group = *known.entry((seg.proxy.as_deref(), seg.ciphers)).or_insert_with(|| {
-            let built = seg
-                .ciphers
-                .map(|i| job.ciphers.get(i).ok_or(format!("no cipher list {i}")))
-                .transpose()
-                .and_then(|list| (0..workers).map(|_| build_client(&job, &trust, &jar, seg.proxy.as_deref(), list)).collect());
+            let built =
+                seg.ciphers.map(|i| job.ciphers.get(i).ok_or(format!("no cipher list {i}"))).transpose().and_then(
+                    |list| (0..workers).map(|_| build_client(&job, &trust, &jar, seg.proxy.as_deref(), list)).collect(),
+                );
             groups.push(built.unwrap_or_else(|m| fatal(m)));
             groups.len() - 1
         });
@@ -444,7 +458,10 @@ mod tests {
         let jar = Arc::default();
         let verified = job(r#","level":2,"ciphers":[["DEFAULT",1]]"#);
         assert_eq!(build_client(&verified, &Trust::default(), &jar, None, None).unwrap().level, 2);
-        assert_eq!(build_client(&verified, &Trust::default(), &jar, None, Some(&verified.ciphers[0])).unwrap().level, 1);
+        assert_eq!(
+            build_client(&verified, &Trust::default(), &jar, None, Some(&verified.ciphers[0])).unwrap().level,
+            1
+        );
         let unverified = job(r#","level":2,"verify":false"#);
         assert_eq!(build_client(&unverified, &Trust::default(), &jar, None, None).unwrap().level, 0);
     }
