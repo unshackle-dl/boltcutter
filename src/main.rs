@@ -11,7 +11,9 @@ mod fetch;
 mod parts;
 mod ranges;
 
-use fetch::{dev_path, download, probe, reason, report, Client, Ctx, Fail, Flag, Grants, Route, Stop};
+use fetch::{
+    dev_path, download, probe, reason, report, retry_after_secs, Client, Ctx, Fail, Flag, Grants, Heads, Route, Stop,
+};
 use parts::{split_ranges, PartFail, Parts};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -160,6 +162,9 @@ struct Job {
     /// Split the one URL into ranged parts when the server allows it.
     #[serde(default, skip_serializing)]
     ranged: bool,
+    /// The requests session has response hooks: each response waits for their verdict before its body.
+    #[serde(default, skip_serializing)]
+    hooks: bool,
     /// Bytes to ask for in each want event of a speed-limited batch; 0 is no limit.
     #[serde(default, skip_serializing)]
     grant: u64,
@@ -194,7 +199,7 @@ impl Job {
     }
 }
 
-/// A line on stdin: a job, or a grant of bytes for the job of that id.
+/// A line on stdin: a job, a grant of bytes, or the verdict of the response hooks on head n, for the job of that id.
 #[derive(Deserialize)]
 struct Line {
     id: u64,
@@ -202,6 +207,13 @@ struct Line {
     job: Option<Job>,
     #[serde(default)]
     grant: Option<u64>,
+    #[serde(default)]
+    head: Option<u64>,
+    #[serde(default)]
+    verdict: Option<String>,
+    /// The Retry-After value of the response that a raising hook carries.
+    #[serde(default)]
+    retry_after: Option<String>,
 }
 
 fn yes() -> bool {
@@ -411,6 +423,7 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
                     }
                     emit(serde_json::json!({
                         "ev": "ranged_failed", "kind": fail.kind, "status": fail.status, "message": fail.message,
+                        "head": fail.head,
                     }));
                     if fail.permanent() {
                         report(seg.index, &fail);
@@ -494,6 +507,7 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
         max_redirects: job.max_redirects,
         mounts: job.mounts,
         errors: AtomicU32::new(0),
+        heads: job.hooks.then(Heads::default),
     });
     {
         let mut current = CURRENT.lock().unwrap();
@@ -570,11 +584,15 @@ async fn main() {
             let Ok(line) = line else { break };
             let job = match serde_json::from_str::<Line>(&line) {
                 Ok(Line { id, job: Some(job), .. }) => Ok((id, job)),
-                Ok(Line { id, grant: Some(n), .. }) => {
-                    // a grant for a job that has ended goes nowhere
+                Ok(Line { id, grant, head, verdict, retry_after, .. }) if grant.is_some() || head.is_some() => {
+                    // a grant or a verdict for a job that has ended goes nowhere
                     if let Some((_, ctx)) = CURRENT.lock().unwrap().as_ref().filter(|(job, _)| *job == id) {
-                        if let Some(grants) = &ctx.grants {
+                        if let (Some(n), Some(grants)) = (grant, &ctx.grants) {
                             grants.give(n);
+                        }
+                        if let (Some(n), Some(heads)) = (head, &ctx.heads) {
+                            let after = retry_after.as_deref().and_then(retry_after_secs);
+                            heads.answer(n, verdict.unwrap_or_default(), after);
                         }
                     }
                     continue;

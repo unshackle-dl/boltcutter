@@ -98,6 +98,7 @@ mod tests {
             max_redirects: 10,
             mounts: Vec::new(),
             errors: AtomicU32::new(0),
+            heads: None,
         };
         let dir = crate::tests::scratch("parts");
         let path = dir.join("file");
