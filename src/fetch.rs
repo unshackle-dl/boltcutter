@@ -5,6 +5,7 @@
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
 use crate::{emit, Segment, Tuning};
 use futures_util::StreamExt;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -98,6 +99,8 @@ pub struct Fail {
     pub retry_after: Option<f64>,
     pub errno: Option<i32>,
     pub note: Option<String>,
+    /// The head event whose response hook failed this try.
+    pub head: Option<u64>,
 }
 
 impl Fail {
@@ -112,6 +115,11 @@ impl Fail {
     /// permanent_status(): a client error that no retry can fix; 408 and 429 are transient.
     pub fn permanent(&self) -> bool {
         matches!(self.status, Some(s) if (400..500).contains(&s) && s != 408 && s != 429)
+    }
+
+    /// A failure that every retry would repeat: a full disk, or response hooks that need what boltcutter cannot give.
+    pub fn fatal(&self) -> bool {
+        self.kind == "disk" || self.kind == "hook_stop"
     }
 
     /// An OSError of one file; the message names it, as Python's does.
@@ -374,6 +382,8 @@ pub struct Ctx {
     pub mounts: Vec<(String, Option<usize>)>,
     /// Failures with no progress since the adaptive worker count last read them.
     pub errors: AtomicU32,
+    /// The response heads that wait for the verdict of the response hooks, for a requests session that has any.
+    pub heads: Option<Heads>,
 }
 
 impl Ctx {
@@ -381,6 +391,87 @@ impl Ctx {
     pub fn route(&self, url: &str) -> usize {
         let starts = |prefix: &str| url.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix));
         self.mounts.iter().find(|(prefix, _)| starts(prefix)).and_then(|m| m.1).map_or(0, |i| i + 1)
+    }
+}
+
+/// The most bytes of an error body that a head event carries: requests reads the whole body, and error pages are small.
+const HOOK_BODY: usize = 1 << 20;
+
+/// The responses of a job whose requests session has response hooks. Python runs the hooks on the head event of each
+/// response, each redirect hop included, and a verdict line on stdin answers it.
+#[derive(Default)]
+pub struct Heads {
+    next: AtomicU64,
+    waiting: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Answer>>>,
+}
+
+/// A verdict on a head, and the Retry-After seconds of the response that a raising hook carries.
+type Answer = (String, Option<f64>);
+
+impl Heads {
+    /// Hands the verdict on head n, and the Retry-After seconds of the response that a raising hook carries, to it.
+    pub fn answer(&self, n: u64, verdict: String, retry_after: Option<f64>) {
+        if let Some(tx) = self.waiting.lock().unwrap().remove(&n) {
+            let _ = tx.send((verdict, retry_after));
+        }
+    }
+
+    /// Sends the request and the head of resp, with the body of an error status, and waits for the verdict: go, retry
+    /// when a hook raised, or stop when the hooks need what boltcutter cannot give. A failed response closes its
+    /// connection.
+    async fn ask(
+        &self,
+        index: usize,
+        url: &str,
+        sent: &[(&str, &str)],
+        resp: &mut wreq::Response,
+        read_timeout: Duration,
+    ) -> Result<(), Fail> {
+        let status = resp.status().as_u16();
+        let body = if status >= 400 { error_body(resp, read_timeout).await? } else { None };
+        // Latin-1, as http.client reads header values: each byte is one char, so Python gets the bytes back
+        let latin1 = |b: &[u8]| b.iter().map(|&c| char::from(c)).collect::<String>();
+        let headers: Vec<(&str, String)> =
+            resp.headers().iter().map(|(k, v)| (k.as_str(), latin1(v.as_bytes()))).collect();
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.waiting.lock().unwrap().insert(n, tx);
+        emit(serde_json::json!({
+            "ev": "head", "n": n, "index": index, "url": url, "request_headers": sent, "status": status,
+            "headers": headers, "body": body.as_deref().map(latin1),
+        }));
+        let (verdict, retry_after) = rx.await.unwrap_or_default();
+        if verdict == "go" {
+            return Ok(());
+        }
+        resp.forbid_recycle();
+        let kind = if verdict == "retry" { "hook" } else { "hook_stop" };
+        let message = "a response hook failed the response".into();
+        Err(Fail { message, kind, retry_after, head: Some(n), ..Default::default() })
+    }
+}
+
+/// The body of an error response for the hooks, or None when it is longer than HOOK_BODY. Each read has the read
+/// timeout, as in requests; a body that stalls or breaks fails the try, as its read in a hook would.
+async fn error_body(resp: &mut wreq::Response, limit: Duration) -> Result<Option<Vec<u8>>, Fail> {
+    use http_body::Body as _;
+    if resp.content_length().is_some_and(|n| n > HOOK_BODY as u64) {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    loop {
+        let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut *resp).poll_frame(cx));
+        let frame = match tokio::time::timeout(limit, next).await {
+            Err(_) => return Err(Fail::io("operation timed out")),
+            Ok(None) => return Ok(Some(body)),
+            Ok(Some(frame)) => frame.map_err(|e| Fail::io(reason(&e)))?,
+        };
+        if let Ok(data) = frame.into_data() {
+            body.extend_from_slice(&data);
+            if body.len() > HOOK_BODY {
+                return Ok(None);
+            }
+        }
     }
 }
 
@@ -571,8 +662,14 @@ fn cookie_event(url: impl std::fmt::Display, headers: &HeaderMap) {
 
 /// Sends a GET, timed like the read timeout of download(): connect plus read. A prepared segment follows its redirects
 /// here as requests does: each hop has its own timeout, the route of its own URL, a new Cookie header from the jar,
-/// and drops Authorization when requests would.
-async fn send(client: &Client, ctx: &Ctx, url: &str, headers: &[(String, String)]) -> Result<wreq::Response, Fail> {
+/// and drops Authorization when requests would. Each response waits for the verdict of the response hooks, if any.
+async fn send(
+    client: &Client,
+    ctx: &Ctx,
+    index: usize,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<wreq::Response, Fail> {
     let t = &ctx.tuning;
     let limit = Duration::from_secs_f64(t.connect_timeout + t.read_timeout);
     let mut url = url.to_owned();
@@ -582,18 +679,25 @@ async fn send(client: &Client, ctx: &Ctx, url: &str, headers: &[(String, String)
     loop {
         let route = &client.routes[ctx.route(&url)];
         let mut rb = route.http.get(&url);
-        for (k, v) in headers.iter() {
-            if cookie.is_none() || !k.eq_ignore_ascii_case("cookie") {
-                rb = rb.header(k.as_str(), v.as_str());
-            }
+        let sent = || {
+            headers
+                .iter()
+                .filter(|(k, _)| cookie.is_none() || !k.eq_ignore_ascii_case("cookie"))
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .chain(cookie.as_deref().map(|c| ("Cookie", c)))
+        };
+        for (k, v) in sent() {
+            rb = rb.header(k, v);
         }
-        if let Some(value) = &cookie {
-            rb = rb.header("Cookie", value.as_str());
-        }
-        let resp = tokio::time::timeout(limit, rb.send())
+        let mut resp = tokio::time::timeout(limit, rb.send())
             .await
             .map_err(|_| Fail::io("operation timed out"))?
             .map_err(Fail::send)?;
+        // requests runs the hooks before it stores the cookies of the response
+        if let Some(heads) = &ctx.heads {
+            let sent: Vec<_> = sent().collect();
+            heads.ask(index, &url, &sent, &mut resp, Duration::from_secs_f64(t.read_timeout)).await?;
+        }
         // the HTTP session keeps the cookies of each redirect hop and of the response, as it keeps those of its own
         if let Some(history) = resp.extensions().get::<wreq::redirect::History>() {
             for hop in history {
@@ -796,7 +900,7 @@ impl Transfer<'_> {
         }
         let range_value = header(&headers, "range");
         let resp = tokio::select! {
-            r = send(self.client, self.ctx, &self.seg.url, &headers) => r?,
+            r = send(self.client, self.ctx, self.seg.index, &self.seg.url, &headers) => r?,
             () = self.stop.wait() => return Ok(Step::Stopped),
         };
         let head = Head::read(&resp);
@@ -1000,7 +1104,7 @@ impl Transfer<'_> {
         }
         let progress = if self.item_range && self.part.is_none() { 0 } else { self.kept() };
         let gain = progress.checked_sub(self.secured);
-        let (action, limit, tries) = self.budget.on_failure(t, fail.outage(), gain, self.item_range, disk);
+        let (action, limit, tries) = self.budget.on_failure(t, fail.outage(), gain, self.item_range, fail.fatal());
         if action == Action::GiveUp {
             fail.note = Some(format!(
                 "gave up after {} failed attempts over {:.0}s",
@@ -1020,7 +1124,7 @@ impl Transfer<'_> {
             "ev": "retry", "index": self.seg.index, "file": file.file_name().map(|n| n.to_string_lossy()),
             "action": if action == Action::Resume { "resume" } else { "retry" }, "kind": fail.kind,
             "status": fail.status, "message": fail.message, "tries": tries, "limit": limit, "delay": delay,
-            "failures": self.budget.failures, "resumes": self.budget.resumes,
+            "failures": self.budget.failures, "resumes": self.budget.resumes, "head": fail.head,
         }));
         Ok(delay)
     }
@@ -1098,7 +1202,7 @@ pub async fn download(
 pub fn report(index: usize, fail: &Fail) {
     emit(serde_json::json!({
         "ev": "error", "index": index, "kind": fail.kind, "message": fail.message,
-        "status": fail.status, "errno": fail.errno, "note": fail.note,
+        "status": fail.status, "errno": fail.errno, "note": fail.note, "head": fail.head,
     }));
 }
 
@@ -1109,7 +1213,7 @@ pub async fn probe(client: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
     set_header(&mut hdrs, "Range", "bytes=0-0".into());
     let stop = Stop::new(&ctx.cancel);
     let resp = tokio::select! {
-        r = send(client, ctx, &seg.url, &hdrs) => r.ok()?,
+        r = send(client, ctx, seg.index, &seg.url, &hdrs) => r.ok()?,
         () = stop.wait() => return None,
     };
     let head = Head::read(&resp);
@@ -1394,13 +1498,126 @@ pub(crate) mod tests {
         };
         let client = Client { routes: vec![marked("default"), marked("adapter")] };
         let resp =
-            send(&client, &ctx, &format!("http://127.0.0.1:{other}/a"), &[]).await.map_err(|f| f.message).unwrap();
+            send(&client, &ctx, 0, &format!("http://127.0.0.1:{other}/a"), &[]).await.map_err(|f| f.message).unwrap();
         assert_eq!(resp.bytes().await.unwrap().as_ref(), b"data");
         let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
             list.iter().map(|(p, r)| ((*p).to_owned(), (*r).to_owned())).collect()
         };
         assert_eq!(*mounted_seen.lock().unwrap(), pairs(&[("/b", "adapter")]));
         assert_eq!(*other_seen.lock().unwrap(), pairs(&[("/a", "default"), ("/seg", "default")]));
+    }
+
+    fn hooked() -> Arc<Ctx> {
+        Arc::new(Ctx { heads: Some(Heads::default()), ..ctx() })
+    }
+
+    /// The head event of ctx that waits for a verdict, within a deadline.
+    async fn waiting(ctx: &Ctx) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(&n) = ctx.heads.as_ref().unwrap().waiting.lock().unwrap().keys().next() {
+                return n;
+            }
+            assert!(Instant::now() < deadline, "no head waits for a verdict");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn answer(ctx: &Ctx, verdict: &str) {
+        let n = waiting(ctx).await;
+        ctx.heads.as_ref().unwrap().answer(n, verdict.to_owned(), None);
+    }
+
+    #[tokio::test]
+    async fn a_hooked_response_waits_for_the_verdict_and_a_failed_one_is_a_hook_failure() {
+        let (port, seen, _) = routing();
+        let ctx = hooked();
+        let client = client();
+        let url = format!("http://127.0.0.1:{port}/seg");
+        for (verdict, kind) in [("go", None), ("retry", Some("hook")), ("stop", Some("hook_stop"))] {
+            let (c, u, task_ctx) = (client.clone(), url.clone(), ctx.clone());
+            let sent =
+                tokio::spawn(async move { send(&c, &task_ctx, 0, &u, &[]).await.map(|_| ()).map_err(|f| f.kind) });
+            answer(&ctx, verdict).await;
+            assert_eq!(sent.await.unwrap().err(), kind, "{verdict}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert!(Fail { kind: "hook_stop", ..Default::default() }.fatal());
+        assert!(!Fail { kind: "hook", ..Default::default() }.fatal());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_a_download_that_waits_for_a_verdict() {
+        let (port, _, _) = routing();
+        let dir = scratch("hookcancel");
+        let ctx = hooked();
+        let client = client();
+        let seg = Segment {
+            index: 0,
+            url: format!("http://127.0.0.1:{port}/seg"),
+            path: dir.join("0.bin"),
+            headers: Vec::new(),
+            proxy: None,
+        };
+        let task_ctx = ctx.clone();
+        let done = tokio::spawn(async move {
+            download(&client, &task_ctx, &seg, &seg.path, None, Stop::new(&task_ctx.cancel), None)
+                .await
+                .is_ok_and(|n| n.is_none())
+        });
+        waiting(&ctx).await;
+        ctx.cancel.set();
+        assert!(tokio::time::timeout(Duration::from_secs(10), done).await.unwrap().unwrap());
+        assert!(!dir.join("0.bin").exists());
+    }
+
+    /// A loopback HTTP/1.1 origin that keeps each connection open and answers each request with a 403 and a short body.
+    /// Gives the port and the connection number of each request.
+    fn keep_alive() -> (u16, Arc<Mutex<Vec<u32>>>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let log = served.clone();
+        std::thread::spawn(move || {
+            for (conn, stream) in (0..).zip(listener.incoming()) {
+                let mut stream = stream.unwrap();
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if line == "\r\n" => {
+                                log.lock().unwrap().push(conn);
+                                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\n\r\nnope");
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+        (port, served)
+    }
+
+    #[tokio::test]
+    async fn a_failed_verdict_keeps_its_connection_out_of_the_pool() {
+        let (port, served) = keep_alive();
+        let ctx = hooked();
+        let client = client();
+        let url = format!("http://127.0.0.1:{port}/seg");
+        for verdict in ["go", "retry", "go"] {
+            let (c, u, task_ctx) = (client.clone(), url.clone(), ctx.clone());
+            let sent = tokio::spawn(async move { send(&c, &task_ctx, 0, &u, &[]).await.map(drop).map_err(|f| f.kind) });
+            answer(&ctx, verdict).await;
+            assert_eq!(sent.await.unwrap().is_ok(), verdict == "go");
+        }
+        let served = served.lock().unwrap().clone();
+        assert_eq!(served.len(), 3);
+        assert_ne!(served[2], served[1], "the request after a failed verdict reused its connection: {served:?}");
     }
 
     pub(crate) fn ctx() -> Ctx {
@@ -1418,6 +1635,7 @@ pub(crate) mod tests {
             max_redirects: 10,
             mounts: Vec::new(),
             errors: std::sync::atomic::AtomicU32::new(0),
+            heads: None,
         }
     }
 

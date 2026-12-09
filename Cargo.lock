@@ -70,6 +70,7 @@ dependencies = [
  "btls",
  "flate2",
  "futures-util",
+ "http-body",
  "httpdate",
  "serde",
  "serde_json",
