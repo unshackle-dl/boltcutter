@@ -693,23 +693,33 @@ async fn send(
             .await
             .map_err(|_| Fail::io("operation timed out"))?
             .map_err(Fail::send)?;
-        // requests runs the hooks before it stores the cookies of the response
+        // the HTTP session keeps the cookies of each redirect hop and of the response, as it keeps those of its own
+        let keep = |resp: &wreq::Response| {
+            if let Some(history) = resp.extensions().get::<wreq::redirect::History>() {
+                for hop in history {
+                    cookie_event(&hop.previous, &hop.headers);
+                }
+            }
+            if ctx.prepared {
+                for value in resp.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()) {
+                    ctx.set.add(value, resp.uri().to_string());
+                }
+            }
+            cookie_event(resp.uri(), resp.headers());
+        };
+        // requests runs the hooks before it stores the cookies of the response, RnetSession after
+        if !ctx.prepared {
+            keep(&resp);
+        }
         if let Some(heads) = &ctx.heads {
             let sent: Vec<_> = sent().collect();
-            heads.ask(index, &url, &sent, &mut resp, Duration::from_secs_f64(t.read_timeout)).await?;
-        }
-        // the HTTP session keeps the cookies of each redirect hop and of the response, as it keeps those of its own
-        if let Some(history) = resp.extensions().get::<wreq::redirect::History>() {
-            for hop in history {
-                cookie_event(&hop.previous, &hop.headers);
-            }
+            // an rnet client follows the redirects itself, so its hooks see only the final response and its URL
+            let at = if ctx.prepared { url.clone() } else { resp.uri().to_string() };
+            heads.ask(index, &at, &sent, &mut resp, Duration::from_secs_f64(t.read_timeout)).await?;
         }
         if ctx.prepared {
-            for value in resp.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()) {
-                ctx.set.add(value, resp.uri().to_string());
-            }
+            keep(&resp);
         }
-        cookie_event(resp.uri(), resp.headers());
         if let Some(refused) = weak_key(&resp, route) {
             return Err(Fail::tls(format!("{}: {refused}", resp.uri().host().unwrap_or_default())));
         }
@@ -1544,6 +1554,24 @@ pub(crate) mod tests {
         assert_eq!(seen.lock().unwrap().len(), 3);
         assert!(Fail { kind: "hook_stop", ..Default::default() }.fatal());
         assert!(!Fail { kind: "hook", ..Default::default() }.fatal());
+    }
+
+    #[tokio::test]
+    async fn an_unprepared_segment_asks_once_for_the_response_after_its_redirects() {
+        let (port, seen, redirects) = routing();
+        redirects.lock().unwrap().push(("/a".into(), "/b".into()));
+        let ctx = hooked();
+        let task_ctx = ctx.clone();
+        let sent = tokio::spawn(async move {
+            let url = format!("http://127.0.0.1:{port}/a");
+            let http = wreq::Client::builder().redirect(wreq::redirect::Policy::limited(9)).build().unwrap();
+            let client = Client { routes: vec![Route { http, level: 0, checked: Arc::default() }] };
+            send(&client, &task_ctx, 0, &url, &[]).await.map(|r| r.uri().path().to_owned()).map_err(|f| f.message)
+        });
+        answer(&ctx, "go").await;
+        assert_eq!(sent.await.unwrap().unwrap(), "/b");
+        assert_eq!(ctx.heads.as_ref().unwrap().next.load(Ordering::Relaxed), 1);
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
