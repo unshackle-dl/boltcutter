@@ -718,7 +718,7 @@ mod tests {
     async fn a_batch_whose_last_rename_fails_after_its_claim_never_ends_ok() {
         let port = serving();
         let (n, workers) = (8, 8);
-        let client = Client { http: wreq::Client::new(), level: 0, checked: Arc::default() };
+        let client = crate::fetch::tests::client();
         for round in 0..200 {
             let dir = crate::tests::scratch(&format!("rename-{round}"));
             let segments = (0..n)
@@ -733,7 +733,6 @@ mod tests {
                         path: path.into(),
                         headers: Vec::new(),
                         proxy: None,
-                        ciphers: None,
                     }
                 })
                 .collect();

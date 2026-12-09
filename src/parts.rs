@@ -96,6 +96,7 @@ mod tests {
             anywhere: None,
             prepared: false,
             max_redirects: 10,
+            mounts: Vec::new(),
             errors: AtomicU32::new(0),
         };
         let dir = crate::tests::scratch("parts");
@@ -106,9 +107,8 @@ mod tests {
             path: path.clone(),
             headers: Vec::new(),
             proxy: None,
-            ciphers: None,
         };
-        let client = Client { http: wreq::Client::new(), level: 0, checked: Arc::default() };
+        let client = crate::fetch::tests::client();
         let parts = Parts::create(path.clone(), 30, split_ranges(30, None, 10)).map_err(|f| f.message).unwrap();
         let (a, b, c) = tokio::join!(
             parts.run(&client, &ctx, &seg),

@@ -336,13 +336,19 @@ impl<'a> Stop<'a> {
 /// A leaf certificate as DER and the verdict of weak_key() on its chain.
 pub type Checked = Option<(Vec<u8>, Option<String>)>;
 
-/// The client of one worker, and the OpenSSL security level that Python would hold the server certificates to.
+/// The client of one TLS setting, and the OpenSSL security level that Python would hold the server certificates to.
 #[derive(Clone)]
-pub struct Client {
+pub struct Route {
     pub http: wreq::Client,
     pub level: u8,
     /// The last leaf certificate weak_key() checked, and its verdict: a pooled connection repeats it on each response.
     pub checked: Arc<Mutex<Checked>>,
+}
+
+/// The clients of one worker: routes[0] for a URL with no SSLCiphers adapter, routes[i + 1] for the job cipher i.
+#[derive(Clone)]
+pub struct Client {
+    pub routes: Vec<Route>,
 }
 
 pub struct Ctx {
@@ -363,8 +369,19 @@ pub struct Ctx {
     /// The segments are requests a requests session prepared; see Job::prepared.
     pub prepared: bool,
     pub max_redirects: usize,
+    /// The mount prefixes of the requests session in the order get_adapter tries them, each with the index of its job
+    /// cipher; a prefix with no index is a plain HTTPAdapter.
+    pub mounts: Vec<(String, Option<usize>)>,
     /// Failures with no progress since the adaptive worker count last read them.
     pub errors: AtomicU32,
+}
+
+impl Ctx {
+    /// The route of a URL, as requests' get_adapter picks the adapter: the first prefix the URL starts with.
+    pub fn route(&self, url: &str) -> usize {
+        let starts = |prefix: &str| url.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix));
+        self.mounts.iter().find(|(prefix, _)| starts(prefix)).and_then(|m| m.1).map_or(0, |i| i + 1)
+    }
 }
 
 /// The byte grants of a speed-limited batch. Python holds the one rate budget: a want event asks it for bytes and a
@@ -482,14 +499,14 @@ const ECC_BITS: [u32; 6] = [0, 160, 224, 256, 384, 512];
 /// The certificate a security level refuses: BoringSSL has no levels, so the key sizes and the SHA-1 and MD5
 /// signatures are checked here, on the chain from the leaf through each certificate the server sent that issued the
 /// one before it. The check runs after the response, as wreq has no verify callback.
-fn weak_key(resp: &wreq::Response, client: &Client) -> Option<String> {
+fn weak_key(resp: &wreq::Response, route: &Route) -> Option<String> {
     let info = resp.extensions().get::<wreq::tls::TlsInfo>()?;
     let leaf = info.peer_certificate()?;
-    let mut checked = client.checked.lock().unwrap();
+    let mut checked = route.checked.lock().unwrap();
     if let Some((_, verdict)) = checked.as_ref().filter(|(der, _)| der == leaf) {
         return verdict.clone();
     }
-    let verdict = chain_verdict(info, client.level);
+    let verdict = chain_verdict(info, route.level);
     *checked = Some((leaf.to_vec(), verdict.clone()));
     verdict
 }
@@ -553,8 +570,8 @@ fn cookie_event(url: impl std::fmt::Display, headers: &HeaderMap) {
 }
 
 /// Sends a GET, timed like the read timeout of download(): connect plus read. A prepared segment follows its redirects
-/// here as requests does: each hop has its own timeout, a new Cookie header from the jar, and drops Authorization
-/// when requests would.
+/// here as requests does: each hop has its own timeout, the route of its own URL, a new Cookie header from the jar,
+/// and drops Authorization when requests would.
 async fn send(client: &Client, ctx: &Ctx, url: &str, headers: &[(String, String)]) -> Result<wreq::Response, Fail> {
     let t = &ctx.tuning;
     let limit = Duration::from_secs_f64(t.connect_timeout + t.read_timeout);
@@ -563,7 +580,8 @@ async fn send(client: &Client, ctx: &Ctx, url: &str, headers: &[(String, String)
     let mut cookie = if ctx.prepared { cookie_header(&ctx.set, &url, header(&headers, "cookie")) } else { None };
     let mut hops = 0;
     loop {
-        let mut rb = client.http.get(&url);
+        let route = &client.routes[ctx.route(&url)];
+        let mut rb = route.http.get(&url);
         for (k, v) in headers.iter() {
             if cookie.is_none() || !k.eq_ignore_ascii_case("cookie") {
                 rb = rb.header(k.as_str(), v.as_str());
@@ -588,7 +606,7 @@ async fn send(client: &Client, ctx: &Ctx, url: &str, headers: &[(String, String)
             }
         }
         cookie_event(resp.uri(), resp.headers());
-        if let Some(refused) = weak_key(&resp, client) {
+        if let Some(refused) = weak_key(&resp, route) {
             return Err(Fail::tls(format!("{}: {refused}", resp.uri().host().unwrap_or_default())));
         }
         let Some(next) = ctx.prepared.then(|| redirect_target(&url, &resp)).flatten() else { return Ok(resp) };
@@ -1306,6 +1324,85 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn client() -> Client {
+        Client { routes: vec![Route { http: wreq::Client::new(), level: 0, checked: Arc::default() }] }
+    }
+
+    #[test]
+    fn a_url_takes_the_route_of_the_first_mount_it_starts_with_in_any_case() {
+        let mut ctx = ctx();
+        ctx.mounts = vec![
+            ("https://auth.example/v2/".into(), Some(1)),
+            ("https://auth.example/".into(), Some(0)),
+            ("https://cdn.example/".into(), None),
+            ("https://".into(), Some(2)),
+            ("http://".into(), None),
+        ];
+        assert_eq!(ctx.route("https://AUTH.example/v2/key"), 2);
+        assert_eq!(ctx.route("https://auth.example/login"), 1);
+        assert_eq!(ctx.route("https://cdn.example/seg"), 0);
+        assert_eq!(ctx.route("https://media.example/seg"), 3);
+        assert_eq!(ctx.route("http://auth.example/"), 0);
+        assert_eq!(ctx.route("ftp://auth.example/"), 0);
+    }
+
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A loopback HTTP/1.1 origin that answers a path of its redirects with a 302 to the target and any other path
+    /// with "data". Gives the port, the (path, X-Route) of each request and the redirects to fill.
+    fn routing() -> (u16, Seen, Seen) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, redirects): (Seen, Seen) = (Arc::default(), Arc::default());
+        let (log, targets) = (seen.clone(), redirects.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let path = lines.next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
+                let route = lines
+                    .take_while(|l| !l.is_empty())
+                    .find_map(|l| l.strip_prefix("x-route: ").map(str::to_owned))
+                    .unwrap_or_default();
+                log.lock().unwrap().push((path.clone(), route));
+                let target = targets.lock().unwrap().iter().find(|(from, _)| *from == path).map(|(_, to)| to.clone());
+                let (head, body) = match target {
+                    Some(to) => (format!("302 Found\r\nLocation: {to}\r\nContent-Length: 0"), ""),
+                    None => ("200 OK\r\nContent-Length: 4".to_owned(), "data"),
+                };
+                let _ = stream.write_all(format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n{body}").as_bytes());
+            }
+        });
+        (port, seen, redirects)
+    }
+
+    #[tokio::test]
+    async fn each_redirect_hop_takes_the_route_of_its_own_url() {
+        let (other, other_seen, other_redirects) = routing();
+        let (mounted, mounted_seen, mounted_redirects) = routing();
+        other_redirects.lock().unwrap().push(("/a".into(), format!("http://127.0.0.1:{mounted}/b")));
+        mounted_redirects.lock().unwrap().push(("/b".into(), format!("http://127.0.0.1:{other}/seg")));
+        let mut ctx = ctx();
+        ctx.prepared = true;
+        ctx.mounts = vec![(format!("http://127.0.0.1:{mounted}/"), Some(0)), ("http://".into(), None)];
+        let marked = |name: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-route", name.parse().unwrap());
+            let http = wreq::Client::builder().default_headers(headers).no_proxy().build().unwrap();
+            Route { http, level: 0, checked: Arc::default() }
+        };
+        let client = Client { routes: vec![marked("default"), marked("adapter")] };
+        let resp =
+            send(&client, &ctx, &format!("http://127.0.0.1:{other}/a"), &[]).await.map_err(|f| f.message).unwrap();
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), b"data");
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter().map(|(p, r)| ((*p).to_owned(), (*r).to_owned())).collect()
+        };
+        assert_eq!(*mounted_seen.lock().unwrap(), pairs(&[("/b", "adapter")]));
+        assert_eq!(*other_seen.lock().unwrap(), pairs(&[("/a", "default"), ("/seg", "default")]));
+    }
+
     pub(crate) fn ctx() -> Ctx {
         Ctx {
             tuning: tuning(),
@@ -1319,6 +1416,7 @@ pub(crate) mod tests {
             anywhere: None,
             prepared: false,
             max_redirects: 10,
+            mounts: Vec::new(),
             errors: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -1357,13 +1455,13 @@ pub(crate) mod tests {
         ctx.tuning.read_timeout = 0.4;
         ctx.tuning.retry_wait = 0.0;
         let dir = scratch("drip");
-        let client = Client { http: wreq::Client::new(), level: 0, checked: Arc::default() };
+        let client = client();
         let gap = Duration::from_millis(250);
         for (stall, requests) in [(gap, 1), (Duration::from_millis(1200), 2)] {
             let (port, count) = dripping(gap, stall);
             let path = dir.join(format!("{requests}.mp4"));
             let url = format!("http://127.0.0.1:{port}/seg");
-            let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None, ciphers: None };
+            let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
             let got = download(&client, &ctx, &seg, &path, None, Stop::new(&ctx.cancel), None).await;
             assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
             assert_eq!(fs::read(&path).unwrap(), b"data");
@@ -1404,11 +1502,11 @@ pub(crate) mod tests {
         ctx.tuning.read_timeout = 0.4;
         ctx.tuning.retry_wait = 0.0;
         let dir = scratch("chunked");
-        let client = Client { http: wreq::Client::new(), level: 0, checked: Arc::default() };
+        let client = client();
         let (port, count) = chunked(Duration::from_millis(1500));
         let path = dir.join("seg.mp4");
         let url = format!("http://127.0.0.1:{port}/seg");
-        let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None, ciphers: None };
+        let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
         let got = download(&client, &ctx, &seg, &path, None, Stop::new(&ctx.cancel), None).await;
         assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
         assert_eq!(fs::read(&path).unwrap(), b"data");
@@ -1441,15 +1539,8 @@ pub(crate) mod tests {
         let done = Flag::default();
         let claim = || done.set();
         let ctx = ctx();
-        let segment = Segment {
-            index: 0,
-            url: String::new(),
-            path: seg.clone(),
-            headers: Vec::new(),
-            proxy: None,
-            ciphers: None,
-        };
-        let client = Client { http: wreq::Client::new(), level: 0, checked: Arc::default() };
+        let segment = Segment { index: 0, url: String::new(), path: seg.clone(), headers: Vec::new(), proxy: None };
+        let client = client();
         let stop = Stop { cancel: &ctx.cancel, abort: None, claimed: Some(&done) };
         let finish = Finish { to: &seg, claim: &claim };
         let fail = download(&client, &ctx, &segment, &target, None, stop, Some(finish)).await.unwrap_err();
