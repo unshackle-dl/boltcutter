@@ -11,7 +11,7 @@ mod fetch;
 mod parts;
 mod ranges;
 
-use fetch::{dev_path, download, probe, reason, report, Client, Ctx, Fail, Flag, Grants, Stop};
+use fetch::{dev_path, download, probe, reason, report, Client, Ctx, Fail, Flag, Grants, Route, Stop};
 use parts::{split_ranges, PartFail, Parts};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -87,13 +87,16 @@ struct Segment {
     headers: Vec<(String, String)>,
     #[serde(default)]
     proxy: Option<String>,
-    /// The index in the job ciphers of the SSLCiphers adapter that requests mounts for this URL.
-    #[serde(default)]
-    ciphers: Option<usize>,
 }
 
-/// The cipher list of an SSLCiphers adapter and the security level of its context.
-type Cipher = (String, u8);
+/// An SSLCiphers adapter, sent as an array: its cipher list, the security level of its context, and the PEM chain and
+/// PKCS#8 key of the client certificate loaded into it.
+#[derive(Deserialize, Serialize)]
+struct Cipher {
+    list: String,
+    level: u8,
+    identity: Option<(String, String)>,
+}
 
 /// A job. It serializes only the fields its clients are built from, as the key of the clients kept between jobs: a
 /// field of one job only is skip_serializing.
@@ -124,9 +127,14 @@ struct Job {
     cookies: Vec<(String, String)>,
     #[serde(default = "ten")]
     max_redirects: usize,
-    /// The cipher lists of the SSLCiphers adapters, by the index a segment names.
-    #[serde(default, skip_serializing)]
+    /// The SSLCiphers adapters of the requests session, by the index a mount names.
+    #[serde(default)]
     ciphers: Vec<Cipher>,
+    /// The mount prefixes of the requests session in the order get_adapter tries them, each with the index of its
+    /// SSLCiphers adapter, or none for a plain HTTPAdapter. Each request and each redirect hop takes the TLS settings
+    /// of the first prefix its URL starts with.
+    #[serde(default, skip_serializing)]
+    mounts: Vec<(String, Option<usize>)>,
     /// The OpenSSL security level of a segment with no SSLCiphers adapter.
     #[serde(default)]
     level: u8,
@@ -176,6 +184,9 @@ impl Job {
             ("hedge_factor", Some(t.hedge_factor)),
             ("hedge_min_wait", Some(t.hedge_min_wait)),
         ];
+        if let Some((prefix, Some(i))) = self.mounts.iter().find(|m| m.1.is_some_and(|i| i >= self.ciphers.len())) {
+            return Err(format!("bad job: the mount {prefix} names cipher list {i} of {}", self.ciphers.len()));
+        }
         match times.into_iter().find(|(_, v)| v.is_some_and(|v| !(0.0..=MAX_SECS).contains(&v))) {
             Some((name, Some(v))) => Err(format!("bad job: {name} is {v}, not 0 to {MAX_SECS} seconds")),
             _ => Ok(()),
@@ -239,11 +250,17 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
     first.map_or(Ok(!ctx.cancel.is_set()), Err)
 }
 
-/// The CA bundle and the client certificate of the job, read once for every client.
+/// The CA bundle, the client certificate of the job and that of each SSLCiphers adapter, read once for every client.
 #[derive(Default)]
 struct Trust {
     store: Option<wreq::tls::trust::CertStore>,
     identity: Option<wreq::tls::trust::Identity>,
+    suites: Vec<Option<wreq::tls::trust::Identity>>,
+}
+
+fn identity((chain, key): &(String, String)) -> Result<wreq::tls::trust::Identity, String> {
+    wreq::tls::trust::Identity::from_pkcs8_pem(chain.as_bytes(), key.as_bytes())
+        .map_err(|e| format!("bad client certificate: {}", reason(&e)))
 }
 
 /// The certificates of a CA folder as OpenSSL's capath reads them: only the files named by subject hash (<8 hex>.<n>),
@@ -283,24 +300,34 @@ fn load_trust(job: &Job) -> Result<Trust, String> {
             .map_err(|e| format!("bad CA bundle {}: {}", path.display(), reason(&e)))?;
         trust.store = Some(store);
     }
-    if let Some((chain, key)) = &job.identity {
-        let identity = wreq::tls::trust::Identity::from_pkcs8_pem(chain.as_bytes(), key.as_bytes())
-            .map_err(|e| format!("bad client certificate: {}", reason(&e)))?;
-        trust.identity = Some(identity);
-    }
+    trust.identity = job.identity.as_ref().map(identity).transpose()?;
+    trust.suites =
+        job.ciphers.iter().map(|c| c.identity.as_ref().map(identity).transpose()).collect::<Result<_, _>>()?;
     Ok(trust)
 }
 
-fn build_client(
+/// The routes of one worker: the default TLS settings, then those of each SSLCiphers adapter. The client certificate of
+/// the session goes on every route, as urllib3 loads it into each connection; helper.py keeps a session whose adapter
+/// loads another one on the Python downloader.
+fn build_client(job: &Job, trust: &Trust, jar: &Arc<wreq::cookie::Jar>, proxy: Option<&str>) -> Result<Client, String> {
+    let mut routes = vec![build_route(job, trust, jar, proxy, None, trust.identity.as_ref())?];
+    for (cipher, own) in job.ciphers.iter().zip(&trust.suites) {
+        routes.push(build_route(job, trust, jar, proxy, Some(cipher), trust.identity.as_ref().or(own.as_ref()))?);
+    }
+    Ok(Client { routes })
+}
+
+fn build_route(
     job: &Job,
     trust: &Trust,
     jar: &Arc<wreq::cookie::Jar>,
     proxy: Option<&str>,
     ciphers: Option<&Cipher>,
-) -> Result<Client, String> {
+    identity: Option<&wreq::tls::trust::Identity>,
+) -> Result<Route, String> {
     let t = &job.tuning;
     // OpenSSL checks key sizes while it verifies the chain, so an unverified session has no level
-    let level = if job.verify { ciphers.map_or(job.level, |c| c.1) } else { 0 };
+    let level = if job.verify { ciphers.map_or(job.level, |c| c.level) } else { 0 };
     let mut b = wreq::Client::builder()
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs_f64(t.connect_timeout))
@@ -330,7 +357,7 @@ fn build_client(
             .build();
         b = b.emulation(emulation);
     }
-    if let Some((list, _)) = ciphers {
+    if let Some(Cipher { list, .. }) = ciphers {
         // the TLS 1.3 suites stay in the given order, as OpenSSL offers them
         let options =
             wreq::tls::TlsOptions::builder().cipher_list(list.clone()).preserve_tls13_cipher_list(true).build();
@@ -339,7 +366,7 @@ fn build_client(
     if let Some(store) = &trust.store {
         b = b.tls_cert_store(store.clone());
     }
-    if let Some(identity) = &trust.identity {
+    if let Some(identity) = identity {
         b = b.tls_identity(identity.clone());
     }
     if let Some(secs) = job.timeout {
@@ -356,11 +383,11 @@ fn build_client(
         None if !job.prepared => b,
         None => b.no_proxy(),
     };
-    b.build().map(|http| Client { http, level, checked: Arc::default() }).map_err(|e| reason(&e))
+    b.build().map(|http| Route { http, level, checked: Arc::default() }).map_err(|e| reason(&e))
 }
 
 /// The job protocol version; helper.py runs `boltcutter --protocol` and uses only a binary that answers its own.
-const PROTOCOL: u32 = 6;
+const PROTOCOL: u32 = 7;
 
 /// One URL as requests() downloads it: ranged parts when the job allows them, else one sequential download.
 async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bool) -> bool {
@@ -411,8 +438,8 @@ fn fatal(message: String) -> ! {
     std::process::exit(2);
 }
 
-/// The clients of the earlier jobs, with their connection pools, by the serialized job, proxy and cipher list.
-type Kept = HashMap<(String, Option<String>, Option<Cipher>), Vec<Client>>;
+/// The clients of the earlier jobs, with their connection pools, by the serialized job and proxy.
+type Kept = HashMap<(String, Option<String>), Vec<Client>>;
 
 /// Runs one job on the kept clients, building those it lacks; true when every file downloaded and nothing cancelled it.
 async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kept) -> bool {
@@ -433,22 +460,17 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
     let mut trust = None;
     // only the clients this job uses stay for the next one
     let mut earlier = std::mem::take(kept);
-    // a client group per proxy and cipher list; client_of names the group of each segment
+    // a client group per proxy; client_of names the group of each segment
     let mut groups: Vec<Vec<Client>> = Vec::new();
     let mut client_of = Vec::with_capacity(job.segments.len());
-    let mut known: HashMap<(Option<&str>, Option<usize>), usize> = HashMap::new();
+    let mut known: HashMap<Option<&str>, usize> = HashMap::new();
     for seg in &job.segments {
-        let group = *known.entry((seg.proxy.as_deref(), seg.ciphers)).or_insert_with(|| {
-            let list = seg
-                .ciphers
-                .map(|i| job.ciphers.get(i).ok_or(format!("no cipher list {i}")))
-                .transpose()
-                .unwrap_or_else(|m| fatal(m));
-            let id = (key.clone(), seg.proxy.clone(), list.cloned());
+        let group = *known.entry(seg.proxy.as_deref()).or_insert_with(|| {
+            let id = (key.clone(), seg.proxy.clone());
             let mut clients = earlier.remove(&id).unwrap_or_default();
             while clients.len() < workers {
                 let trust = trust.get_or_insert_with(|| load_trust(&job).unwrap_or_else(|m| fatal(m)));
-                clients.push(build_client(&job, trust, jar, seg.proxy.as_deref(), list).unwrap_or_else(|m| fatal(m)));
+                clients.push(build_client(&job, trust, jar, seg.proxy.as_deref()).unwrap_or_else(|m| fatal(m)));
             }
             groups.push(clients[..workers].to_vec());
             kept.insert(id, clients);
@@ -470,6 +492,7 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
         anywhere,
         prepared: job.prepared,
         max_redirects: job.max_redirects,
+        mounts: job.mounts,
         errors: AtomicU32::new(0),
     });
     {
@@ -673,19 +696,18 @@ mod tests {
         assert!(!any.http1_only && !any.http2_only);
         let h1 = job(r#","http1_only":true"#);
         assert!(h1.http1_only && !h1.http2_only);
-        assert!(build_client(&h1, &Trust::default(), &Arc::default(), None, None).is_ok());
+        assert!(build_client(&h1, &Trust::default(), &Arc::default(), None).is_ok());
     }
 
     #[test]
     fn an_unverified_session_has_no_security_level() {
         let jar = Arc::default();
-        let verified = job(r#","level":2,"ciphers":[["DEFAULT",1]]"#);
-        assert_eq!(build_client(&verified, &Trust::default(), &jar, None, None).unwrap().level, 2);
-        assert_eq!(
-            build_client(&verified, &Trust::default(), &jar, None, Some(&verified.ciphers[0])).unwrap().level,
-            1
-        );
-        let unverified = job(r#","level":2,"verify":false"#);
-        assert_eq!(build_client(&unverified, &Trust::default(), &jar, None, None).unwrap().level, 0);
+        let verified = job(r#","level":2,"ciphers":[["DEFAULT",1,null]]"#);
+        let levels = |job: &Job| -> Vec<u8> {
+            let trust = load_trust(job).unwrap();
+            build_client(job, &trust, &jar, None).unwrap().routes.iter().map(|r| r.level).collect()
+        };
+        assert_eq!(levels(&verified), [2, 1]);
+        assert_eq!(levels(&job(r#","level":2,"verify":false,"ciphers":[["DEFAULT",1,null]]"#)), [0, 0]);
     }
 }
