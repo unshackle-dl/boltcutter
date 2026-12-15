@@ -48,6 +48,7 @@ fn emit(v: serde_json::Value) {
 
 /// The constants of requests.py, sent by helper.tuning() so that Python stays their one source.
 #[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct Tuning {
     max_attempts: u32,
     outage_attempts: u32,
@@ -80,6 +81,7 @@ struct Tuning {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Segment {
     index: usize,
     url: String,
@@ -102,6 +104,7 @@ struct Cipher {
 /// A job. It serializes only the fields its clients are built from, as the key of the clients kept between jobs: a
 /// field of one job only is skip_serializing.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Job {
     #[serde(skip_serializing)]
     workers: usize,
@@ -200,6 +203,7 @@ impl Job {
 
 /// A line on stdin: a job, a grant of bytes, or the verdict of the response hooks on head n, for the job of that id.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Line {
     id: u64,
     #[serde(default)]
@@ -589,12 +593,12 @@ async fn main() {
             std::process::exit(2);
         }
     }
-    let (send, mut jobs) = tokio::sync::mpsc::unbounded_channel::<Result<(u64, Job), String>>();
+    let (send, mut jobs) = tokio::sync::mpsc::unbounded_channel::<(u64, Job)>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             let job = match serde_json::from_str::<Line>(&line) {
-                Ok(Line { id, job: Some(job), .. }) => Ok((id, job)),
+                Ok(Line { id, job: Some(job), .. }) => (id, job),
                 Ok(Line { id, grant, head, verdict, retry_after, .. }) if grant.is_some() || head.is_some() => {
                     // a grant or a verdict for a job that has ended goes nowhere
                     if let Some((_, ctx)) = CURRENT.lock().unwrap().as_ref().filter(|(job, _)| *job == id) {
@@ -608,8 +612,9 @@ async fn main() {
                     }
                     continue;
                 }
-                Ok(_) => Err("a line with no job and no grant".to_owned()),
-                Err(e) => Err(e.to_string()),
+                // a bad line fails at once: a running job would wait for its grant or verdict forever
+                Ok(_) => fatal("bad job: a line with no job and no grant".to_owned()),
+                Err(e) => fatal(format!("bad job: {e}")),
             };
             if send.send(job).is_err() {
                 break;
@@ -619,8 +624,7 @@ async fn main() {
     });
     let jar = Arc::new(wreq::cookie::Jar::default());
     let mut kept = Kept::new();
-    while let Some(job) = jobs.recv().await {
-        let (id, job) = job.unwrap_or_else(|e| fatal(format!("bad job: {e}")));
+    while let Some((id, job)) = jobs.recv().await {
         job.check().unwrap_or_else(|m| fatal(m));
         let ok = run_job(id, job, &jar, &mut kept).await;
         emit(serde_json::json!({"ev": "done", "job": id, "ok": ok}));
@@ -758,6 +762,26 @@ mod tests {
             fs::write(dir.join(format!("0a1b2c3d.{i}")), format!("{i}")).unwrap();
         }
         assert_eq!(ca_folder(&dir).unwrap(), b"0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    }
+
+    #[test]
+    fn a_job_with_a_field_this_binary_does_not_know_is_refused() {
+        let line = |job: &str| {
+            serde_json::from_str::<Line>(&format!(r#"{{"id":1,"job":{job}}}"#)).err().map(|e| e.to_string())
+        };
+        let json = |extra: &str, tuning: &str, segments: &str| {
+            format!(r#"{{"workers":1,"tuning":{tuning},"segments":[{segments}]{extra}}}"#)
+        };
+        assert_eq!(line(&json("", TUNING, "")), None);
+        let more = TUNING.replacen('{', r#"{"new":1,"#, 1);
+        for bad in [
+            json(r#","new":1"#, TUNING, ""),
+            json("", &more, ""),
+            json("", TUNING, r#"{"index":0,"url":"u","path":"p","new":1}"#),
+        ] {
+            assert!(line(&bad).is_some_and(|e| e.starts_with("unknown field `new`")), "{bad}");
+        }
+        assert!(serde_json::from_str::<Line>(r#"{"id":1,"grant":1,"new":1}"#).is_err());
     }
 
     #[test]
