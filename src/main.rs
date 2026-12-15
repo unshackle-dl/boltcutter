@@ -3,8 +3,7 @@
 //! Reads JSON job lines from stdin, one job after another, and writes JSON-line events to stdout; the events of a job
 //! end with a done event that names it. The clients, and so their connection pools, stay for the next job. End of
 //! stdin, or a stdout write that fails, cancels the running job and ends the process, so the helper never outlives its
-//! parent. A batch runs as requests() in
-//! unshackle/core/downloaders/requests.py runs it (batch.rs), and each file follows download() (fetch.rs).
+//! parent. batch.rs runs a segment batch, fetch.rs downloads one file and parts.rs the ranged parts of one file.
 
 mod batch;
 mod fetch;
@@ -224,19 +223,21 @@ fn ten() -> usize {
     10
 }
 
-/// dispatch_parts(): pre-size the save path beside an empty .!dev control file, then download the parts into their
-/// offsets, one client each. True when every part arrived, false on a cancel; the first part failure is the error.
-async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u64) -> Result<bool, Fail> {
+/// Pre-size the save path beside an empty .!dev control file, then download the parts into their offsets, one client
+/// each. True when every part arrived, false on a cancel. The error is the first part failure, with the bytes before
+/// the first part that is not complete.
+async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u64) -> Result<bool, (Fail, u64)> {
     let t = &ctx.tuning;
     let save = &seg.path;
     if let Some(parent) = save.parent() {
-        fs::create_dir_all(parent).map_err(|e| Fail::file(e, parent))?;
+        fs::create_dir_all(parent).map_err(|e| (Fail::file(e, parent), 0))?;
     }
     let control = dev_path(save);
-    fs::write(&control, b"").map_err(|e| Fail::file(e, &control))?;
+    fs::write(&control, b"").map_err(|e| (Fail::file(e, &control), 0))?;
     let target =
         t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(clients.len() as u64)));
-    let parts = Arc::new(Parts::create(save.clone(), size, split_ranges(size, None, target))?);
+    let parts = Parts::create(save.clone(), size, split_ranges(size, None, target)).map_err(|fail| (fail, 0))?;
+    let parts = Arc::new(parts);
     emit(serde_json::json!({"ev": "total", "n": size}));
     let tasks: Vec<_> = clients
         .into_iter()
@@ -249,7 +250,7 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
     let mut first = None;
     for task in tasks {
         match task.await {
-            // only the first failure in time counts, as in dispatch_parts
+            // only the first failure in time counts
             Ok(Err(PartFail { fail, first: true })) => {
                 first.get_or_insert(fail);
             }
@@ -259,7 +260,13 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
             }
         }
     }
-    first.map_or(Ok(!ctx.cancel.is_set()), Err)
+    first.map_or(Ok(!ctx.cancel.is_set()), |fail| Err((fail, parts.whole())))
+}
+
+/// Makes the first n bytes of a ranged download the .!dev partial that a sequential download resumes.
+fn keep(save: &std::path::Path, n: u64) -> std::io::Result<()> {
+    fs::OpenOptions::new().write(true).open(save)?.set_len(n)?;
+    fs::rename(save, dev_path(save))
 }
 
 /// The CA bundle, the client certificate of the job and that of each SSLCiphers adapter, read once for every client.
@@ -319,8 +326,8 @@ fn load_trust(job: &Job) -> Result<Trust, String> {
 }
 
 /// The routes of one worker: the default TLS settings, then those of each SSLCiphers adapter. The client certificate of
-/// the session goes on every route, as urllib3 loads it into each connection; helper.py keeps a session whose adapter
-/// loads another one on the Python downloader.
+/// the session goes on every route, as urllib3 loads it into each connection; helper.py refuses a session whose adapter
+/// loads another one.
 fn build_client(job: &Job, trust: &Trust, jar: &Arc<wreq::cookie::Jar>, proxy: Option<&str>) -> Result<Client, String> {
     let mut routes = vec![build_route(job, trust, jar, proxy, None, trust.identity.as_ref())?];
     for (cipher, own) in job.ciphers.iter().zip(&trust.suites) {
@@ -401,7 +408,8 @@ fn build_route(
 /// The job protocol version; helper.py runs `boltcutter --protocol` and uses only a binary that answers its own.
 const PROTOCOL: u32 = 7;
 
-/// One URL as requests() downloads it: ranged parts when the job allows them, else one sequential download.
+/// One URL: ranged parts when the job allows them, else one sequential download. A failed ranged download goes on as a
+/// sequential one, from the first gap.
 async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bool) -> bool {
     let seg = Arc::new(seg);
     if ranged_ok {
@@ -415,9 +423,12 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
                     }
                     return done || ctx.cancel.is_set();
                 }
-                Err(fail) => {
-                    let _ = fs::remove_file(&seg.path);
-                    let _ = fs::remove_file(dev_path(&seg.path));
+                Err((fail, whole)) => {
+                    let resumes = whole > 0 && !fail.permanent() && !ctx.cancel.is_set();
+                    if !resumes || keep(&seg.path, whole).is_err() {
+                        let _ = fs::remove_file(&seg.path);
+                        let _ = fs::remove_file(dev_path(&seg.path));
+                    }
                     if ctx.cancel.is_set() {
                         return true;
                     }
@@ -635,7 +646,6 @@ mod tests {
         serde_json::from_str(TUNING).unwrap()
     }
 
-    /// A fresh empty folder under the temp folder.
     /// A fresh folder in the system temp folder, removed when the test drops it.
     pub struct Scratch(PathBuf);
 
@@ -667,6 +677,48 @@ mod tests {
 
     fn job(extra: &str) -> Job {
         serde_json::from_str(&format!(r#"{{"workers":1,"tuning":{TUNING},"segments":[]{extra}}}"#)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_failed_part_leaves_the_bytes_before_it_to_the_sequential_download() {
+        use std::io::Read;
+        let body: Vec<u8> = (0..40).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let (asked, sent) = (Arc::new(Mutex::new(Vec::new())), body.clone());
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let range = request.lines().find_map(|l| l.strip_prefix("range: bytes=")).unwrap_or("none").to_owned();
+                seen.lock().unwrap().push(range.clone());
+                let Some((start, end)) = range.split_once('-').filter(|_| range != "20-29") else {
+                    let _ = stream.write_all(b"HTTP/1.1 500 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
+                let (start, end) = (start.parse::<usize>().unwrap(), end.parse().unwrap_or(39));
+                let head = format!(
+                    "HTTP/1.1 206 X\r\nContent-Range: bytes {start}-{end}/40\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    end - start + 1
+                );
+                let _ = stream.write_all(&[head.as_bytes(), &sent[start..=end]].concat());
+            }
+        });
+        let mut ctx = fetch::tests::ctx();
+        ctx.tuning.max_attempts = 1;
+        ctx.tuning.range_parallel_min_size = 1;
+        ctx.tuning.range_parallel_min_part_size = 10;
+        ctx.tuning.range_parallel_part_size = 10;
+        let dir = scratch("fallback");
+        let path = dir.join("file");
+        let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
+        assert!(single(Arc::new(ctx), vec![fetch::tests::client()], seg, true).await);
+        assert_eq!(*asked.lock().unwrap(), ["0-0", "0-9", "10-19", "20-29", "20-"]);
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert!(!dev_path(&path).exists());
     }
 
     #[test]

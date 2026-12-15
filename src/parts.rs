@@ -1,11 +1,10 @@
-//! The ranged parts of one file. dispatch_parts() of a single URL and the tail boost of a batch both download theirs
-//! with one runner.
+//! The ranged parts of one file. A single URL and the tail boost of a batch both download theirs with one runner.
 
 use crate::fetch::{download, Client, Ctx, Fail, Flag, Stop};
 use crate::Segment;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A pre-sized file and its parts, each written at its offset by whichever runner takes it next.
 pub struct Parts {
@@ -13,6 +12,8 @@ pub struct Parts {
     pub size: u64,
     ranges: Vec<(u64, u64)>,
     next: AtomicUsize,
+    /// Whether each part is complete.
+    done: Vec<AtomicBool>,
     /// Set by the first part that fails: it stops the other runners, not the job or the batch.
     pub abort: Flag,
 }
@@ -27,29 +28,36 @@ impl Parts {
     /// Pre-sizes the file at path for the given parts.
     pub fn create(path: PathBuf, size: u64, ranges: Vec<(u64, u64)>) -> Result<Self, Fail> {
         fs::File::create(&path).and_then(|f| f.set_len(size)).map_err(|e| Fail::file(e, &path))?;
-        Ok(Parts { path, size, ranges, next: AtomicUsize::new(0), abort: Flag::default() })
+        let done = ranges.iter().map(|_| AtomicBool::new(false)).collect();
+        Ok(Parts { path, size, ranges, next: AtomicUsize::new(0), done, abort: Flag::default() })
     }
 
     pub fn count(&self) -> usize {
         self.ranges.len()
     }
 
+    /// The bytes before the first part that is not complete.
+    pub fn whole(&self) -> u64 {
+        let gap = self.done.iter().position(|d| !d.load(Ordering::Relaxed));
+        gap.map_or(self.size, |i| self.ranges[i].0)
+    }
+
     /// Downloads the next part not taken yet until none is left or a stop; a failed part aborts the other runners.
     pub async fn run(&self, client: &Client, ctx: &Ctx, seg: &Segment) -> Result<(), PartFail> {
         let stop = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: None };
-        while let Some(&part) = self.ranges.get(self.next.fetch_add(1, Ordering::Relaxed)) {
-            if stop.now() {
-                break;
-            }
-            if let Err(fail) = download(client, ctx, seg, &self.path, Some(part), stop, None).await {
-                return Err(PartFail { first: !self.abort.set(), fail });
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&part) = self.ranges.get(i).filter(|_| !stop.now()) else { break };
+            match download(client, ctx, seg, &self.path, Some(part), stop, None).await {
+                Ok(n) => self.done[i].store(n.is_some(), Ordering::Relaxed),
+                Err(fail) => return Err(PartFail { first: !self.abort.set(), fail }),
             }
         }
         Ok(())
     }
 }
 
-/// split_ranges(): [0, size) as inclusive ranges of about target bytes each, at most max_parts of them when given,
+/// [0, size) as inclusive ranges of about target bytes each, at most max_parts of them when given,
 /// with no gap or overlap.
 pub fn split_ranges(size: u64, max_parts: Option<u64>, target: u64) -> Vec<(u64, u64)> {
     if size == 0 {

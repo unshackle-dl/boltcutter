@@ -1,6 +1,5 @@
-//! One file: the rules of download() in unshackle/core/downloaders/requests.py for a segment, a whole file or one
-//! ranged part. Each request follows the .!dev partial and resume, the range_answer verdicts, the RetryBudget counters
-//! and the per-segment proxy.
+//! One file: a segment, a whole file or one ranged part, with its .!dev partial and resume, the verdicts of ranges.rs
+//! on each response and the retry budget.
 
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
 use crate::{emit, Segment, Tuning};
@@ -15,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wreq::header::HeaderMap;
 
-/// Port of RetryBudget: progress refreshes the attempts, failures never reset.
+/// The retry counters of one file: progress refreshes the attempts, failures never reset.
 pub struct Budget {
     attempts: u32,
     outages: u32,
@@ -112,7 +111,7 @@ impl Fail {
         self.kind == "outage"
     }
 
-    /// permanent_status(): a client error that no retry can fix; 408 and 429 are transient.
+    /// A client error that no retry can fix; 408 and 429 are transient.
     pub fn permanent(&self) -> bool {
         matches!(self.status, Some(s) if (400..500).contains(&s) && s != 408 && s != 429)
     }
@@ -124,14 +123,12 @@ impl Fail {
 
     /// An OSError of one file; the message names it, as Python's does.
     pub fn file(e: std::io::Error, path: &Path) -> Self {
-        let errno = e.raw_os_error();
-        // ENOSPC, EDQUOT, EROFS on Linux; ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL on Windows
-        let disk =
-            (cfg!(unix) && matches!(errno, Some(28 | 122 | 30))) || (cfg!(windows) && matches!(errno, Some(112 | 39)));
+        use std::io::ErrorKind::{QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+        let disk = matches!(e.kind(), StorageFull | QuotaExceeded | ReadOnlyFilesystem);
         Fail {
             message: format!("{e}: '{}'", path.display()),
             kind: if disk { "disk" } else { "io" },
-            errno: if disk { errno } else { None },
+            errno: if disk { e.raw_os_error() } else { None },
             ..Default::default()
         }
     }
@@ -147,7 +144,7 @@ impl Fail {
 
     /// A send that got no response: a failed proxy, its handshake included, names the proxy as requests' ProxyError
     /// does; any other failed handshake is TLS, as requests raises SSLError for it; an outage is a refused or
-    /// unreachable connection or a failed lookup, never a timeout, the same split as is_outage().
+    /// unreachable connection or a failed lookup, never a timeout.
     pub fn send(e: wreq::Error) -> Self {
         if e.is_proxy_connect() {
             return Fail::io(format!("connection through the proxy failed: {}", reason(&e)));
@@ -199,13 +196,13 @@ pub fn codings(value: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// The file writer for a body: the server may encode it even when asked for identity, and download() stores the
-/// decoded bytes, so decode on the way to disk.
+/// The file writer for a body: the server may encode it even when asked for identity, and the file holds the decoded
+/// bytes, so decode on the way to disk.
 pub fn sink(file: fs::File, codings: &[String]) -> Result<Box<dyn Write + Send>, Fail> {
     let out = BufWriter::with_capacity(256 << 10, file);
     Ok(match codings {
         [] => Box::new(out),
-        [c] if c == "gzip" || c == "x-gzip" => Box::new(flate2::write::GzDecoder::new(out)),
+        [c] if c == "gzip" || c == "x-gzip" => Box::new(flate2::write::MultiGzDecoder::new(out)),
         [c] if c == "deflate" => Box::new(flate2::write::ZlibDecoder::new(out)),
         [c] if c == "br" => Box::new(brotli::DecompressorWriter::new(out, 64 * 1024)),
         [c] if c == "zstd" => {
@@ -215,7 +212,7 @@ pub fn sink(file: fs::File, codings: &[String]) -> Result<Box<dyn Write + Send>,
     })
 }
 
-/// retry_sleep(): Retry-After seconds when the failure carries one, else exponential backoff with 10% jitter.
+/// The wait before a retry: Retry-After seconds when the failure carries one, else exponential backoff with 10% jitter.
 pub fn retry_delay(t: &Tuning, fail: &Fail, tries: u32) -> f64 {
     if let Some(wait) = fail.retry_after {
         return wait.clamp(0.0, t.max_backoff);
@@ -758,7 +755,7 @@ fn strip_auth(old: &url::Url, new: &url::Url) -> bool {
     old.scheme() != new.scheme() || old.port() != new.port()
 }
 
-/// The headers of a response that download() acts on.
+/// The headers of a response that a try acts on.
 struct Head {
     status: wreq::StatusCode,
     content_range: Option<String>,
@@ -1124,11 +1121,11 @@ impl Transfer<'_> {
             return Err(fail);
         }
         if action == Action::Retry {
-            // on_retry: only a failure with no progress counts against the adaptive worker count
+            // only a failure with no progress counts against the adaptive worker count
             self.ctx.errors.fetch_add(1, Ordering::Relaxed);
         }
         let delay = retry_delay(t, &fail, tries);
-        // a racer writes its .!dev file in place, as download(in_place=True) does, so that is the file it names
+        // the .!dev file of a racer never gets its name without .!dev, so a racer names the partial
         let file = if self.finish.is_some() { &self.tmp } else { self.save };
         emit(serde_json::json!({
             "ev": "retry", "index": self.seg.index, "file": file.file_name().map(|n| n.to_string_lossy()),
@@ -1216,7 +1213,7 @@ pub fn report(index: usize, fail: &Fail) {
     }));
 }
 
-/// probe_ranged(): the complete length when bytes=0-0 gets a 206 with a numeric Content-Range total and no content
+/// The complete length when bytes=0-0 gets a 206 with a numeric Content-Range total and no content
 /// coding. A small body is drained so the connection can go back to the pool.
 pub async fn probe(client: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
     let mut hdrs = request_headers(ctx, seg);
@@ -1381,6 +1378,28 @@ pub(crate) mod tests {
         let fail = Fail::write(e, &dest, true);
         assert!(fail.message.starts_with("cannot decode the body: "), "{}", fail.message);
         assert!(!fail.message.contains("seg.mp4"), "{}", fail.message);
+    }
+
+    #[test]
+    fn a_gzip_body_of_two_members_decodes_whole() {
+        let member = |data: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        };
+        let dir = scratch("members");
+        let dest = dir.join("seg");
+        let mut f = sink(fs::File::create(&dest).unwrap(), &["gzip".into()]).map_err(|f| f.message).unwrap();
+        f.write_all(&[member(b"one "), member(b"two")].concat()).and_then(|()| f.flush()).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"one two");
+    }
+
+    #[test]
+    fn a_full_disk_a_spent_quota_and_a_read_only_disk_stop_the_retries() {
+        use std::io::ErrorKind::{NotFound, QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+        let fatal = |kind: std::io::ErrorKind| Fail::file(kind.into(), Path::new("seg")).fatal();
+        assert!(fatal(StorageFull) && fatal(QuotaExceeded) && fatal(ReadOnlyFilesystem));
+        assert!(!fatal(NotFound));
     }
 
     #[tokio::test]

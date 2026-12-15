@@ -1,9 +1,8 @@
-//! The segment batch of requests(): a fixed or adaptive worker count, hedged tail segments and the tail boost.
+//! The segment batch: a fixed or adaptive worker count, hedged tail segments and the tail boost.
 //!
-//! The coordinator is the drain loop of requests(). It submits segments through the submission window, asks the
-//! adaptive controller for its target, splits the last big segments into ranged parts for spare workers, and races a
-//! slow segment with a second request. The first racer that finishes claims the segment; the other one stops, deletes
-//! its own partial and emits nothing.
+//! The coordinator submits segments through the submission window, asks the adaptive controller for its target, splits
+//! the last big segments into ranged parts for spare workers, and races a slow segment with a second request. The first
+//! racer that finishes claims the segment; the other one stops, deletes its own partial and emits nothing.
 
 use crate::fetch::{
     dev_path, download, file_len, header, probe, rename, report, Client, Ctx, Fail, Finish, Flag, Stop,
@@ -13,7 +12,7 @@ use crate::{emit, Segment, Tuning};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -29,6 +28,8 @@ enum End {
     Done,
     Wrote(u64),
     Failed(usize, Fail),
+    /// A racer that gave up before it won the claim: the other racer of the segment may still finish it.
+    GaveUp(usize, Fail),
     PartFailed(usize, Fail),
 }
 
@@ -112,7 +113,7 @@ impl Drop for Slot<'_> {
 
 /// The file a racer writes before it claims the segment: p for the first request, h for the hedge, tp for the tail
 /// parts. The racer writes <this>.!dev and renames it straight to the segment, so every file in the folder that is
-/// not a segment ends in .!dev, as download(in_place=True) of the Python downloader keeps it.
+/// not a segment ends in .!dev, which unshackle removes before it merges.
 fn racer_path(path: &Path, tag: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{tag}"));
@@ -148,7 +149,7 @@ impl Shared {
         }
     }
 
-    /// download_worker(): one racer of segment i.
+    /// One racer of segment i.
     async fn race(&self, i: usize, hedge: bool, worker: usize) -> End {
         let slot = self.slot(worker);
         if self.halted() {
@@ -168,7 +169,12 @@ impl Shared {
             self.starts.lock().unwrap().set(i, Instant::now());
         }
         let stop = Stop { cancel: &self.ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.done[i]) };
-        let claim = || self.claim(i);
+        let won = AtomicBool::new(false);
+        let claim = || {
+            let lost = self.claim(i);
+            won.store(!lost, Ordering::Relaxed);
+            lost
+        };
         let finish = Finish { to: &seg.path, claim: &claim };
         match download(self.client(i, &slot), &self.ctx, seg, &target, None, stop, Some(finish)).await {
             Ok(Some(n)) => {
@@ -186,11 +192,12 @@ impl Shared {
                 }
                 End::Done
             }
-            Err(fail) => End::Failed(i, fail),
+            Err(fail) if won.load(Ordering::Relaxed) => End::Failed(i, fail),
+            Err(fail) => End::GaveUp(i, fail),
         }
     }
 
-    /// tail_part_worker(): one part runner of a tail-boosted segment; the last runner to end finishes the segment.
+    /// One part runner of a tail-boosted segment; the last runner to end finishes the segment.
     async fn tail_part(&self, i: usize, tail: &Tail, worker: usize) -> End {
         let slot = self.slot(worker);
         let seg = &self.segments[i];
@@ -235,13 +242,13 @@ impl Shared {
     }
 }
 
-/// tail_boost_engages(): idle workers outnumber the segments that no worker has started.
+/// Whether idle workers outnumber the segments that no worker has started.
 pub fn tail_boost_engages(remaining: usize, pending: usize, target: usize) -> bool {
     let spare = target.saturating_sub(pending);
     remaining > 0 && spare >= 2 && remaining <= spare
 }
 
-/// plan_tail_parts(): the ranged parts of a tail segment, none when it is too small or fewer than two workers are idle.
+/// The ranged parts of a tail segment, none when it is too small or fewer than two workers are idle.
 pub fn plan_tail_parts(t: &Tuning, size: u64, spare: usize) -> Vec<(u64, u64)> {
     if size < t.tail_boost_min_segment_size || spare < 2 {
         return Vec::new();
@@ -249,7 +256,7 @@ pub fn plan_tail_parts(t: &Tuning, size: u64, spare: usize) -> Vec<(u64, u64)> {
     split_ranges(size, Some(spare as u64), t.tail_boost_part_size)
 }
 
-/// statistics.median().
+/// The middle value, or the mean of the two middle values.
 fn median(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -261,7 +268,7 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
-/// AdaptiveWorkerController: the AIMD worker target, evaluated once per tick from the bytes of finished segments.
+/// The AIMD worker target, evaluated once per tick from the bytes of finished segments.
 pub struct Controller {
     cap: usize,
     pub target: usize,
@@ -335,7 +342,7 @@ impl Controller {
         self.samples.iter().map(|&(_, n)| n as f64).sum::<f64>() / elapsed
     }
 
-    /// update(): the target, evaluated at most once per tick; a change goes out as a workers event.
+    /// The target, evaluated at most once per tick; a change goes out as a workers event.
     pub fn update(&mut self, now: f64, inflight_plus_remaining: usize) -> usize {
         let Some(last) = self.last_tick else {
             self.last_tick = Some(now);
@@ -394,6 +401,8 @@ struct Coordinator {
     s: Arc<Shared>,
     rx: mpsc::UnboundedReceiver<End>,
     workers: usize,
+    /// The most work that runs at once: workers, or the target of the controller.
+    target: usize,
     remaining: VecDeque<usize>,
     pending: usize,
     total_bytes: u64,
@@ -402,6 +411,8 @@ struct Coordinator {
     controller: Option<Controller>,
     began: Instant,
     hedged: HashSet<usize>,
+    /// The hedged segments that one of their two racers gave up.
+    gave_up: HashSet<usize>,
     boosted: HashSet<usize>,
     skipped: HashSet<usize>,
     tails: Vec<Arc<Tail>>,
@@ -420,17 +431,25 @@ impl Coordinator {
         target * self.s.ctx.tuning.submission_window
     }
 
-    /// Queue work for the pool. Like the queue of a ThreadPoolExecutor, it starts in the order it was queued.
+    /// Queue work for the pool. It starts in the order it was queued.
     fn queue(&mut self, work: Work) {
         self.pending += 1;
         self.waiting.push_back(work);
         self.launch();
     }
 
-    /// Start the queued work while the pool has a free worker.
+    /// Start the queued work while fewer workers run than the target. The window stages more work than the target, so
+    /// the free workers alone would not hold a lowered target.
     fn launch(&mut self) {
         while !self.waiting.is_empty() {
-            let Some(worker) = self.s.free.lock().unwrap().pop() else { return };
+            let worker = {
+                let mut free = self.s.free.lock().unwrap();
+                if self.workers - free.len() >= self.target {
+                    return;
+                }
+                free.pop()
+            };
+            let Some(worker) = worker else { return };
             let (s, work) = (self.s.clone(), self.waiting.pop_front().expect("checked above"));
             tokio::spawn(async move {
                 let end = match work {
@@ -442,7 +461,7 @@ impl Coordinator {
         }
     }
 
-    /// submit(): the first count segments not started yet, or with only_skipped only those the tail boost declined.
+    /// Queue the first count segments not started yet, or with only_skipped only those the tail boost declined.
     fn submit(&mut self, count: usize, only_skipped: bool) {
         let picked: Vec<usize> = if only_skipped {
             // run() asks for this only once no more segments remain than the target
@@ -483,11 +502,12 @@ impl Coordinator {
                     self.remaining.push_front(i);
                 }
             }
-            End::Failed(i, fail) | End::PartFailed(i, fail) => self.fail(i, &fail),
+            End::GaveUp(i, fail) if !fail.fatal() && self.hedged.contains(&i) && self.gave_up.insert(i) => {}
+            End::Failed(i, fail) | End::GaveUp(i, fail) | End::PartFailed(i, fail) => self.fail(i, &fail),
         }
     }
 
-    /// The batch fails on the first segment that gives up, as requests() does.
+    /// The batch fails on the first segment that gives up.
     fn fail(&mut self, i: usize, fail: &Fail) {
         if !self.failed {
             report(self.s.segments[i].index, fail);
@@ -500,7 +520,7 @@ impl Coordinator {
         self.s.claimed.load(Ordering::Relaxed)
     }
 
-    /// maybe_tail_boost(): split the last segments no worker has started into ranged parts for the idle workers.
+    /// Split the last segments no worker has started into ranged parts for the idle workers.
     async fn tail_boost(&mut self, target: usize) {
         let s = self.s.clone();
         let t = &s.ctx.tuning;
@@ -605,6 +625,8 @@ impl Coordinator {
             if let Some(c) = &mut self.controller {
                 c.record_errors(errors);
                 target = c.update(now, work);
+                self.target = target;
+                self.launch();
                 self.tail_boost(target).await;
                 let window = self.window(target);
                 if self.pending < window {
@@ -651,6 +673,17 @@ pub async fn run(
     workers: usize,
     adaptive: bool,
 ) -> bool {
+    coordinator(ctx, groups, client_of, segments, workers, adaptive).run().await
+}
+
+fn coordinator(
+    ctx: Arc<Ctx>,
+    groups: Vec<Vec<Client>>,
+    client_of: Vec<usize>,
+    segments: Vec<Segment>,
+    workers: usize,
+    adaptive: bool,
+) -> Coordinator {
     let n = segments.len();
     let (tx, rx) = mpsc::unbounded_channel();
     let controller = adaptive.then(|| Controller::new(&ctx.tuning, workers, workers));
@@ -667,10 +700,11 @@ pub async fn run(
         free: Mutex::new((0..workers).rev().collect()),
         tx,
     });
-    let mut coordinator = Coordinator {
+    Coordinator {
         s,
         rx,
         workers,
+        target: workers,
         remaining: (0..n).collect(),
         pending: 0,
         total_bytes: 0,
@@ -678,6 +712,7 @@ pub async fn run(
         controller,
         began: Instant::now(),
         hedged: HashSet::new(),
+        gave_up: HashSet::new(),
         boosted: HashSet::new(),
         skipped: HashSet::new(),
         tails: Vec::new(),
@@ -685,8 +720,7 @@ pub async fn run(
         last_hedge: None,
         median: (0, 0.0),
         failed: false,
-    };
-    coordinator.run().await
+    }
 }
 
 #[cfg(test)]
@@ -712,6 +746,94 @@ mod tests {
         port
     }
 
+    fn segments(n: usize, port: u16, dir: &Path) -> Vec<Segment> {
+        (0..n)
+            .map(|index| Segment {
+                index,
+                url: format!("http://127.0.0.1:{port}/{index}"),
+                path: dir.join(format!("{index}.mp4")),
+                headers: Vec::new(),
+                proxy: None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn no_more_work_runs_at_once_than_the_target() {
+        // it accepts nothing, so each request to it stays open
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = crate::tests::scratch("target");
+        let segments = segments(16, held.local_addr().unwrap().port(), &dir);
+        let ctx = Arc::new(crate::fetch::tests::ctx());
+        let clients = vec![vec![crate::fetch::tests::client(); 8]];
+        let mut c = coordinator(ctx.clone(), clients, vec![0; 16], segments, 8, true);
+        let running = |c: &Coordinator| 8 - c.s.free.lock().unwrap().len();
+        c.target = 4;
+        c.submit(8, false);
+        assert_eq!(running(&c), 4);
+        c.target = 6;
+        c.launch();
+        assert_eq!(running(&c), 6);
+        ctx.cancel.set();
+    }
+
+    /// A loopback server that answers "data", but refuses one of the first two requests for /2 with a 403 once both
+    /// are there, and only then answers the other one.
+    fn refusing(refused: usize) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, done) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, seen, done) = (stream.unwrap(), seen.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let wait = |ready: &dyn Fn() -> bool| {
+                        let end = Instant::now() + Duration::from_secs(10);
+                        while !ready() && Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    };
+                    let mut status = "200 OK";
+                    if buf[..n].starts_with(b"GET /2 ") {
+                        let nth = seen.fetch_add(1, Ordering::SeqCst);
+                        wait(&|| seen.load(Ordering::SeqCst) >= 2);
+                        if nth == refused {
+                            status = "403 Forbidden";
+                        } else {
+                            wait(&|| done.load(Ordering::SeqCst));
+                            // the client reads the 403 in this time
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                    }
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata");
+                    let _ = stream.write_all(head.as_bytes());
+                    if status != "200 OK" {
+                        done.store(true, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_racer_that_gives_up_leaves_the_segment_to_the_other_one() {
+        for refused in [0, 1] {
+            let dir = crate::tests::scratch(&format!("gaveup-{refused}"));
+            let segments = segments(3, refusing(refused), &dir);
+            let mut ctx = crate::fetch::tests::ctx();
+            ctx.tuning.max_attempts = 1;
+            ctx.tuning.hedge_min_wait = 0.1;
+            let clients = vec![vec![crate::fetch::tests::client(); 4]];
+            let ok = run(Arc::new(ctx), clients, vec![0; 3], segments, 4, false).await;
+            assert!(ok, "request {refused} of the segment was refused and failed the batch");
+            assert_eq!(fs::read(dir.join("2.mp4")).unwrap(), b"data");
+        }
+    }
+
     // a trailing slash fails the rename with ENOTDIR after the claim; Windows drops the slash
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -721,21 +843,8 @@ mod tests {
         let client = crate::fetch::tests::client();
         for round in 0..200 {
             let dir = crate::tests::scratch(&format!("rename-{round}"));
-            let segments = (0..n)
-                .map(|i| {
-                    let mut path = dir.join(format!("{i}.mp4")).into_os_string();
-                    if i == n - 1 {
-                        path.push("/");
-                    }
-                    Segment {
-                        index: i,
-                        url: format!("http://127.0.0.1:{port}/{i}"),
-                        path: path.into(),
-                        headers: Vec::new(),
-                        proxy: None,
-                    }
-                })
-                .collect();
+            let mut segments = segments(n, port, &dir);
+            segments[n - 1].path.as_mut_os_string().push("/");
             let ctx = Arc::new(crate::fetch::tests::ctx());
             let ok = run(ctx, vec![vec![client.clone(); workers]], vec![0; n], segments, workers, false).await;
             assert!(!ok, "round {round} ended ok with a segment missing");
