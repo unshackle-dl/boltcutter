@@ -22,7 +22,7 @@ zstd = "0.13"
 url = "2"
 
 [target.'cfg(unix)'.dependencies]
-# mmap, munmap and fstatvfs for the output of decrypt; tokio links it already
+# mmap, munmap and fstatvfs for the output of decrypt, fallocate and mmap for the ranged parts; tokio links it already
 libc = "0.2"
 
 [profile.release]

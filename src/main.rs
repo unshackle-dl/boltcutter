@@ -69,6 +69,8 @@ struct Tuning {
     probe_drain_limit: u64,
     hedge_factor: f64,
     hedge_min_wait: f64,
+    /// The hedge wait of a segment that got no byte for this long.
+    hedge_stall_wait: f64,
     /// Segments queued per worker of the target, submission_window(1).
     submission_window: usize,
     speed_window: f64,
@@ -80,6 +82,15 @@ struct Tuning {
     tail_boost_max_per_cycle: usize,
     tail_boost_min_segment_size: u64,
     tail_boost_part_size: u64,
+    /// The bytes in flight per worker that the fan-out of small segments aims for.
+    fan_bytes: u64,
+    /// The most requests in flight per worker on HTTP/2, where they share its connection.
+    fan_max_h2: usize,
+    /// The most requests in flight per worker on HTTP/1, where each takes a connection, and the most connections.
+    fan_max_h1: usize,
+    fan_max_connections: usize,
+    /// From this many runners, the ranged parts of one file write through one shared writer on Linux, not a handle each.
+    shared_writer_min_runners: usize,
 }
 
 #[derive(Deserialize)]
@@ -110,9 +121,12 @@ struct Cipher {
 struct Job {
     #[serde(skip_serializing)]
     workers: usize,
-    /// Run the batch with the adaptive worker count and the tail boost of requests(adaptive=True).
+    /// Run the batch with the adaptive worker count of requests(adaptive=True).
     #[serde(default, skip_serializing)]
     adaptive: bool,
+    /// The worker count is the default, not one the user gave, so a batch of small segments may run more requests.
+    #[serde(default, skip_serializing)]
+    default_workers: bool,
     #[serde(default)]
     emulation: Option<String>,
     /// The fields of an rnet ImpersonateOption: a wreq-util platform name and the two skip flags.
@@ -185,6 +199,12 @@ struct Job {
 const MAX_SECS: f64 = 1e9;
 
 impl Job {
+    /// Whether a batch may run more requests than workers: only with the default worker count, and never under a speed
+    /// limit or response hooks, which wait on Python for each request.
+    fn fans(&self) -> bool {
+        self.default_workers && self.grant == 0 && !self.hooks
+    }
+
     /// A one-line error for the first time value outside 0 to MAX_SECS.
     fn check(&self) -> Result<(), String> {
         let t = &self.tuning;
@@ -196,6 +216,7 @@ impl Job {
             ("max_backoff", Some(t.max_backoff)),
             ("hedge_factor", Some(t.hedge_factor)),
             ("hedge_min_wait", Some(t.hedge_min_wait)),
+            ("hedge_stall_wait", Some(t.hedge_stall_wait)),
         ];
         if let Some((prefix, Some(i))) = self.mounts.iter().find(|m| m.1.is_some_and(|i| i >= self.ciphers.len())) {
             return Err(format!("bad job: the mount {prefix} names cipher list {i} of {}", self.ciphers.len()));
@@ -246,7 +267,9 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
     fs::write(&control, b"").map_err(|e| (Fail::file(e, &control), 0))?;
     let target =
         t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(clients.len() as u64)));
-    let parts = Parts::create(save.clone(), size, split_ranges(size, None, target)).map_err(|fail| (fail, 0))?;
+    let ranges = split_ranges(size, None, target);
+    let runners = clients.len().min(ranges.len());
+    let parts = Parts::create(save.clone(), size, ranges, runners, t).map_err(|fail| (fail, 0))?;
     let parts = Arc::new(parts);
     emit(serde_json::json!({"ev": "total", "n": size}));
     let tasks: Vec<_> = clients
@@ -416,7 +439,7 @@ fn build_route(
 }
 
 /// The job protocol version; helper.py runs `boltcutter --protocol` and uses only a binary that answers its own.
-const PROTOCOL: u32 = 8;
+const PROTOCOL: u32 = 9;
 
 /// One URL: ranged parts when the job allows them, else one sequential download. A failed ranged download goes on as a
 /// sequential one, from the first gap.
@@ -477,6 +500,7 @@ type Kept = HashMap<(String, Option<String>), Vec<Client>>;
 
 /// Runs one job on the kept clients, building those it lacks; true when every file downloaded and nothing cancelled it.
 async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kept) -> bool {
+    let fan = job.fans();
     // one client, so one connection pool, per worker: a shared client puts every worker on one HTTP/2 connection
     let workers = job.workers.max(1);
     // the jar of the clients holds only the cookies of this job, and those its responses set
@@ -528,6 +552,7 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
         max_redirects: job.max_redirects,
         mounts: job.mounts,
         errors: AtomicU32::new(0),
+        h1: AtomicBool::new(false),
         heads: job.hooks.then(Heads::default),
         netrc: job.netrc,
     });
@@ -554,7 +579,7 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
     });
 
     let ok = if job.segmented {
-        batch::run(ctx, groups, client_of, job.segments, workers, job.adaptive).await
+        batch::run(ctx, groups, client_of, job.segments, workers, job.adaptive, fan).await
     } else if let Some(seg) = job.segments.into_iter().next() {
         single(ctx, groups.swap_remove(client_of[0]), seg, job.ranged).await
     } else {
@@ -653,7 +678,8 @@ mod tests {
         "range_parallel_part_size":16777216,"probe_drain_limit":4096,"hedge_factor":3,"hedge_min_wait":5,
         "submission_window":2,"speed_window":10,"adaptive_tick":4,"adaptive_step":2,"adaptive_min":2,
         "adaptive_error_burst":3,"adaptive_plateau_gain":1.1,"tail_boost_max_per_cycle":4,
-        "tail_boost_min_segment_size":8388608,"tail_boost_part_size":4194304}"#;
+        "tail_boost_min_segment_size":8388608,"tail_boost_part_size":4194304,"hedge_stall_wait":1,"fan_bytes":1048576,
+        "fan_max_h2":16,"fan_max_h1":4,"fan_max_connections":64,"shared_writer_min_runners":8}"#;
 
     pub fn tuning() -> Tuning {
         serde_json::from_str(TUNING).unwrap()
@@ -742,6 +768,14 @@ mod tests {
         assert_eq!(client_key(&job(per_job)), key);
         for setting in [r#","http1_only":true"#, r#","verify":false"#, r#","timeout":5"#, r#","prepared":true"#] {
             assert_ne!(client_key(&job(setting)), key, "{setting}");
+        }
+    }
+
+    #[test]
+    fn only_a_default_worker_count_without_a_speed_limit_or_hooks_fans_out() {
+        assert!(job(r#","default_workers":true"#).fans());
+        for extra in ["", r#","default_workers":true,"grant":1"#, r#","default_workers":true,"hooks":true"#] {
+            assert!(!job(extra).fans(), "{extra}");
         }
     }
 

@@ -37,7 +37,26 @@ compares the binaries on six workloads, interleaved.
 unshackle 8.0.0 or newer: the binary, and the old binary through the old checkout, in interleaved rounds. It needs uv and a synced environment in the first checkout; the old checkout runs in that
 environment. Each checkout must speak the job protocol of its binary.
 
-Both forms need Linux, Python 3, openssl and the libclang variables above. `ROUNDS` and `RUNS` set the rounds and the
+`python3 bench/bench.py <binary> <url base> <segments> <size> <workers> [runs] [extra job json]` runs one job and
+prints the median MB/s and CPU seconds per GB. Segment i is `<url base>/seg<i>.mp4`. It sends the job fields of the
+job protocol of the binary, so an old binary and a new one take the same command.
+
+`bash bench/cdn.sh start` starts nginx as a CDN edge: 19080 HTTP/1.1, 19443 TLS HTTP/1.1, 19444 TLS HTTP/2 and 19445 TLS
+HTTP/1.1 at 5 MB/s per connection. `/<64k|256k|1m|4m|12m|2g>/<name>` answers a file of that size, with ranges, so
+`https://127.0.0.1:19443/64k` is a URL base for bench.py. `NGINX_BIN` names the nginx binary (nginx on PATH by default),
+`BIND` the listen address (127.0.0.1) and `CDN_DIR` the folder of its files (/dev/shm/boltcutter-cdn).
+`bash bench/cdn.sh stop` stops it.
+
+`bash bench/shaped.sh <rtt ms> <gbit> <size> <segments> <workers> <binary> [<binary> ...]` runs bench.py over a shaped
+link: the bench origin and boltcutter in two network namespaces, the origin side at the given rate through a buffer of
+one bandwidth-delay product, and the client side with the given delay. It needs unprivileged user namespaces, iproute2
+and tc, and no root.
+
+To bench a real network, start the edge on a second machine with `BIND=0.0.0.0 bash bench/cdn.sh start` and give
+bench.py its address, such as `https://10.0.0.2:19443/4m`. Loopback numbers measure CPU and the cost of each request;
+a second machine adds the network card and the round trip.
+
+Each form needs Linux, Python 3, openssl and the libclang variables above. `ROUNDS` and `RUNS` set the rounds and the
 runs per round, `JSON` names a file for every run, and `BENCH_DIR` names the folder for the downloads (up to 1 GiB per
 batch; a temporary folder by default).
 

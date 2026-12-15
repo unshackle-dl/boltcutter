@@ -1,13 +1,14 @@
 //! One file: a segment, a whole file or one ranged part, with its .!dev partial and resume, the verdicts of ranges.rs
 //! on each response and the retry budget.
 
+use crate::parts::Out;
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
 use crate::{emit, Segment, Tuning};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -198,8 +199,10 @@ pub fn codings(value: Option<&str>) -> Vec<String> {
 
 /// The file writer for a body: the server may encode it even when asked for identity, and the file holds the decoded
 /// bytes, so decode on the way to disk.
-pub fn sink(file: fs::File, codings: &[String]) -> Result<Box<dyn Write + Send>, Fail> {
-    let out = BufWriter::with_capacity(256 << 10, file);
+pub fn sink(file: fs::File, codings: &[String], length: u64) -> Result<Box<dyn Write + Send>, Fail> {
+    // a small body gets a small buffer: 256 KiB is above the malloc threshold, so each would map and unmap its own
+    let size = if length == 0 { 256 << 10 } else { length.clamp(16 << 10, 256 << 10) };
+    let out = BufWriter::with_capacity(usize::try_from(size).unwrap_or(256 << 10), file);
     Ok(match codings {
         [] => Box::new(out),
         [c] if c == "gzip" || c == "x-gzip" => Box::new(flate2::write::MultiGzDecoder::new(out)),
@@ -281,6 +284,10 @@ impl Flag {
 
     pub fn is_set(&self) -> bool {
         self.on.load(Ordering::SeqCst)
+    }
+
+    pub fn clear(&self) {
+        self.on.store(false, Ordering::SeqCst);
     }
 
     pub async fn wait(&self) {
@@ -379,6 +386,8 @@ pub struct Ctx {
     pub mounts: Vec<(String, Option<usize>)>,
     /// Failures with no progress since the adaptive worker count last read them.
     pub errors: AtomicU32,
+    /// A response of this job came over HTTP/1, so each request in flight holds a connection of its own.
+    pub h1: AtomicBool,
     /// The response heads that wait for the verdict of the response hooks, for a requests session that has any.
     pub heads: Option<Heads>,
     /// See Job::netrc.
@@ -535,6 +544,17 @@ pub struct Finish<'a> {
     pub to: &'a Path,
     /// Claims the segment; true when the other racer claimed it first.
     pub claim: &'a (dyn Fn() -> bool + Sync),
+    /// The watch of a first racer, and what to wake once its response shows a size the tail boost could split.
+    pub watch: Option<(&'a Watch, &'a tokio::sync::Notify)>,
+}
+
+/// What a batch sees of the first racer of a segment while it runs.
+#[derive(Default)]
+pub struct Watch {
+    /// The length of a whole body from byte 0 of a server that takes ranges, once its head is in; else 0.
+    pub size: AtomicU64,
+    /// The bytes written so far.
+    pub got: AtomicU64,
 }
 
 /// Moves the complete file at from to its final name: save, or for a racer the segment once it won the claim. A lost
@@ -793,6 +813,8 @@ struct Head {
     retry_after: Option<f64>,
     /// Content-Length, 0 when absent or when the body is encoded.
     length: u64,
+    /// Accept-Ranges: bytes.
+    ranges: bool,
 }
 
 impl Head {
@@ -806,6 +828,7 @@ impl Head {
             codings,
             retry_after: get("retry-after").and_then(retry_after_secs),
             length,
+            ranges: get("accept-ranges").is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes")),
         }
     }
 
@@ -856,9 +879,10 @@ struct Transfer<'a> {
     ctx: &'a Ctx,
     seg: &'a Segment,
     save: &'a Path,
-    /// The .!dev partial of a whole file; a part writes into save itself.
+    /// The .!dev partial of a whole file; a part writes into save itself, through out.
     tmp: PathBuf,
     part: Option<(u64, u64)>,
+    out: Option<&'a Out>,
     stop: Stop<'a>,
     finish: Option<Finish<'a>>,
     headers: Vec<(String, String)>,
@@ -940,6 +964,9 @@ impl Transfer<'_> {
             r = send(self.client, self.ctx, self.seg.index, &self.seg.url, &headers) => r?,
             () = self.stop.wait() => return Ok(Step::Stopped),
         };
+        if resp.version() < wreq::Version::HTTP_2 && !self.ctx.h1.load(Ordering::Relaxed) {
+            self.ctx.h1.store(true, Ordering::Relaxed);
+        }
         let head = Head::read(&resp);
         let status = head.status.as_u16();
         let ans = range_answer(
@@ -975,7 +1002,18 @@ impl Transfer<'_> {
         }
         self.secured = self.kept();
         self.seed(resumed, ans.length);
-        let mut f = sink(self.open(resumed)?, &head.codings)?;
+        if let Some((watch, wake)) = self.finish.and_then(|f| f.watch) {
+            if self.resume_offset == 0 && head.ranges && !self.item_range {
+                watch.size.store(ans.length, Ordering::Relaxed);
+                if ans.length >= self.ctx.tuning.tail_boost_min_segment_size {
+                    wake.notify_one();
+                }
+            }
+        }
+        let mut f: Box<dyn Write + Send + '_> = match (self.out, self.part) {
+            (Some(out), Some((offset, end))) => out.writer(offset + self.written, end),
+            _ => sink(self.open(resumed)?, &head.codings, ans.length)?,
+        };
         let encoded = head.encoded();
         let cut = self.write_body(resp, f.as_mut(), encoded).await?;
         f.flush().map_err(|e| Fail::write(e, self.dest(), encoded))?;
@@ -1013,15 +1051,12 @@ impl Transfer<'_> {
         }
     }
 
-    /// The file the body goes to: the part's offset in the pre-sized file, the end of a resumed partial, or a new one.
+    /// The file a whole body goes to: the end of a resumed partial, or a new one.
     fn open(&self, resumed: bool) -> Result<fs::File, Fail> {
-        match self.part {
-            Some((offset, _)) => OpenOptions::new()
-                .write(true)
-                .open(self.save)
-                .and_then(|mut f| f.seek(SeekFrom::Start(offset + self.written)).map(|_| f)),
-            None if resumed => OpenOptions::new().append(true).create(true).open(&self.tmp),
-            None => OpenOptions::new().write(true).create(true).truncate(true).open(&self.tmp),
+        if resumed {
+            OpenOptions::new().append(true).create(true).open(&self.tmp)
+        } else {
+            OpenOptions::new().write(true).create(true).truncate(true).open(&self.tmp)
         }
         .map_err(|e| Fail::file(e, self.dest()))
     }
@@ -1042,6 +1077,7 @@ impl Transfer<'_> {
         let mut last = Instant::now();
         let mut since = 0u64;
         let mut cut = None;
+        let watch = self.finish.and_then(|f| f.watch).map(|w| w.0);
         let stopped = stop.wait();
         tokio::pin!(stopped);
         // timed here, not by the client: a worker that waits for a grant does not poll the body
@@ -1072,6 +1108,9 @@ impl Transfer<'_> {
                 f.write_all(piece).map_err(|e| Fail::write(e, self.dest(), encoded))?;
                 self.written += n;
                 ctx.bytes.fetch_add(n, Ordering::Relaxed);
+                if let Some(watch) = watch {
+                    watch.got.fetch_add(n, Ordering::Relaxed);
+                }
             }
             if !ctx.segmented {
                 since += chunk.len() as u64;
@@ -1168,17 +1207,18 @@ impl Transfer<'_> {
 }
 
 /// download(): the file at save, or with part the inclusive (offset, end) of a ranged part written at its offset in
-/// the pre-sized save path, with only advance events. Some(bytes) once it is complete, None when stop ends it first.
-/// With finish, the complete file goes to finish.to instead of save, and only after its claim is won.
+/// the pre-sized save path through its Out, with only advance events. Some(bytes) once it is complete, None when stop
+/// ends it first. With finish, the complete file goes to finish.to instead of save, and only after its claim is won.
 pub async fn download(
     client: &Client,
     ctx: &Ctx,
     seg: &Segment,
     save: &Path,
-    part: Option<(u64, u64)>,
+    part: Option<(&Out, (u64, u64))>,
     stop: Stop<'_>,
     finish: Option<Finish<'_>>,
 ) -> Result<Option<u64>, Fail> {
+    let (out, part) = (part.map(|p| p.0), part.map(|p| p.1));
     let tmp = dev_path(save);
     let resume_offset = match part {
         Some(_) => 0,
@@ -1202,6 +1242,7 @@ pub async fn download(
         save,
         tmp,
         part,
+        out,
         stop,
         finish,
         item_range: header(&headers, "range").is_some(),
@@ -1400,7 +1441,7 @@ pub(crate) mod tests {
     fn a_body_that_does_not_decode_is_no_file_error() {
         let dir = scratch("decode");
         let dest = dir.join("seg.mp4.!dev");
-        let mut f = sink(fs::File::create(&dest).unwrap(), &["gzip".into()]).map_err(|f| f.message).unwrap();
+        let mut f = sink(fs::File::create(&dest).unwrap(), &["gzip".into()], 0).map_err(|f| f.message).unwrap();
         let e = f
             .write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff])
             .and_then(|()| f.flush())
@@ -1419,7 +1460,7 @@ pub(crate) mod tests {
         };
         let dir = scratch("members");
         let dest = dir.join("seg");
-        let mut f = sink(fs::File::create(&dest).unwrap(), &["gzip".into()]).map_err(|f| f.message).unwrap();
+        let mut f = sink(fs::File::create(&dest).unwrap(), &["gzip".into()], 0).map_err(|f| f.message).unwrap();
         f.write_all(&[member(b"one "), member(b"two")].concat()).and_then(|()| f.flush()).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"one two");
     }
@@ -1772,6 +1813,7 @@ pub(crate) mod tests {
             max_redirects: 10,
             mounts: Vec::new(),
             errors: std::sync::atomic::AtomicU32::new(0),
+            h1: AtomicBool::new(false),
             heads: None,
             netrc: HashMap::new(),
         }
@@ -1875,12 +1917,12 @@ pub(crate) mod tests {
         let (partial, seg) = (dir.join("seg.mp4.p.!dev"), dir.join("seg.mp4"));
         fs::write(&partial, b"data").unwrap();
         let lost = || true;
-        let step = complete(Some(Finish { to: &seg, claim: &lost }), &partial, &partial, 4).await;
+        let step = complete(Some(Finish { to: &seg, claim: &lost, watch: None }), &partial, &partial, 4).await;
         assert!(matches!(step, Ok(Step::Stopped)));
         assert!(!partial.exists() && !seg.exists());
         fs::write(&partial, b"data").unwrap();
         let won = || false;
-        let step = complete(Some(Finish { to: &seg, claim: &won }), &partial, &partial, 4).await;
+        let step = complete(Some(Finish { to: &seg, claim: &won, watch: None }), &partial, &partial, 4).await;
         assert!(matches!(step, Ok(Step::Done(4))));
         assert!(!partial.exists());
         assert_eq!(fs::read(&seg).unwrap(), b"data");
@@ -1898,7 +1940,7 @@ pub(crate) mod tests {
         let segment = Segment { index: 0, url: String::new(), path: seg.clone(), headers: Vec::new(), proxy: None };
         let client = client();
         let stop = Stop { cancel: &ctx.cancel, abort: None, claimed: Some(&done) };
-        let finish = Finish { to: &seg, claim: &claim };
+        let finish = Finish { to: &seg, claim: &claim, watch: None };
         let fail = download(&client, &ctx, &segment, &target, None, stop, Some(finish)).await.unwrap_err();
         assert!(fail.message.contains("seg.mp4"), "{}", fail.message);
         assert!(done.is_set());
