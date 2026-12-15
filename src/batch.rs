@@ -90,8 +90,6 @@ pub struct Shared {
     pub client_of: Vec<usize>,
     pub segments: Vec<Segment>,
     done: Vec<Flag>,
-    /// The count of the done flags that are set.
-    claimed: AtomicUsize,
     starts: Mutex<Starts>,
     durations: Mutex<Vec<f64>>,
     abort: Flag,
@@ -135,11 +133,7 @@ impl Shared {
 
     /// Claims segment i for the racer that finished it; true when it was claimed already.
     fn claim(&self, i: usize) -> bool {
-        let was = self.done[i].set();
-        if !was {
-            self.claimed.fetch_add(1, Ordering::Relaxed);
-        }
-        was
+        self.done[i].set()
     }
 
     fn finished(&self, i: usize) {
@@ -516,21 +510,21 @@ impl Coordinator {
         }
     }
 
-    fn claimed(&self) -> usize {
-        self.s.claimed.load(Ordering::Relaxed)
-    }
-
     /// Split the last segments no worker has started into ranged parts for the idle workers.
     async fn tail_boost(&mut self, target: usize) {
         let s = self.s.clone();
         let t = &s.ctx.tuning;
-        if s.ctx.cancel.is_set() || !tail_boost_engages(self.remaining.len(), self.pending, target) {
+        if s.ctx.cancel.is_set() || self.remaining.len() > target {
             return;
         }
-        // the finished segments predict the size of the rest: below the minimum every probe would decline
-        let claimed = self.claimed() as u64;
-        if claimed > 0 && self.total_bytes / claimed < t.tail_boost_min_segment_size {
+        // the finished segments predict the size of the rest: below the minimum every probe would decline, so the rest
+        // does not wait for idle workers
+        let wrote = self.wrote as u64;
+        if wrote > 0 && self.total_bytes / wrote < t.tail_boost_min_segment_size {
             self.skipped.extend(self.remaining.iter().copied());
+            return;
+        }
+        if !tail_boost_engages(self.remaining.len(), self.pending, target) {
             return;
         }
         let mut boosted = 0;
@@ -693,7 +687,6 @@ fn coordinator(
         client_of,
         segments,
         done: (0..n).map(|_| Flag::default()).collect(),
-        claimed: AtomicUsize::new(0),
         starts: Mutex::new(Starts { at: vec![None; n], order: BTreeSet::new() }),
         durations: Mutex::new(Vec::new()),
         abort: Flag::default(),
@@ -730,15 +723,22 @@ mod tests {
 
     /// A loopback server that answers every request with the 4 bytes "data".
     fn serving() -> u16 {
+        serving_with(|_| {})
+    }
+
+    /// serving(), which first passes each request to on_request.
+    fn serving_with(on_request: impl Fn(&[u8]) + Send + Sync + 'static) -> u16 {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let on_request = Arc::new(on_request);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
+                let (mut stream, on_request) = (stream.unwrap(), on_request.clone());
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf);
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    on_request(&buf[..n]);
                     let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata");
                 });
             }
@@ -869,6 +869,32 @@ mod tests {
         let parts = plan_tail_parts(&t, 10 << 20, 2);
         assert_eq!(parts, vec![(0, (5 << 20) - 1), (5 << 20, (10 << 20) - 1)]);
         assert_eq!(plan_tail_parts(&t, 8 << 20, 16).len(), 2);
+    }
+
+    /// A slow segment must not hold back the last segments of an adaptive batch when they are too small to split.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn small_last_segments_start_while_a_slow_one_still_runs() {
+        let n = 12;
+        let held = Arc::new(AtomicBool::new(false));
+        let (seen, flag) = (AtomicUsize::new(0), held.clone());
+        // holds /2 until every segment has asked
+        let port = serving_with(move |request| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let end = Instant::now() + Duration::from_secs(5);
+            while request.starts_with(b"GET /2 ") && seen.load(Ordering::SeqCst) < n {
+                if Instant::now() > end {
+                    flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let dir = crate::tests::scratch("slow-tail");
+        let mut ctx = crate::fetch::tests::ctx();
+        ctx.tuning.hedge_min_wait = 60.0;
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        assert!(run(Arc::new(ctx), clients, vec![0; n], segments(n, port, &dir), 4, true).await);
+        assert!(!held.load(Ordering::SeqCst), "the last segments waited for the slow one");
     }
 
     #[test]
