@@ -6,6 +6,8 @@
 //! parent. batch.rs runs a segment batch, fetch.rs downloads one file and parts.rs the ranged parts of one file.
 
 mod batch;
+mod cenc;
+mod decrypt;
 mod fetch;
 mod parts;
 mod ranges;
@@ -567,7 +569,8 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
 
 #[tokio::main]
 async fn main() {
-    const USAGE: &str = "usage: boltcutter [--protocol | --version | -V | --help | -h], with JSON job lines on stdin";
+    const USAGE: &str =
+        "usage: boltcutter [--protocol | --version | -V | --help | -h | decrypt], with JSON job lines (or one decrypt line) on stdin";
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(extra) = args.get(1) {
         eprintln!("unknown argument {extra}\n{USAGE}");
@@ -593,6 +596,7 @@ async fn main() {
             );
             return;
         }
+        Some("decrypt") => std::process::exit(decrypt::main()),
         Some(other) => {
             eprintln!("unknown argument {other}\n{USAGE}");
             std::process::exit(2);

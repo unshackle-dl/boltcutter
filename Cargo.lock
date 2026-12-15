@@ -68,10 +68,12 @@ version = "1.1.0"
 dependencies = [
  "brotli",
  "btls",
+ "btls-sys",
  "flate2",
  "futures-util",
  "http-body",
  "httpdate",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
