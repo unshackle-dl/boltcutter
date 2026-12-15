@@ -34,8 +34,7 @@ If the build stops with `Unable to find libclang`, set `LIBCLANG_PATH` to the fo
 compares the binaries on six workloads, interleaved.
 
 `bash bench/run.sh --e2e <unshackle checkout> <binary> [<old binary> <old checkout>]` times the same origins through
-unshackle: the Python downloader against the binary, and against the old binary through the old checkout, in
-interleaved rounds. It needs uv and a synced environment in the first checkout; the old checkout runs in that
+unshackle 8.0.0 or newer: the binary, and the old binary through the old checkout, in interleaved rounds. It needs uv and a synced environment in the first checkout; the old checkout runs in that
 environment. Each checkout must speak the job protocol of its binary.
 
 Both forms need Linux, Python 3, openssl and the libclang variables above. `ROUNDS` and `RUNS` set the rounds and the
