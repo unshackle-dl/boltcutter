@@ -1,4 +1,4 @@
-//! Port of unshackle/core/downloaders/ranges.py.
+//! The verdict on the answer to a ranged request: write, append, finished, restart or reject.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -91,7 +91,7 @@ pub fn range_answer(
 }
 
 /// A part needs a 206 at its own start that ends within the request, from a resource still longer than the part.
-/// Unlike Python it refuses a content-encoded body: the bytes written must be the bytes at the part's offset.
+/// It refuses a content-encoded body: the bytes written must be the bytes at the part's offset.
 fn part_answer(
     value: &str,
     status: u16,
@@ -208,7 +208,7 @@ fn item_answer(value: &str, status: u16, header: &str, length: u64, encoded: boo
             format!("byte-range segment got Content-Range {}, expected {expected}", fmt_cr(cr)),
         );
     };
-    // a span that ends before it starts has no length, as Python's negative one counts as none
+    // a span that ends before it starts has no length
     answer(Verdict::Write, total, if encoded { length } else { e.checked_sub(s).map_or(0, |n| n.saturating_add(1)) })
 }
 
@@ -296,5 +296,78 @@ mod tests {
         assert_eq!(moved.verdict, Verdict::Reject);
         let coded = range_answer(part, Some("bytes=10-19"), 206, Some("bytes 10-19/100"), 0, true, None);
         assert_eq!(coded.verdict, Verdict::Reject);
+    }
+
+    /// One row per case: the inputs of range_answer, then the verdict, total, length and reason it gives.
+    #[test]
+    fn each_row_of_the_range_table_gets_its_answer() {
+        use Mode::{Item, Part, Resume};
+        use Verdict::{Append, Finished, Reject, Restart, Write};
+        type Row<'a> =
+            (Mode, Option<&'a str>, u16, Option<&'a str>, u64, bool, Option<u64>, Verdict, Option<u64>, u64, &'a str);
+        #[rustfmt::skip]
+        let rows: &[Row] = &[
+            (Resume, None, 200, None, 100, false, None, Write, Some(100), 100, ""),
+            (Resume, None, 200, None, 0, false, None, Write, None, 0, ""),
+            (Resume, None, 200, None, 100, false, Some(80), Write, Some(80), 100, ""),
+            (Resume, None, 204, None, 0, false, None, Write, None, 0, ""),
+            (Resume, None, 416, Some("bytes */100"), 0, false, None, Write, None, 0, ""),
+            (Resume, None, 206, None, 0, false, None, Write, None, 0, ""),
+            (Resume, None, 206, Some("garbage"), 0, false, None, Write, None, 0, ""),
+            (Resume, None, 206, Some("bytes 0-99/100"), 0, false, None, Write, Some(100), 0, ""),
+            (Resume, None, 206, Some("bytes 0-49/*"), 0, false, None, Write, None, 0, ""),
+            (Resume, None, 206, Some("bytes 5-99/100"), 0, false, None, Reject, None, 0, "206 body starts at byte 5, expected 0"),
+            (Resume, None, 206, Some("bytes 5-99/100"), 0, false, Some(100), Write, Some(100), 0, ""),
+            (Resume, Some("bytes=40-"), 416, Some("bytes */40"), 0, false, None, Finished, None, 0, ""),
+            (Resume, Some("bytes=40-"), 416, Some("bytes */40"), 0, false, Some(40), Finished, Some(40), 0, ""),
+            (Resume, Some("bytes=40-"), 416, Some("bytes */40"), 0, false, Some(100), Restart, Some(100), 0, "resume from byte 40 got a 416, complete length 40"),
+            (Resume, Some("bytes=40-"), 416, Some("bytes */100"), 0, false, None, Restart, None, 0, "resume from byte 40 got a 416, complete length 100"),
+            (Resume, Some("bytes=40-"), 416, None, 0, false, None, Restart, None, 0, "resume from byte 40 got a 416, complete length None"),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 40-99/100"), 60, false, None, Append, Some(100), 60, ""),
+            (Resume, Some("bytes=40-"), 206, Some("BYTES 40-99/*"), 0, false, Some(100), Append, Some(100), 0, ""),
+            (Resume, Some("bytes=40-59"), 206, Some("bytes 40-59/100"), 0, false, None, Append, Some(100), 0, ""),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 40-99/100"), 0, true, None, Restart, Some(100), 0, "resume from byte 40 came back content-encoded"),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 0-99/100"), 0, false, None, Write, Some(100), 0, ""),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 0-99/100"), 0, false, Some(120), Write, Some(120), 0, ""),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 0-49/100"), 0, false, None, Restart, None, 0, "resume from byte 40 got Content-Range (0, 49, 100)"),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 30-99/100"), 0, false, None, Restart, None, 0, "resume from byte 40 got Content-Range (30, 99, 100)"),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 0-99/*"), 0, false, None, Restart, None, 0, "resume from byte 40 got Content-Range (0, 99, None)"),
+            (Resume, Some("bytes=40-"), 206, None, 0, false, None, Restart, None, 0, "resume from byte 40 got Content-Range None"),
+            (Resume, Some("bytes=40-"), 200, None, 100, false, None, Write, Some(100), 100, ""),
+            (Resume, Some("bytes=40-"), 503, None, 0, false, Some(100), Write, Some(100), 0, ""),
+            (Part(100, 199), Some("bytes=100-199"), 206, Some("bytes 100-199/1000"), 0, false, None, Write, None, 0, ""),
+            (Part(100, 199), Some("bytes=150-199"), 206, Some("bytes 150-199/*"), 0, false, None, Write, None, 0, ""),
+            (Part(100, 199), Some("bytes=100-149"), 206, Some("bytes 100-140/1000"), 0, false, None, Write, None, 0, ""),
+            (Part(100, 199), Some("bytes=100-199"), 200, None, 0, false, None, Reject, None, 0, "expected 206 for ranged part, got 200"),
+            (Part(100, 199), Some("bytes=100-199"), 416, Some("bytes */1000"), 0, false, None, Reject, None, 0, "expected 206 for ranged part, got 416"),
+            (Part(100, 199), Some("bytes=100-199"), 206, None, 0, false, None, Reject, None, 0, "part 100-199 got Content-Range None"),
+            (Part(100, 199), Some("bytes=150-199"), 206, Some("bytes 100-199/1000"), 0, false, None, Reject, None, 0, "part 100-199 got Content-Range (100, 199, 1000)"),
+            (Part(100, 199), Some("bytes=100-149"), 206, Some("bytes 100-199/1000"), 0, false, None, Reject, None, 0, "part 100-199 got Content-Range (100, 199, 1000)"),
+            (Part(100, 199), Some("bytes=100-199"), 206, Some("bytes 100-199/199"), 0, false, None, Reject, None, 0, "part 100-199 got Content-Range (100, 199, 199)"),
+            (Part(100, 199), Some("bytes=100-199"), 206, Some("bytes 100-199/200"), 0, false, None, Write, None, 0, ""),
+            (Item, Some("bytes=100-227"), 206, Some("bytes 100-227/1000"), 999, false, None, Write, None, 128, ""),
+            (Item, Some("bytes=100-227"), 206, Some("bytes 100-227/1000"), 50, true, None, Write, None, 50, ""),
+            (Item, Some("bytes=100-"), 206, Some("bytes 100-999/1000"), 0, false, None, Write, None, 900, ""),
+            (Item, Some("bytes=900-1099"), 206, Some("bytes 900-999/1000"), 0, false, None, Write, None, 100, ""),
+            (Item, Some("bytes=900-999,0-9"), 206, Some("bytes 900-999/1000"), 0, false, None, Write, None, 100, ""),
+            (Item, Some("bytes=-500"), 206, Some("bytes 500-999/1000"), 500, false, None, Write, None, 500, ""),
+            (Item, Some("bytes=900-1099"), 206, Some("bytes 900-999/*"), 0, false, None, Reject, None, 0, "byte-range segment got Content-Range (900, 999, None), expected 900-1099"),
+            (Item, Some("bytes=100-227"), 206, Some("bytes 0-999/1000"), 0, false, None, Reject, None, 0, "byte-range segment got Content-Range (0, 999, 1000), expected 100-227"),
+            (Item, Some("bytes=100-227"), 206, Some("bytes 100-199/1000"), 0, false, None, Reject, None, 0, "byte-range segment got Content-Range (100, 199, 1000), expected 100-227"),
+            (Item, Some("bytes=100-"), 206, None, 0, false, None, Reject, None, 0, "byte-range segment got Content-Range None, expected 100-"),
+            (Item, Some("bytes=0-99"), 200, None, 100, false, None, Write, None, 100, ""),
+            (Item, Some(" bytes=0-99 "), 200, None, 100, false, None, Write, None, 100, ""),
+            (Item, Some("bytes=0-99"), 200, None, 101, false, None, Reject, None, 101, "expected 206 for byte-range segment, got 200"),
+            (Item, Some("bytes=0-99"), 200, None, 0, false, None, Reject, None, 0, "expected 206 for byte-range segment, got 200"),
+            (Item, Some("bytes=10-99"), 200, None, 100, false, None, Reject, None, 100, "expected 206 for byte-range segment, got 200"),
+            (Item, Some("bytes=10-109"), 200, None, 100, false, None, Reject, None, 100, "expected 206 for byte-range segment, got 200"),
+            (Item, Some("bytes=0-"), 200, None, 100, false, None, Reject, None, 100, "expected 206 for byte-range segment, got 200"),
+            (Item, Some("bytes=0-99,200-299"), 200, None, 100, false, None, Reject, None, 100, "expected 206 for byte-range segment, got 200"),
+            (Item, Some("bytes=0-99"), 416, Some("bytes */50"), 0, false, None, Reject, None, 0, "expected 206 for byte-range segment, got 416"),
+        ];
+        for &row @ (mode, range, status, content_range, length, encoded, known, verdict, total, got, reason) in rows {
+            let a = range_answer(mode, range, status, content_range, length, encoded, known);
+            assert_eq!((a.verdict, a.total, a.length, a.reason.as_str()), (verdict, total, got, reason), "{row:?}");
+        }
     }
 }
