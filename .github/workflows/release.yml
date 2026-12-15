@@ -43,6 +43,11 @@ jobs:
             Linux) sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libclang-dev ;;
             Windows) choco install nasm -y --no-progress && echo "C:\Program Files\NASM" >> "$GITHUB_PATH" ;;
           esac
+      - name: Lint
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo fmt --check
+          cargo clippy --release --locked --all-targets
       - name: Test
         run: cargo test --release --locked
       - name: Build the wheel
