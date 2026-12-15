@@ -381,6 +381,8 @@ pub struct Ctx {
     pub errors: AtomicU32,
     /// The response heads that wait for the verdict of the response hooks, for a requests session that has any.
     pub heads: Option<Heads>,
+    /// See Job::netrc.
+    pub netrc: HashMap<String, String>,
 }
 
 impl Ctx {
@@ -659,7 +661,8 @@ fn cookie_event(url: impl std::fmt::Display, headers: &HeaderMap) {
 
 /// Sends a GET, timed like the read timeout of download(): connect plus read. A prepared segment follows its redirects
 /// here as requests does: each hop has its own timeout, the route of its own URL, a new Cookie header from the jar,
-/// and drops Authorization when requests would. Each response waits for the verdict of the response hooks, if any.
+/// and drops Authorization when requests would, then takes the netrc login of the new host. Each response waits for
+/// the verdict of the response hooks, if any.
 async fn send(
     client: &Client,
     ctx: &Ctx,
@@ -675,7 +678,7 @@ async fn send(
     let mut hops = 0;
     loop {
         let route = &client.routes[ctx.route(&url)];
-        let mut rb = route.http.get(&url);
+        let mut rb = route.http.get(if ctx.prepared { without_userinfo(&url) } else { url.as_str().into() }.as_ref());
         let sent = || {
             headers
                 .iter()
@@ -728,6 +731,13 @@ async fn send(
         if url::Url::parse(&url).is_ok_and(|old| strip_auth(&old, &next)) {
             headers.to_mut().retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
         }
+        if let Some(login) = netrc_login(&ctx.netrc, &next) {
+            let list = headers.to_mut();
+            match list.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+                Some(slot) => *slot = ("Authorization".to_owned(), login.clone()),
+                None => list.push(("Authorization".to_owned(), login.clone())),
+            }
+        }
         headers.to_mut().retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
         url = next.to_string();
         cookie = cookie_header(&ctx.jar, &url, ctx.anywhere.as_deref()).or_else(|| ctx.anywhere.clone());
@@ -741,6 +751,26 @@ fn redirect_target(url: &str, resp: &wreq::Response) -> Option<url::Url> {
     }
     let location = String::from_utf8_lossy(resp.headers().get("location")?.as_bytes()).into_owned();
     url::Url::parse(url).ok()?.join(&location).ok()
+}
+
+/// The netrc login of the host of url, else the default one; an empty login is an entry with no login. get_netrc_auth
+/// looks up urlparse(url).hostname, which is in lower case and has no brackets around an IPv6 address.
+fn netrc_login<'a>(logins: &'a HashMap<String, String>, url: &url::Url) -> Option<&'a String> {
+    // the url crate puts the host of an http or https URL in lower case
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    logins.get(host).or_else(|| logins.get("default")).filter(|login| !login.is_empty())
+}
+
+/// The URL with no userinfo, cut out of the text so that the rest goes out as written. wreq makes a login of the
+/// userinfo, and requests takes the login of a URL only into the auth of the first request, which the prepared headers
+/// already hold.
+fn without_userinfo(url: &str) -> std::borrow::Cow<'_, str> {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |i| start + i);
+    match url[start..end].rfind('@') {
+        Some(at) => format!("{}{}", &url[..start], &url[start + at + 1..]).into(),
+        None => url.into(),
+    }
 }
 
 /// requests' should_strip_auth: a new host, or a new scheme or port other than an http to https upgrade on the
@@ -1481,9 +1511,13 @@ pub(crate) mod tests {
 
     type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-    /// A loopback HTTP/1.1 origin that answers a path of its redirects with a 302 to the target and any other path
-    /// with "data". Gives the port, the (path, X-Route) of each request and the redirects to fill.
     fn routing() -> (u16, Seen, Seen) {
+        routing_by("x-route")
+    }
+
+    /// A loopback HTTP/1.1 origin that answers a path of its redirects with a 302 to the target and any other path
+    /// with "data". Gives the port, the (path, value of the header named) of each request and the redirects to fill.
+    fn routing_by(name: &'static str) -> (u16, Seen, Seen) {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1496,7 +1530,9 @@ pub(crate) mod tests {
                 let path = lines.next().unwrap_or_default().split(' ').nth(1).unwrap_or_default().to_owned();
                 let route = lines
                     .take_while(|l| !l.is_empty())
-                    .find_map(|l| l.strip_prefix("x-route: ").map(str::to_owned))
+                    .find_map(|l| {
+                        l.split_once(": ").filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_owned())
+                    })
                     .unwrap_or_default();
                 log.lock().unwrap().push((path.clone(), route));
                 let target = targets.lock().unwrap().iter().find(|(from, _)| *from == path).map(|(_, to)| to.clone());
@@ -1534,6 +1570,60 @@ pub(crate) mod tests {
         };
         assert_eq!(*mounted_seen.lock().unwrap(), pairs(&[("/b", "adapter")]));
         assert_eq!(*other_seen.lock().unwrap(), pairs(&[("/a", "default"), ("/seg", "default")]));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_hop_takes_the_netrc_login_of_its_new_host_and_never_one_of_its_userinfo() {
+        let (port, seen, redirects) = routing_by("authorization");
+        let (a, b) = (format!("http://localhost:{port}"), format!("http://127.0.0.1:{port}"));
+        redirects.lock().unwrap().extend([
+            ("/a".into(), format!("{b}/b")),
+            ("/b".into(), format!("{a}/c")),
+            ("/c".into(), format!("{a}/d")),
+            ("/d".into(), format!("http://x:y@127.0.0.1:{port}/e")),
+        ]);
+        let mut ctx = ctx();
+        ctx.prepared = true;
+        ctx.netrc = [("127.0.0.1", "Basic dTpw"), ("localhost", "Basic YTpx")]
+            .map(|(h, v)| (h.to_owned(), v.to_owned()))
+            .into();
+        let headers = [("Authorization".to_owned(), "Bearer t".to_owned())];
+        let resp = send(&client(), &ctx, 0, &format!("http://x:y@localhost:{port}/a"), &headers).await;
+        assert_eq!(resp.map_err(|f| f.message).unwrap().bytes().await.unwrap().as_ref(), b"data");
+        ctx.netrc = [("default".to_owned(), "Basic ZDpw".to_owned())].into();
+        send(&client(), &ctx, 0, &format!("{a}/d"), &[]).await.map_err(|f| f.message).unwrap();
+        ctx.netrc.clear();
+        send(&client(), &ctx, 0, &format!("{a}/d"), &headers).await.map_err(|f| f.message).unwrap();
+        let got: Vec<_> = seen.lock().unwrap().iter().map(|(p, auth)| format!("{p} {auth}")).collect();
+        let want = [
+            "/a Bearer t",
+            "/b Basic dTpw",
+            "/c Basic YTpx",
+            "/d Basic YTpx",
+            "/e Basic dTpw",
+            "/d ",
+            "/e Basic ZDpw",
+            "/d Bearer t",
+            "/e ",
+        ];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_netrc_host_is_the_hostname_python_reads() {
+        let logins: HashMap<String, String> =
+            [("localhost", "L"), ("::1", "6"), ("default", "D")].map(|(h, v)| (h.to_owned(), v.to_owned())).into();
+        let login = |u: &str| netrc_login(&logins, &url::Url::parse(u).unwrap()).map(String::as_str);
+        assert_eq!(login("http://LocalHost:8/x"), Some("L"));
+        assert_eq!(login("http://[::1]:8/x"), Some("6"));
+        assert_eq!(login("http://other/x"), Some("D"));
+        let logins: HashMap<String, String> =
+            [("bad.example", ""), ("default", "D")].map(|(h, v)| (h.to_owned(), v.to_owned())).into();
+        assert_eq!(netrc_login(&logins, &url::Url::parse("http://bad.example/").unwrap()), None);
+        let logins: HashMap<String, String> = [("default".to_owned(), String::new())].into();
+        assert_eq!(netrc_login(&logins, &url::Url::parse("http://other/").unwrap()), None);
+        assert_eq!(without_userinfo("http://x:y@h.example/a/../p%7e?q=@"), "http://h.example/a/../p%7e?q=@");
+        assert_eq!(without_userinfo("http://h.example/p"), "http://h.example/p");
     }
 
     fn hooked() -> Arc<Ctx> {
@@ -1683,6 +1773,7 @@ pub(crate) mod tests {
             mounts: Vec::new(),
             errors: std::sync::atomic::AtomicU32::new(0),
             heads: None,
+            netrc: HashMap::new(),
         }
     }
 

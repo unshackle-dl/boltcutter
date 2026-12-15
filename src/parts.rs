@@ -107,6 +107,7 @@ mod tests {
             mounts: Vec::new(),
             errors: AtomicU32::new(0),
             heads: None,
+            netrc: Default::default(),
         };
         let dir = crate::tests::scratch("parts");
         let path = dir.join("file");

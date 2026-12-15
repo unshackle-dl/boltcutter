@@ -167,6 +167,10 @@ struct Job {
     /// The requests session has response hooks: each response waits for their verdict before its body.
     #[serde(default, skip_serializing)]
     hooks: bool,
+    /// The Authorization of each host of the netrc file, "default" for its default entry, for the redirect hops of a
+    /// prepared segment. An empty value is an entry that gives no login.
+    #[serde(default, skip_serializing)]
+    netrc: HashMap<String, String>,
     /// Bytes to ask for in each want event of a speed-limited batch; 0 is no limit.
     #[serde(default, skip_serializing)]
     grant: u64,
@@ -410,7 +414,7 @@ fn build_route(
 }
 
 /// The job protocol version; helper.py runs `boltcutter --protocol` and uses only a binary that answers its own.
-const PROTOCOL: u32 = 7;
+const PROTOCOL: u32 = 8;
 
 /// One URL: ranged parts when the job allows them, else one sequential download. A failed ranged download goes on as a
 /// sequential one, from the first gap.
@@ -523,6 +527,7 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
         mounts: job.mounts,
         errors: AtomicU32::new(0),
         heads: job.hooks.then(Heads::default),
+        netrc: job.netrc,
     });
     {
         let mut current = CURRENT.lock().unwrap();
