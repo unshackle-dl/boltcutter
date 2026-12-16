@@ -4,12 +4,13 @@
 //! process: a body that does not fit when its response arrives goes to its segment file, as in a batch with no merge,
 //! and the writer reads that file back at its turn. So no segment waits for memory. Before the writer, on a blocking
 //! thread, a segment whose body is one whole gzip member is inflated, a PIFF senc box (Smooth Streaming) becomes a senc
-//! box, and the segment is decrypted: CENC with the init of the job, or AES-128-CBC with its own key and IV. The writer
+//! box, and the segment is decrypted: CENC with the init of the job, which sends a kids event with the KIDs of each traf,
+//! or AES-128-CBC with its own key and IV. The writer
 //! sends its cursor and length in a merged event about every 5 s. With keep, the bytes are on disk before that event,
 //! and a failed or cancelled batch leaves each finished segment that the output does not hold in its segment file, a
 //! decrypted one as <segment>.clear.
 
-use crate::cenc::{refuse, Aes, Init, Keys, Refusal, PIFF_SENC};
+use crate::cenc::{hex, refuse, Aes, Init, Keys, Refusal, PIFF_SENC};
 use crate::decrypt::{emit_refused, key16, moofs, unhex, HEAD_MAX};
 use crate::fetch::{dev_path, report, Fail};
 use crate::{emit, fatal, Segment};
@@ -146,7 +147,10 @@ impl Work {
                 crate::decrypt::Stop::Refused(r) => Stop::Refused(r),
                 _ => Stop::Failed(Fail::io(format!("cannot read segment {}", name()))),
             })?;
-            init.decrypt(buf, None).map_err(Stop::Refused)?;
+            let mut kids = Vec::new();
+            init.decrypt_kids(buf, None, &mut kids).map_err(Stop::Refused)?;
+            let kids: Vec<Vec<String>> = kids.iter().map(|traf| traf.iter().map(|kid| hex(kid)).collect()).collect();
+            emit(serde_json::json!({"ev": "kids", "index": i, "kids": kids}));
             changed = true;
         } else if let Some((aes, iv)) = self.aes.get(i).and_then(Option::as_ref) {
             if let Some(note) = aes128(aes, *iv, buf) {

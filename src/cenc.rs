@@ -38,7 +38,7 @@ pub fn fourcc(kind: [u8; 4]) -> String {
     kind.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect()
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -413,6 +413,11 @@ impl Init {
     /// it decrypted. Each moof must have its samples between its end and the next moof, or the end of buf. With no pos, a
     /// moof that names an absolute base offset is refused.
     pub fn decrypt(&self, buf: &mut [u8], pos: Option<u64>) -> Result<u64, Refusal> {
+        self.decrypt_kids(buf, pos, &mut Vec::new())
+    }
+
+    /// As decrypt, and kids gets the KIDs that encrypt the samples of each traf, in file order.
+    pub fn decrypt_kids(&self, buf: &mut [u8], pos: Option<u64>, kids: &mut Vec<Vec<Kid>>) -> Result<u64, Refusal> {
         let (placed, pos) = (pos.is_some(), pos.unwrap_or(0));
         let moofs: Vec<Bx> = children(buf, 0, buf.len())?.into_iter().filter(|b| b.is(b"moof")).collect();
         let mut samples = 0;
@@ -429,7 +434,7 @@ impl Init {
                 data: Some(&mut tail[..data_end - moof.end]),
                 left: MAX_SAMPLES,
             };
-            samples += self.fragment(frag, &mut free)?;
+            samples += self.fragment(frag, &mut free, kids)?;
             for at in free {
                 head[moof.start + at + 4..moof.start + at + 8].copy_from_slice(b"free");
             }
@@ -450,7 +455,7 @@ impl Init {
             data: None,
             left: MAX_SAMPLES,
         };
-        match self.fragment(frag, &mut Vec::new()) {
+        match self.fragment(frag, &mut Vec::new(), &mut Vec::new()) {
             Err(r) if r.reason == NEED_DATA => Ok(false),
             r => r.map(|_| true),
         }
@@ -461,14 +466,14 @@ impl Init {
     }
 
     /// Decrypts (or, with no data, checks) the samples of one moof; free gets the offset in the moof of each box that
-    /// becomes a free box.
-    fn fragment(&self, mut frag: Frag, free: &mut Vec<usize>) -> Result<u64, Refusal> {
+    /// becomes a free box, and kids the KIDs of each traf.
+    fn fragment(&self, mut frag: Frag, free: &mut Vec<usize>, kids: &mut Vec<Vec<Kid>>) -> Result<u64, Refusal> {
         let moof = *children(frag.moof, 0, frag.moof.len())?.first().ok_or_else(|| bad("an empty moof"))?;
         let top = children(frag.moof, moof.body, moof.end)?;
         free.extend(top.iter().filter(|b| b.is(b"pssh") || b.is_uuid(&PIFF_PSSH)).map(|b| b.start));
         let (mut samples, mut prev_end) = (0, None);
         for traf in top.iter().filter(|b| b.is(b"traf")) {
-            let (n, end) = self.traf(&mut frag, traf, prev_end, free)?;
+            let (n, end) = self.traf(&mut frag, traf, prev_end, free, kids)?;
             samples += n;
             prev_end = Some(end);
         }
@@ -476,12 +481,14 @@ impl Init {
     }
 
     /// One traf: the samples it decrypted, and the end of its data, where the data of a next traf with no base starts.
+    /// kids gets the KIDs that encrypt its samples.
     fn traf(
         &self,
         frag: &mut Frag,
         traf: &Bx,
         prev_end: Option<u64>,
         free: &mut Vec<usize>,
+        kids: &mut Vec<Vec<Kid>>,
     ) -> Result<(u64, u64), Refusal> {
         let m = frag.moof;
         let boxes = children(m, traf.body, traf.end)?;
@@ -567,6 +574,7 @@ impl Init {
                     end = end.checked_add(u64::from(run.size(m, s)?)).ok_or_else(|| bad("a sample ends past 2^64"))?;
                 }
             }
+            kids.push(Vec::new());
             return Ok((0, end));
         };
 
@@ -609,6 +617,7 @@ impl Init {
         let mut end = base;
         let mut decrypted = 0;
         let mut index = 0u64;
+        let mut used: Vec<Kid> = Vec::new();
         for (i, run) in runs.iter().enumerate() {
             end = run.start(base, end, i)?;
             for s in 0..run.count {
@@ -627,6 +636,9 @@ impl Init {
                 index += 1;
                 if !prot.protected {
                     continue;
+                }
+                if !used.contains(&prot.kid) {
+                    used.push(prot.kid);
                 }
                 if start < frag.data_pos || end > frag.data_pos + frag.data_len {
                     return Err(bad(format!("a sample at byte {start} lies outside its fragment")));
@@ -663,6 +675,7 @@ impl Init {
                 return Err(bad(format!("a senc of {} bytes, of which its samples read {aux_pos}", b.len())));
             }
         }
+        kids.push(used);
         Ok((decrypted, end))
     }
 }

@@ -499,6 +499,28 @@ fn seig_groups_of_the_moov_and_the_moof_give_their_own_kid_and_clear_samples() {
 }
 
 #[test]
+fn decrypt_kids_names_the_kids_of_the_protected_samples_of_each_traf() {
+    let e1 = enc(b"cenc", 8);
+    let mut e2 = e1.clone();
+    e2.kid = KID2;
+    let mut t = track(1, vec![Some(e1.clone())]);
+    t.groups = vec![(e2.clone(), true)];
+    let mut rotated =
+        traf(1, vec![sample(200, 1, Some((e2.clone(), KEY2)), &[]), sample(200, 2, Some((e2.clone(), KEY2)), &[])]);
+    rotated.sbgp = vec![(2, 1)];
+    let mut clear_group = traf(1, vec![sample(200, 3, None, &[])]);
+    clear_group.samples[0].iv.clear();
+    clear_group.local_groups = vec![(e2.clone(), false)];
+    clear_group.sbgp = vec![(1, 0x10001)];
+    let plain = traf(1, vec![sample(200, 4, Some((e1.clone(), KEY1)), &[])]);
+    let mut head = init(&[t]);
+    let mut frag = fragment(&[rotated, clear_group, plain], 0);
+    let mut kids = Vec::new();
+    Init::new(&mut head, &keys()).unwrap().decrypt_kids(&mut frag, Some(0), &mut kids).unwrap();
+    assert_eq!(kids, vec![vec![KID2], vec![], vec![KID1]]);
+}
+
+#[test]
 fn a_second_sample_entry_and_a_second_track_take_their_own_path() {
     let e = enc(b"cenc", 16);
     let mut clear_entry = traf(1, vec![sample(100, 1, None, &[])]);
