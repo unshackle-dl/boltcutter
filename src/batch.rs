@@ -7,6 +7,7 @@
 //! segment; the other one stops, deletes its own partial and emits nothing.
 
 use crate::fetch::{dev_path, download, file_len, rename, report, Client, Ctx, Fail, Finish, Flag, Stop, Watch};
+use crate::merge::clear_path;
 use crate::parts::{split_ranges, Parts};
 use crate::{emit, Segment, Tuning};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -160,11 +161,14 @@ impl Shared {
             return End::Done;
         }
         let seg = &self.segments[i];
-        if seg.path.exists() {
+        let clear =
+            self.ctx.merge.as_ref().filter(|m| m.decrypts()).map(|_| clear_path(&seg.path)).filter(|c| c.exists());
+        if let Some(path) = clear.as_ref().or(seg.path.exists().then_some(&seg.path)) {
             if self.claim(i) {
                 return End::Done;
             }
-            let n = file_len(&seg.path);
+            let n = file_len(path);
+            self.landed(i, path, clear.is_some());
             emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
             return End::Wrote(n);
         }
@@ -181,12 +185,18 @@ impl Shared {
             won.store(!lost, Ordering::Relaxed);
             lost
         };
-        let finish = Finish { to: &seg.path, claim: &claim, watch: (!hedge).then(|| (&self.watch[i], &self.sized)) };
+        let finish = Finish {
+            to: &seg.path,
+            claim: &claim,
+            watch: (!hedge).then(|| (&self.watch[i], &self.sized)),
+            merge: self.ctx.merge.as_deref().map(|m| (m, i)),
+        };
         match download(self.client(i, &slot), &self.ctx, seg, &target, None, stop, Some(finish)).await {
             Ok(Some(n)) => {
                 if !hedge {
                     self.finished(i);
                 }
+                self.landed(i, &seg.path, false);
                 emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
                 End::Wrote(n)
             }
@@ -235,8 +245,16 @@ impl Shared {
         if let Err(fail) = rename(&parts.path, &seg.path).await {
             return End::Failed(i, fail);
         }
+        self.landed(i, &seg.path, false);
         emit(serde_json::json!({"ev": "file", "index": seg.index, "written": parts.size}));
         End::Wrote(parts.size)
+    }
+
+    /// Hands a finished segment to the merge, if there is one.
+    fn landed(&self, i: usize, path: &Path, clear: bool) {
+        if let Some(m) = &self.ctx.merge {
+            m.landed(i, path.to_path_buf(), clear);
+        }
     }
 }
 
@@ -791,7 +809,16 @@ impl Coordinator {
         let t = &self.s.ctx.tuning;
         let limit = self.limit();
         let due = self.last_hedge.is_none_or(|at| at.elapsed() > Duration::from_millis(500));
-        if self.pending >= limit || self.s.ctx.grants.is_some() || !due || self.s.ctx.cancel.is_set() {
+        // the merge waits on the segment at its cursor, so a stuck one is raced even when the window is full
+        let blocker = self
+            .s
+            .ctx
+            .merge
+            .as_ref()
+            .and_then(|m| m.blocker())
+            .filter(|i| !self.s.done[*i].is_set() && !self.hedged.contains(i) && !self.boosted.contains(i));
+        let full = self.pending >= limit && blocker.is_none();
+        if full || self.s.ctx.grants.is_some() || !due || self.s.ctx.cancel.is_set() {
             return;
         }
         {
@@ -825,13 +852,25 @@ impl Coordinator {
             };
             now.saturating_duration_since(since) >= stall_wait
         };
-        let stuck = self.s.starts.lock().unwrap().stragglers(
+        let mut starts = self.s.starts.lock().unwrap();
+        let first = blocker.and_then(|i| starts.at[i].map(|at| (i, at))).and_then(|(i, at)| {
+            let waited = now.saturating_duration_since(at);
+            (waited > stall && (waited > slow || (!erred && stalled(i, at)))).then_some(i)
+        });
+        let stuck = starts.stragglers(
             now,
             stall,
-            limit - self.pending,
-            |i| self.s.done[i].is_set() || self.hedged.contains(&i),
+            limit.saturating_sub(self.pending + usize::from(first.is_some())),
+            |i| self.s.done[i].is_set() || self.hedged.contains(&i) || Some(i) == first,
             |i, at| boosted.contains(&i) || (now.saturating_duration_since(at) <= slow && (erred || !stalled(i, at))),
         );
+        drop(starts);
+        if let Some(i) = first {
+            self.hedged.insert(i);
+            self.pending += 1;
+            self.waiting.push_front(Work::Race(i, true));
+            self.launch();
+        }
         for i in stuck {
             self.hedged.insert(i);
             self.queue(Work::Race(i, true));
@@ -847,6 +886,12 @@ impl Coordinator {
                 self.take(end);
             }
             if self.failed {
+                break;
+            }
+            if self.s.ctx.merge.as_ref().is_some_and(|m| m.broken()) {
+                // the merge sent the event of its failure
+                self.failed = true;
+                self.s.ctx.cancel.set();
                 break;
             }
             if self.s.ctx.cancel.is_set() {
@@ -1294,6 +1339,74 @@ mod tests {
         assert!(run(Arc::new(ctx), clients, vec![0; 4], segments(4, port, &dir), 4, false, false).await);
         assert_eq!(times.lock().unwrap().len(), 1, "a segment whose bytes arrive was raced");
         assert_eq!(fs::read(dir.join("2.mp4")).unwrap(), b"data");
+    }
+
+    /// The segment at the merge cursor is raced while the window is still full, once finished segments wait behind it;
+    /// the stall rule alone would race it only after the last segment. The output holds the segments in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_segment_that_holds_up_the_merge_is_raced_while_the_window_is_full() {
+        use std::io::Write;
+        let n = 12;
+        let times = Arc::new(Mutex::new(HashMap::<String, Vec<Instant>>::new()));
+        let log = times.clone();
+        let port = answering(move |request, stream| {
+            let index = request.split(' ').nth(1).unwrap_or_default().trim_start_matches('/').to_owned();
+            let seen = {
+                let mut times = log.lock().unwrap();
+                let at = times.entry(index.clone()).or_default();
+                at.push(Instant::now());
+                at.len()
+            };
+            let end = Instant::now() + Duration::from_secs(10);
+            if index == "0" && seen == 1 {
+                while log.lock().unwrap()["0"].len() < 2 && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else if index != "0" {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let body = char::from(b'a' + index.parse::<u8>().unwrap_or_default());
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{body}");
+            let _ = stream.write_all(reply.as_bytes());
+        });
+        let dir = crate::tests::scratch("cursor-hedge");
+        let segments = segments(n, port, &dir);
+        let merge = crate::merge::Merge { keep: false, ..crate::merge::tests::merge(&dir) };
+        let merger = Arc::new(crate::merge::Merger::start(merge, &segments).unwrap());
+        let ctx = Ctx { merge: Some(merger.clone()), ..crate::fetch::tests::ctx() };
+        let clients = vec![vec![crate::fetch::tests::client(); 2]];
+        assert!(run(Arc::new(ctx), clients, vec![0; n], segments, 2, false, false).await);
+        assert!(tokio::task::spawn_blocking(move || merger.finish()).await.unwrap());
+        let times = times.lock().unwrap();
+        assert!(times["0"][1] < times[&(n - 1).to_string()][0], "the cursor segment was raced after the last one");
+        assert_eq!(fs::read(dir.join("out.mp4")).unwrap(), b"abcdefghijkl");
+    }
+
+    /// A body in memory that the server cuts short goes to the partial of its racer, and the next try asks for the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merged_body_cut_short_resumes_from_its_partial() {
+        use std::io::Write;
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let log = ranges.clone();
+        let port = answering(move |request, stream| {
+            let range = request.lines().find_map(|l| l.strip_prefix("range: ")).map(str::to_owned);
+            log.lock().unwrap().push(range.clone());
+            let reply: &[u8] = match range.as_deref() {
+                None => b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nabcd",
+                Some(_) => b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nConnection: close\r\n\r\nefgh",
+            };
+            let _ = stream.write_all(reply);
+        });
+        let dir = crate::tests::scratch("merge-cut");
+        let segments = segments(1, port, &dir);
+        let merge = crate::merge::Merge { keep: false, ..crate::merge::tests::merge(&dir) };
+        let merger = Arc::new(crate::merge::Merger::start(merge, &segments).unwrap());
+        let ctx = Ctx { merge: Some(merger.clone()), ..crate::fetch::tests::ctx() };
+        let clients = vec![vec![crate::fetch::tests::client(); 1]];
+        assert!(run(Arc::new(ctx), clients, vec![0], segments, 1, false, false).await);
+        assert!(tokio::task::spawn_blocking(move || merger.finish()).await.unwrap());
+        assert_eq!(fs::read(dir.join("out.mp4")).unwrap(), b"abcdefgh");
+        assert_eq!(*ranges.lock().unwrap(), [None, Some("bytes=4-".to_owned())]);
     }
 
     /// An adaptive batch on a server that sends each response at a fixed speed runs more requests at once than its start

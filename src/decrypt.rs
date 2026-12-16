@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// The bytes before the first moof: the ftyp, the moov and what a writer puts beside them.
-const HEAD_MAX: u64 = 64 << 20;
+pub(crate) const HEAD_MAX: u64 = 64 << 20;
 const MOOF_MAX: u64 = 64 << 20;
 const FRAGMENTS_MAX: usize = 1 << 22;
 /// The buffers of all workers together. A fragment larger than this runs alone, up to FRAGMENT_MAX.
@@ -35,7 +35,7 @@ struct Request {
     track_keys: HashMap<u32, String>,
 }
 
-enum Stop {
+pub(crate) enum Stop {
     Refused(Refusal),
     Failed(Fail),
     Cancelled,
@@ -47,12 +47,23 @@ impl From<Refusal> for Stop {
     }
 }
 
-fn key16(hex: &str, what: &str) -> [u8; 16] {
-    let bytes: Option<Vec<u8>> =
-        (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
-    bytes
+/// A key, KID or IV of a request or job; a bad one stops the process with an event that does not hold it.
+pub(crate) fn key16(hex: &str, what: &str) -> [u8; 16] {
+    unhex(hex)
         .and_then(|b| b.try_into().ok())
-        .unwrap_or_else(|| fatal(format!("bad request: {what} {hex} is not 32 hex digits")))
+        .unwrap_or_else(|| fatal(format!("bad request: a {what} is not 32 hex digits")))
+}
+
+pub(crate) fn unhex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
+}
+
+/// The refused event of a refusal.
+pub(crate) fn emit_refused(r: Refusal) {
+    emit(serde_json::json!({"ev": "refused", "reason": r.reason, "message": r.message}));
 }
 
 pub fn main() -> i32 {
@@ -82,7 +93,7 @@ pub fn main() -> i32 {
             0
         }
         Err(Stop::Refused(r)) => {
-            emit(serde_json::json!({"ev": "refused", "reason": r.reason, "message": r.message}));
+            emit_refused(r);
             3
         }
         Err(Stop::Failed(fail)) => {
@@ -128,9 +139,15 @@ fn write_at(f: &File, mut buf: &[u8], mut pos: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// The start of each top-level moof, its size and the size of its fragment, up to the next moof or the end. Refuses a
-/// WebM file, a file that is no ISO BMFF and a progressive one.
-fn moofs(f: &File, len: u64) -> Result<Vec<(u64, u64, u64)>, Stop> {
+/// The start of each top-level moof, its size and the size of its fragment, up to the next moof or the end, of the len
+/// bytes that read gives at an offset. A whole file must hold a moof: a WebM file, one that is no ISO BMFF and a
+/// progressive one are refused. A segment (whole false) may hold no moof, and a moov in it is a second one. A fragment
+/// too large to decrypt is refused.
+pub(crate) fn moofs(
+    len: u64,
+    whole: bool,
+    read: impl Fn(&mut [u8], u64) -> io::Result<()>,
+) -> Result<Vec<(u64, u64, u64)>, Stop> {
     let input = |e| Stop::Failed(Fail::file(e, Path::new("input")));
     let mut out = Vec::new();
     let mut pos = 0;
@@ -140,16 +157,16 @@ fn moofs(f: &File, len: u64) -> Result<Vec<(u64, u64, u64)>, Stop> {
         if n < 8 {
             return Err(refuse("structure", format!("{n} bytes after the last box")).into());
         }
-        read_at(f, &mut head[..n], pos).map_err(input)?;
-        if pos == 0 && head[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+        read(&mut head[..n], pos).map_err(input)?;
+        if whole && pos == 0 && head[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
             return Err(refuse("webm", "a WebM file").into());
         }
         if !head[4..8].iter().all(|b| b.is_ascii_alphanumeric() || b" -_@\xa9".contains(b)) {
-            let what = if pos == 0 { "not_mp4" } else { "structure" };
+            let what = if whole && pos == 0 { "not_mp4" } else { "structure" };
             return Err(refuse(what, format!("no box at byte {pos}")).into());
         }
         let (kind, size, _) = header(&head[..n], pos, len - pos)?;
-        if &kind == b"moov" && !out.is_empty() {
+        if &kind == b"moov" && (!whole || !out.is_empty()) {
             return Err(refuse("structure", format!("a second moov at byte {pos}")).into());
         }
         if &kind == b"moof" {
@@ -160,11 +177,15 @@ fn moofs(f: &File, len: u64) -> Result<Vec<(u64, u64, u64)>, Stop> {
         }
         pos += size;
     }
-    if out.is_empty() {
+    if whole && out.is_empty() {
         return Err(refuse("progressive", "no moof box").into());
     }
     let ends: Vec<u64> = out.iter().skip(1).map(|m| m.0).chain([len]).collect();
-    Ok(out.into_iter().zip(ends).map(|((pos, size, _), end)| (pos, size, end - pos)).collect())
+    let moofs: Vec<_> = out.into_iter().zip(ends).map(|((pos, size, _), end)| (pos, size, end - pos)).collect();
+    if let Some(&(pos, _, chunk)) = moofs.iter().find(|&&(_, size, chunk)| size > MOOF_MAX || chunk > FRAGMENT_MAX) {
+        return Err(refuse("too_large", format!("a fragment of {chunk} bytes at byte {pos}")).into());
+    }
+    Ok(moofs)
 }
 
 /// Decrypts request.input into request.output; the number of fragments, samples and workers.
@@ -172,7 +193,7 @@ fn decrypt(request: &Request, keys: &Keys) -> Result<(usize, u64, usize), Stop> 
     let input = File::open(&request.input).map_err(|e| Stop::Failed(Fail::file(e, &request.input)))?;
     let read_err = |e| Stop::Failed(Fail::file(e, &request.input));
     let len = input.metadata().map_err(read_err)?.len();
-    let moofs = moofs(&input, len)?;
+    let moofs = moofs(len, true, |buf, pos| read_at(&input, buf, pos))?;
     let first = moofs[0].0;
     if first > HEAD_MAX {
         return Err(refuse("too_large", format!("{first} bytes before the first moof")).into());
@@ -184,15 +205,12 @@ fn decrypt(request: &Request, keys: &Keys) -> Result<(usize, u64, usize), Stop> 
     // every fragment is checked before any output exists
     let mut buf = Vec::new();
     for &(pos, size, chunk) in &moofs {
-        if size > MOOF_MAX || chunk > FRAGMENT_MAX {
-            return Err(refuse("too_large", format!("a fragment of {chunk} bytes at byte {pos}")).into());
-        }
         buf.resize(size as usize, 0);
         read_at(&input, &mut buf, pos).map_err(read_err)?;
         if !init.check(&buf, pos, chunk - size)? {
             buf.resize(chunk as usize, 0);
             read_at(&input, &mut buf, pos).map_err(read_err)?;
-            init.decrypt(&mut buf, pos)?;
+            init.decrypt(&mut buf, Some(pos))?;
         }
         if ENDED.load(Ordering::Relaxed) {
             return Err(Stop::Cancelled);
@@ -298,11 +316,11 @@ impl Output {
                 Some(libc::EFAULT) => Step::Write(io::Error::from_raw_os_error(libc::ENOSPC)),
                 _ => Step::Read(e),
             })?;
-            return init.decrypt(out, pos).map_err(Step::Refused);
+            return init.decrypt(out, Some(pos)).map_err(Step::Refused);
         }
         buf.resize(size as usize, 0);
         read_at(input, buf, pos).map_err(Step::Read)?;
-        let samples = init.decrypt(buf, pos).map_err(Step::Refused)?;
+        let samples = init.decrypt(buf, Some(pos)).map_err(Step::Refused)?;
         // one writer at a time: threads that write one file at once queue on its inode lock and spin
         let _one = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         write_at(&self.file, buf, pos).map_err(Step::Write)?;

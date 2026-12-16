@@ -9,6 +9,7 @@ mod batch;
 mod cenc;
 mod decrypt;
 mod fetch;
+mod merge;
 mod parts;
 mod ranges;
 
@@ -197,6 +198,9 @@ struct Job {
     /// Bytes to ask for in each want event of a speed-limited batch; 0 is no limit.
     #[serde(default, skip_serializing)]
     grant: u64,
+    /// Merge the segments of a batch into one output while they download.
+    #[serde(default, skip_serializing)]
+    merge: Option<merge::Merge>,
     tuning: Tuning,
     #[serde(skip_serializing)]
     segments: Vec<Segment>,
@@ -554,6 +558,13 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
         client_of.push(group);
     }
     drop(known);
+    let merger = match job.merge {
+        Some(m) if job.segmented => match merge::Merger::start(m, &job.segments) {
+            Some(merger) => Some(Arc::new(merger)),
+            None => return false,
+        },
+        _ => None,
+    };
     let grants = (job.grant > 0).then(|| Grants::new(job.grant));
     let ctx = Arc::new(Ctx {
         tuning: job.tuning,
@@ -575,6 +586,7 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
         h1: AtomicBool::new(false),
         heads: job.hooks.then(Heads::default),
         netrc: job.netrc,
+        merge: merger.clone(),
     });
     {
         let mut current = CURRENT.lock().unwrap();
@@ -599,7 +611,11 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
     });
 
     let ok = if job.segmented {
-        batch::run(ctx, groups, client_of, job.segments, workers, adapts, fan).await
+        let ok = batch::run(ctx, groups, client_of, job.segments, workers, adapts, fan).await;
+        match merger {
+            Some(m) => tokio::task::spawn_blocking(move || m.finish()).await.unwrap_or(false) && ok,
+            None => ok,
+        }
     } else if let Some(seg) = job.segments.into_iter().next() {
         single(ctx, groups.swap_remove(client_of[0]), seg, job.ranged).await
     } else {

@@ -1,6 +1,7 @@
 //! One file: a segment, a whole file or one ranged part, with its .!dev partial and resume, the verdicts of ranges.rs
 //! on each response and the retry budget.
 
+use crate::merge::{Held, Merger};
 use crate::parts::Out;
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
 use crate::{emit, Segment, Tuning};
@@ -398,6 +399,8 @@ pub struct Ctx {
     pub heads: Option<Heads>,
     /// See Job::netrc.
     pub netrc: HashMap<String, String>,
+    /// The merge of a segmented job, which takes each segment as it finishes.
+    pub merge: Option<Arc<Merger>>,
 }
 
 impl Ctx {
@@ -552,6 +555,8 @@ pub struct Finish<'a> {
     pub claim: &'a (dyn Fn() -> bool + Sync),
     /// The watch of a first racer, and what to wake once its response shows a size the tail boost could split.
     pub watch: Option<(&'a Watch, &'a tokio::sync::Notify)>,
+    /// The merge that takes the segment, and its index there: a whole body that fits in its budget stays in memory.
+    pub merge: Option<(&'a Merger, usize)>,
 }
 
 /// What a batch sees of the first racer of a segment while it runs.
@@ -1016,6 +1021,13 @@ impl Transfer<'_> {
                 }
             }
         }
+        let merge = self.finish.and_then(|f| f.merge);
+        let whole = self.part.is_none() && !resumed && !self.item_range && !head.encoded() && ans.length > 0;
+        if let Some((merger, i)) = merge.filter(|_| whole && status == 200) {
+            if let Some(held) = Held::new(ans.length) {
+                return self.in_memory(resp, held, ans.length, merger, i).await;
+            }
+        }
         let mut f: Box<dyn Write + Send + '_> = match (self.out, self.part) {
             (Some(out), Some((offset, end))) => out.writer(offset + self.written, end),
             _ => sink(self.open(resumed)?, &head.codings, ans.length)?,
@@ -1028,6 +1040,32 @@ impl Transfer<'_> {
             return Err(fail);
         }
         self.settle(&head, ans.length, chunk_end, resume_start).await
+    }
+
+    /// The body of a merged segment into memory, which goes to the merge once its claim is won. A body cut short goes
+    /// to the partial, which the next try resumes.
+    async fn in_memory(
+        &mut self,
+        resp: wreq::Response,
+        mut held: Held,
+        length: u64,
+        merger: &Merger,
+        i: usize,
+    ) -> Result<Step, Fail> {
+        let cut = self.write_body(resp, &mut held.buf, false).await?;
+        let n = held.buf.len() as u64;
+        if cut.is_none() && n == length {
+            if self.finish.is_some_and(|f| (f.claim)()) {
+                return Ok(Step::Stopped);
+            }
+            merger.deliver(i, held);
+            return Ok(Step::Done(n));
+        }
+        if self.stop.now() {
+            return Ok(Step::Stopped);
+        }
+        tokio::fs::write(&self.tmp, &held.buf).await.map_err(|e| Fail::file(e, &self.tmp))?;
+        Err(cut.unwrap_or_else(|| Fail::io(format!("Failed to read {length} bytes from the track URI."))))
     }
 
     /// A resume that finds the partial complete already.
@@ -1828,6 +1866,7 @@ pub(crate) mod tests {
             h1: AtomicBool::new(false),
             heads: None,
             netrc: HashMap::new(),
+            merge: None,
         }
     }
 
@@ -1929,12 +1968,14 @@ pub(crate) mod tests {
         let (partial, seg) = (dir.join("seg.mp4.p.!dev"), dir.join("seg.mp4"));
         fs::write(&partial, b"data").unwrap();
         let lost = || true;
-        let step = complete(Some(Finish { to: &seg, claim: &lost, watch: None }), &partial, &partial, 4).await;
+        let step =
+            complete(Some(Finish { to: &seg, claim: &lost, watch: None, merge: None }), &partial, &partial, 4).await;
         assert!(matches!(step, Ok(Step::Stopped)));
         assert!(!partial.exists() && !seg.exists());
         fs::write(&partial, b"data").unwrap();
         let won = || false;
-        let step = complete(Some(Finish { to: &seg, claim: &won, watch: None }), &partial, &partial, 4).await;
+        let step =
+            complete(Some(Finish { to: &seg, claim: &won, watch: None, merge: None }), &partial, &partial, 4).await;
         assert!(matches!(step, Ok(Step::Done(4))));
         assert!(!partial.exists());
         assert_eq!(fs::read(&seg).unwrap(), b"data");
@@ -1952,7 +1993,7 @@ pub(crate) mod tests {
         let segment = Segment { index: 0, url: String::new(), path: seg.clone(), headers: Vec::new(), proxy: None };
         let client = client();
         let stop = Stop { cancel: &ctx.cancel, abort: None, claimed: Some(&done) };
-        let finish = Finish { to: &seg, claim: &claim, watch: None };
+        let finish = Finish { to: &seg, claim: &claim, watch: None, merge: None };
         let fail = download(&client, &ctx, &segment, &target, None, stop, Some(finish)).await.unwrap_err();
         assert!(fail.message.contains("seg.mp4"), "{}", fail.message);
         assert!(done.is_set());

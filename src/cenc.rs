@@ -13,7 +13,7 @@ use std::collections::HashMap;
 pub type Kid = [u8; 16];
 pub type Key = [u8; 16];
 
-const PIFF_SENC: [u8; 16] = *b"\xa2\x39\x4f\x52\x5a\x9b\x4f\x14\xa2\x44\x6c\x42\x7c\x64\x8d\xf4";
+pub(crate) const PIFF_SENC: [u8; 16] = *b"\xa2\x39\x4f\x52\x5a\x9b\x4f\x14\xa2\x44\x6c\x42\x7c\x64\x8d\xf4";
 const PIFF_TENC: [u8; 16] = *b"\x89\x74\xdb\xce\x7b\xe7\x4c\x51\x84\xf9\x71\x48\xf9\x88\x25\x54";
 const PIFF_PSSH: [u8; 16] = *b"\xd0\x8a\x4f\x18\x10\xf3\x4a\x82\xb6\xc8\x32\xd8\xab\xa1\x83\xd3";
 /// More samples than any real track fragment has: a trun with no per-sample fields could claim 2^32 of them.
@@ -321,6 +321,8 @@ fn read_entry(b: &mut [u8], bx: &Bx, free: &mut Vec<usize>) -> Result<Option<Ent
 /// None for a check of the moof alone.
 struct Frag<'a> {
     moof: &'a [u8],
+    /// The file offsets are known: false for a segment on its own, whose moof may not name an absolute base offset.
+    placed: bool,
     moof_pos: u64,
     data_pos: u64,
     data_len: u64,
@@ -408,8 +410,10 @@ impl Init {
     }
 
     /// Decrypts in place the fragments in buf, whose first byte is at file offset pos, and returns the number of samples
-    /// it decrypted. Each moof must have its samples between its end and the next moof, or the end of buf.
-    pub fn decrypt(&self, buf: &mut [u8], pos: u64) -> Result<u64, Refusal> {
+    /// it decrypted. Each moof must have its samples between its end and the next moof, or the end of buf. With no pos, a
+    /// moof that names an absolute base offset is refused.
+    pub fn decrypt(&self, buf: &mut [u8], pos: Option<u64>) -> Result<u64, Refusal> {
+        let (placed, pos) = (pos.is_some(), pos.unwrap_or(0));
         let moofs: Vec<Bx> = children(buf, 0, buf.len())?.into_iter().filter(|b| b.is(b"moof")).collect();
         let mut samples = 0;
         for (i, moof) in moofs.iter().enumerate() {
@@ -418,6 +422,7 @@ impl Init {
             let mut free = Vec::new();
             let frag = Frag {
                 moof: &head[moof.start..],
+                placed,
                 moof_pos: pos + moof.start as u64,
                 data_pos: pos + moof.end as u64,
                 data_len: (data_end - moof.end) as u64,
@@ -438,6 +443,7 @@ impl Init {
     pub fn check(&self, moof: &[u8], pos: u64, len: u64) -> Result<bool, Refusal> {
         let frag = Frag {
             moof,
+            placed: true,
             moof_pos: pos,
             data_pos: pos + moof.len() as u64,
             data_len: len,
@@ -489,6 +495,9 @@ impl Init {
             .ok_or_else(|| bad(format!("a traf of track {id}, which the moov lacks")))?;
         let mut at = tfhd.body + 8;
         let base = if tf & 1 != 0 {
+            if !frag.placed {
+                return Err(refuse("base_offset", format!("a tfhd of track {id} names an absolute base offset")));
+            }
             at += 8;
             u64_at(m, at - 8)?
         } else if tf & 0x2_0000 != 0 {
@@ -820,7 +829,7 @@ impl<'a> Aux<'a> {
 }
 
 /// The two key schedules of one content key.
-struct Aes {
+pub(crate) struct Aes {
     enc: AES_KEY,
     dec: AES_KEY,
 }
@@ -833,7 +842,7 @@ struct Ctr {
 }
 
 impl Aes {
-    fn new(key: &Key) -> Aes {
+    pub(crate) fn new(key: &Key) -> Aes {
         let mut aes = Aes { enc: AES_KEY { rd_key: [0; 60], rounds: 0 }, dec: AES_KEY { rd_key: [0; 60], rounds: 0 } };
         // SAFETY: a 16-byte key and two key structs that the calls fill; a 128-bit key cannot fail
         unsafe {
@@ -861,7 +870,7 @@ impl Aes {
     }
 
     /// AES-CBC decryption in place of whole blocks; iv becomes the last ciphertext block, for the next call.
-    fn cbc(&self, iv: &mut [u8; 16], data: &mut [u8]) {
+    pub(crate) fn cbc(&self, iv: &mut [u8; 16], data: &mut [u8]) {
         let n = data.len() / 16 * 16;
         let p = data.as_mut_ptr();
         // SAFETY: in and out are the same n bytes, a multiple of 16, which BoringSSL allows; iv is 16 bytes

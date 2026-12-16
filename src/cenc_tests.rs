@@ -422,7 +422,7 @@ fn round_trip_with(mut head: Vec<u8>, trafs: &[TrafSpec]) {
     let checked = init.check(&frag[..moof_len as usize], pos, len as u64 - moof_len).unwrap();
     assert_eq!(checked, trafs.iter().all(|t| t.aux != AuxKind::SaizInMdat));
     let protected = trafs.iter().flat_map(|t| &t.samples).filter(|s| s.enc.is_some()).count() as u64;
-    assert_eq!(init.decrypt(&mut frag, pos).unwrap(), protected);
+    assert_eq!(init.decrypt(&mut frag, Some(pos)).unwrap(), protected);
     assert_eq!(frag.len(), len);
     let want = clear(trafs);
     assert_eq!(mdat_of(&frag, want.len()), want);
@@ -601,7 +601,7 @@ fn a_senc_that_does_not_fit_its_samples_is_refused() {
     let size = 8 + 4 + 4 + 24 * 8;
     let short = [fb(b"senc", 0, 0, &[]), bx(b"free", &[0; 16]), bx(b"free", &vec![0; size - 12 - 24 - 8])].concat();
     frag[at..at + size].copy_from_slice(&short);
-    assert_eq!(Init::new(&mut head, &keys()).unwrap().decrypt(&mut frag, 0).unwrap_err().reason, "structure");
+    assert_eq!(Init::new(&mut head, &keys()).unwrap().decrypt(&mut frag, Some(0)).unwrap_err().reason, "structure");
 }
 
 fn refused(tracks: &[TrackSpec], trafs: &[TrafSpec], keys: &Keys) -> Refusal {
@@ -609,7 +609,7 @@ fn refused(tracks: &[TrackSpec], trafs: &[TrafSpec], keys: &Keys) -> Refusal {
     let mut frag = fragment(trafs, 0);
     match Init::new(&mut head, keys) {
         Err(r) => r,
-        Ok(init) => init.decrypt(&mut frag, 0).unwrap_err(),
+        Ok(init) => init.decrypt(&mut frag, Some(0)).unwrap_err(),
     }
 }
 
@@ -625,7 +625,7 @@ fn what_it_cannot_decrypt_with_certainty_is_refused_with_its_reason() {
     let by_track = Keys { by_kid: HashMap::new(), by_track: [(1, KEY1)].into() };
     let mut head = init(&[track(1, vec![Some(e.clone())])]);
     let mut frag = fragment(&one(), 0);
-    assert_eq!(Init::new(&mut head, &by_track).unwrap().decrypt(&mut frag, 0), Ok(1));
+    assert_eq!(Init::new(&mut head, &by_track).unwrap().decrypt(&mut frag, Some(0)), Ok(1));
 
     let mut other = e.clone();
     other.scheme = *b"sm4c";
@@ -638,7 +638,7 @@ fn what_it_cannot_decrypt_with_certainty_is_refused_with_its_reason() {
     let init = Init::new(&mut head, &keys()).unwrap();
     let mut frag = fragment(&one(), 0);
     let cut = frag.len() - 10;
-    assert_eq!(init.decrypt(&mut frag[..cut], 0).unwrap_err().reason, "structure");
+    assert_eq!(init.decrypt(&mut frag[..cut], Some(0)).unwrap_err().reason, "structure");
     // a sample that reaches past the fragment: the mdat is cut but its size field and the trun stay
     let mut short = fragment(&one(), 0);
     short.truncate(short.len() - 10);
@@ -646,7 +646,7 @@ fn what_it_cannot_decrypt_with_certainty_is_refused_with_its_reason() {
     let size = (short.len() - at) as u32;
     short[at..at + 4].copy_from_slice(&size.to_be_bytes());
     assert_eq!(
-        init.decrypt(&mut short, 0).unwrap_err().message,
+        init.decrypt(&mut short, Some(0)).unwrap_err().message,
         "a sample at byte 1077 lies outside its fragment".replace("1077", &(at as u64 + 8).to_string())
     );
 }
@@ -685,9 +685,20 @@ fn mutated_fragments_never_panic() {
         }
         if let Ok(init) = Init::new(&mut h, &keys()) {
             let _ = init.check(&b[..b.len().min(800)], 5000, b.len() as u64);
-            let _ = init.decrypt(&mut b, 5000);
+            let _ = init.decrypt(&mut b, Some(5000));
         }
     }
+}
+
+#[test]
+fn a_fragment_with_no_known_position_refuses_an_absolute_base_offset() {
+    let e = enc(b"cenc", 8);
+    let mut head = init(&[track(1, vec![Some(e.clone())])]);
+    let t = TrafSpec { base: Base::Absolute, ..traf(1, vec![sample(64, 1, Some((e, KEY1)), &[])]) };
+    let mut frag = fragment(&[t], 0);
+    let init = Init::new(&mut head, &keys()).unwrap();
+    assert_eq!(init.decrypt(&mut frag.clone(), None).unwrap_err().reason, "base_offset");
+    assert_eq!(init.decrypt(&mut frag, Some(0)), Ok(1));
 }
 
 /// A whole encrypted file of three cenc fragments, its clear samples and its keys.
