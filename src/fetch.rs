@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wreq::header::HeaderMap;
@@ -386,6 +386,12 @@ pub struct Ctx {
     pub mounts: Vec<(String, Option<usize>)>,
     /// Failures with no progress since the adaptive worker count last read them.
     pub errors: AtomicU32,
+    /// The 429 answers among those failures.
+    pub limited: AtomicU32,
+    /// The most connections a batch may hold, and its share of the run budget above its workers, which a line on stdin
+    /// changes while it runs.
+    pub ceiling: usize,
+    pub extra: Arc<AtomicUsize>,
     /// A response of this job came over HTTP/1, so each request in flight holds a connection of its own.
     pub h1: AtomicBool,
     /// The response heads that wait for the verdict of the response hooks, for a requests session that has any.
@@ -1192,6 +1198,9 @@ impl Transfer<'_> {
         if action == Action::Retry {
             // only a failure with no progress counts against the adaptive worker count
             self.ctx.errors.fetch_add(1, Ordering::Relaxed);
+            if fail.status == Some(429) {
+                self.ctx.limited.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let delay = retry_delay(t, &fail, tries);
         // the .!dev file of a racer never gets its name without .!dev, so a racer names the partial
@@ -1813,6 +1822,9 @@ pub(crate) mod tests {
             max_redirects: 10,
             mounts: Vec::new(),
             errors: std::sync::atomic::AtomicU32::new(0),
+            limited: std::sync::atomic::AtomicU32::new(0),
+            ceiling: usize::MAX,
+            extra: Arc::new(AtomicUsize::new(usize::MAX)),
             h1: AtomicBool::new(false),
             heads: None,
             netrc: HashMap::new(),

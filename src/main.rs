@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -73,12 +73,13 @@ struct Tuning {
     hedge_stall_wait: f64,
     /// Segments queued per worker of the target, submission_window(1).
     submission_window: usize,
-    speed_window: f64,
+    /// The adaptive worker count: seconds per decision, the fewest workers, the failures in one tick that halve the
+    /// count, the gain that pays for a step, and the first wait between probes.
     adaptive_tick: f64,
-    adaptive_step: usize,
     adaptive_min: usize,
     adaptive_error_burst: u32,
-    adaptive_plateau_gain: f64,
+    adaptive_gain: f64,
+    adaptive_wait: f64,
     tail_boost_max_per_cycle: usize,
     tail_boost_min_segment_size: u64,
     tail_boost_part_size: u64,
@@ -86,9 +87,8 @@ struct Tuning {
     fan_bytes: u64,
     /// The most requests in flight per worker on HTTP/2, where they share its connection.
     fan_max_h2: usize,
-    /// The most requests in flight per worker on HTTP/1, where each takes a connection, and the most connections.
+    /// The most requests in flight per worker on HTTP/1, where each takes a connection.
     fan_max_h1: usize,
-    fan_max_connections: usize,
     /// From this many runners, the ranged parts of one file write through one shared writer on Linux, not a handle each.
     shared_writer_min_runners: usize,
 }
@@ -127,6 +127,13 @@ struct Job {
     /// The worker count is the default, not one the user gave, so a batch of small segments may run more requests.
     #[serde(default, skip_serializing)]
     default_workers: bool,
+    /// The most connections of the batch, which the adaptive count and the fan-out may reach; workers when not given.
+    #[serde(default, skip_serializing)]
+    ceiling: Option<usize>,
+    /// The share of the run budget the batch may hold above workers, until an extra line changes it; all of the
+    /// ceiling when not given.
+    #[serde(default, skip_serializing)]
+    extra: Option<usize>,
     #[serde(default)]
     emulation: Option<String>,
     /// The fields of an rnet ImpersonateOption: a wreq-util platform name and the two skip flags.
@@ -205,6 +212,11 @@ impl Job {
         self.default_workers && self.grant == 0 && !self.hooks
     }
 
+    /// The batch follows the adaptive count: a speed limit already decides its speed.
+    fn adapts(&self) -> bool {
+        self.adaptive && self.segmented && self.grant == 0
+    }
+
     /// A one-line error for the first time value outside 0 to MAX_SECS.
     fn check(&self) -> Result<(), String> {
         let t = &self.tuning;
@@ -228,7 +240,8 @@ impl Job {
     }
 }
 
-/// A line on stdin: a job, a grant of bytes, or the verdict of the response hooks on head n, for the job of that id.
+/// A line on stdin: a job, a grant of bytes, a new share of the run budget, or the verdict of the response hooks on
+/// head n, for the job of that id.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
@@ -237,6 +250,8 @@ struct Line {
     job: Option<Job>,
     #[serde(default)]
     grant: Option<u64>,
+    #[serde(default)]
+    extra: Option<usize>,
     #[serde(default)]
     head: Option<u64>,
     #[serde(default)]
@@ -499,10 +514,12 @@ fn fatal(message: String) -> ! {
 type Kept = HashMap<(String, Option<String>), Vec<Client>>;
 
 /// Runs one job on the kept clients, building those it lacks; true when every file downloaded and nothing cancelled it.
-async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kept) -> bool {
-    let fan = job.fans();
-    // one client, so one connection pool, per worker: a shared client puts every worker on one HTTP/2 connection
+async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kept) -> bool {
+    let (fan, adapts) = (job.fans(), job.adapts());
     let workers = job.workers.max(1);
+    let ceiling = job.ceiling.unwrap_or(workers).max(workers);
+    // one client, so one connection pool, per worker: a shared client puts every worker on one HTTP/2 connection
+    let count = if adapts { ceiling } else { workers };
     // the jar of the clients holds only the cookies of this job, and those its responses set
     jar.clear();
     let mut anywhere = Vec::new();
@@ -526,11 +543,11 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
         let group = *known.entry(seg.proxy.as_deref()).or_insert_with(|| {
             let id = (key.clone(), seg.proxy.clone());
             let mut clients = earlier.remove(&id).unwrap_or_default();
-            while clients.len() < workers {
+            while clients.len() < count {
                 let trust = trust.get_or_insert_with(|| load_trust(&job).unwrap_or_else(|m| fatal(m)));
                 clients.push(build_client(&job, trust, jar, seg.proxy.as_deref()).unwrap_or_else(|m| fatal(m)));
             }
-            groups.push(clients[..workers].to_vec());
+            groups.push(clients[..count].to_vec());
             kept.insert(id, clients);
             groups.len() - 1
         });
@@ -552,6 +569,9 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
         max_redirects: job.max_redirects,
         mounts: job.mounts,
         errors: AtomicU32::new(0),
+        limited: AtomicU32::new(0),
+        ceiling,
+        extra,
         h1: AtomicBool::new(false),
         heads: job.hooks.then(Heads::default),
         netrc: job.netrc,
@@ -579,7 +599,7 @@ async fn run_job(id: u64, job: Job, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kep
     });
 
     let ok = if job.segmented {
-        batch::run(ctx, groups, client_of, job.segments, workers, job.adaptive, fan).await
+        batch::run(ctx, groups, client_of, job.segments, workers, adapts, fan).await
     } else if let Some(seg) = job.segments.into_iter().next() {
         single(ctx, groups.swap_remove(client_of[0]), seg, job.ranged).await
     } else {
@@ -627,13 +647,24 @@ async fn main() {
             std::process::exit(2);
         }
     }
-    let (send, mut jobs) = tokio::sync::mpsc::unbounded_channel::<(u64, Job)>();
+    let (send, mut jobs) = tokio::sync::mpsc::unbounded_channel::<(u64, Job, Arc<AtomicUsize>)>();
     std::thread::spawn(move || {
+        // the share of the last job read: this thread reads the job line before any share line for it
+        let mut share: Option<(u64, Arc<AtomicUsize>)> = None;
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             let job = match serde_json::from_str::<Line>(&line) {
-                Ok(Line { id, job: Some(job), .. }) => (id, job),
-                Ok(Line { id, grant, head, verdict, retry_after, .. }) if grant.is_some() || head.is_some() => {
+                Ok(Line { id, job: Some(job), .. }) => {
+                    let extra = Arc::new(AtomicUsize::new(job.extra.unwrap_or(usize::MAX)));
+                    share = Some((id, extra.clone()));
+                    (id, job, extra)
+                }
+                Ok(Line { id, grant, extra, head, verdict, retry_after, .. })
+                    if grant.is_some() || extra.is_some() || head.is_some() =>
+                {
+                    if let (Some(n), Some((_, to))) = (extra, share.as_ref().filter(|(job, _)| *job == id)) {
+                        to.store(n, Ordering::Relaxed);
+                    }
                     // a grant or a verdict for a job that has ended goes nowhere
                     if let Some((_, ctx)) = CURRENT.lock().unwrap().as_ref().filter(|(job, _)| *job == id) {
                         if let (Some(n), Some(grants)) = (grant, &ctx.grants) {
@@ -647,7 +678,7 @@ async fn main() {
                     continue;
                 }
                 // a bad line fails at once: a running job would wait for its grant or verdict forever
-                Ok(_) => fatal("bad job: a line with no job and no grant".to_owned()),
+                Ok(_) => fatal("bad job: a line with no job, grant, extra or head".to_owned()),
                 Err(e) => fatal(format!("bad job: {e}")),
             };
             if send.send(job).is_err() {
@@ -658,9 +689,9 @@ async fn main() {
     });
     let jar = Arc::new(wreq::cookie::Jar::default());
     let mut kept = Kept::new();
-    while let Some((id, job)) = jobs.recv().await {
+    while let Some((id, job, extra)) = jobs.recv().await {
         job.check().unwrap_or_else(|m| fatal(m));
-        let ok = run_job(id, job, &jar, &mut kept).await;
+        let ok = run_job(id, job, extra, &jar, &mut kept).await;
         emit(serde_json::json!({"ev": "done", "job": id, "ok": ok}));
         if ENDED.load(Ordering::SeqCst) {
             break;
@@ -676,10 +707,10 @@ mod tests {
         "min_resume_progress":1048576,"request_chunk_size":4194304,"min_request_chunk":262144,"connect_timeout":10,
         "read_timeout":30,"progress_window":2,"range_parallel_min_size":67108864,"range_parallel_min_part_size":4194304,
         "range_parallel_part_size":16777216,"probe_drain_limit":4096,"hedge_factor":3,"hedge_min_wait":5,
-        "submission_window":2,"speed_window":10,"adaptive_tick":4,"adaptive_step":2,"adaptive_min":2,
-        "adaptive_error_burst":3,"adaptive_plateau_gain":1.1,"tail_boost_max_per_cycle":4,
+        "submission_window":2,"adaptive_tick":0.5,"adaptive_min":2,"adaptive_error_burst":3,
+        "adaptive_gain":0.05,"adaptive_wait":8,"tail_boost_max_per_cycle":4,
         "tail_boost_min_segment_size":8388608,"tail_boost_part_size":4194304,"hedge_stall_wait":1,"fan_bytes":1048576,
-        "fan_max_h2":16,"fan_max_h1":4,"fan_max_connections":64,"shared_writer_min_runners":8}"#;
+        "fan_max_h2":16,"fan_max_h1":4,"shared_writer_min_runners":8}"#;
 
     pub fn tuning() -> Tuning {
         serde_json::from_str(TUNING).unwrap()
@@ -825,6 +856,8 @@ mod tests {
             assert!(line(&bad).is_some_and(|e| e.starts_with("unknown field `new`")), "{bad}");
         }
         assert!(serde_json::from_str::<Line>(r#"{"id":1,"grant":1,"new":1}"#).is_err());
+        assert_eq!(serde_json::from_str::<Line>(r#"{"id":1,"extra":3}"#).unwrap().extra, Some(3));
+        assert!(line(&json(r#","ceiling":64,"extra":48"#, TUNING, "")).is_none());
     }
 
     #[test]

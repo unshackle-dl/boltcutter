@@ -100,7 +100,7 @@ pub struct Shared {
     starts: Mutex<Starts>,
     durations: Mutex<Vec<f64>>,
     abort: Flag,
-    /// The free slots, lowest first: slot s runs on client s modulo the workers, so a fan-out of f puts at most f
+    /// The free slots, lowest first: slot s runs on client s modulo the clients of its group, so a fan-out of f puts at most f
     /// requests on each client.
     free: Mutex<BTreeSet<usize>>,
     tx: mpsc::UnboundedSender<End>,
@@ -266,131 +266,276 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
-/// The AIMD worker target, evaluated once per tick from the bytes of finished segments.
+/// A change of the adaptive worker count, with the speed of the tick that made it and the reason.
+#[derive(Debug, PartialEq)]
+pub struct Move {
+    pub old: usize,
+    pub new: usize,
+    pub speed: f64,
+    pub reason: &'static str,
+}
+
+/// A count on trial: the count it came from, the speed there, the ticks it has run and the sum of their speeds.
+#[derive(Clone, Copy)]
+struct Probe {
+    from: usize,
+    base: f64,
+    ticks: u32,
+    sum: f64,
+}
+
+/// The adaptive worker count, a pure function of the time, the received bytes and the failures, decided once per tick.
+///
+/// From the start count it doubles while a step gains enough, then holds and probes one step up or down after a wait
+/// that doubles with each probe that does not pay. A step up that loses half the speed goes back at once. Fewer workers
+/// replace more only when they are as fast, and never below the start. A failure burst halves the count, and a 429
+/// also locks the ceiling below the count that drew it for the rest of the batch.
 pub struct Controller {
+    start: usize,
     cap: usize,
-    pub target: usize,
-    tick: f64,
-    window: f64,
-    step: usize,
     min: usize,
-    burst: u32,
+    tick: f64,
     gain: f64,
-    samples: VecDeque<(f64, u64)>,
-    first: Option<f64>,
+    burst: u32,
+    first_wait: f64,
+    pub target: usize,
+    last: Option<(f64, u64)>,
     errors: u32,
-    last_tick: Option<f64>,
-    increased: bool,
-    speed_before: f64,
-    target_before: usize,
-    cooldown: bool,
+    limited: u32,
+    /// Ticks to leave out after a lower count, while the requests above it end.
+    skip: u32,
+    probe: Option<Probe>,
+    climbing: bool,
+    /// The moving average of the speed at the count, the relative variance from one tick to the next, the speed of the
+    /// last tick and the ticks behind them.
+    speed: f64,
+    var: f64,
+    prev: f64,
+    held: u32,
+    /// The speed at the count when it settled, to notice a link that changes.
+    settled: f64,
+    wait: f64,
+    next: f64,
+    up: bool,
+    /// The room of the last tick: more room than the count held at reopens the climb.
+    room: usize,
 }
 
 impl Controller {
-    pub fn new(t: &Tuning, cap: usize, start: usize) -> Self {
+    pub fn new(t: &Tuning, start: usize, cap: usize) -> Self {
         let cap = cap.max(t.adaptive_min);
-        let target = start.min(cap).max(t.adaptive_min);
+        let start = start.clamp(t.adaptive_min, cap);
         Controller {
+            start,
             cap,
-            target,
-            tick: t.adaptive_tick,
-            window: t.speed_window,
-            step: t.adaptive_step,
             min: t.adaptive_min,
+            tick: t.adaptive_tick,
+            gain: t.adaptive_gain,
             burst: t.adaptive_error_burst,
-            gain: t.adaptive_plateau_gain,
-            samples: VecDeque::new(),
-            first: None,
+            first_wait: t.adaptive_wait,
+            target: start,
+            last: None,
             errors: 0,
-            last_tick: None,
-            increased: false,
-            speed_before: 0.0,
-            target_before: target,
-            cooldown: false,
+            limited: 0,
+            // the first tick holds the connection setup
+            skip: 1,
+            probe: None,
+            climbing: true,
+            speed: 0.0,
+            var: 0.0,
+            prev: 0.0,
+            held: 0,
+            settled: 0.0,
+            wait: t.adaptive_wait,
+            next: 0.0,
+            up: true,
+            room: cap,
         }
     }
 
-    fn prune(&mut self, now: f64) {
-        while self.samples.front().is_some_and(|&(t, _)| t < now - self.window) {
-            self.samples.pop_front();
-        }
-    }
-
-    pub fn record_bytes(&mut self, n: u64, now: f64) {
-        self.first.get_or_insert(now);
-        self.samples.push_back((now, n));
-        self.prune(now);
-    }
-
-    pub fn record_errors(&mut self, n: u32) {
-        self.errors += n;
-    }
-
-    /// Bytes per second over the window, or over the trailing span seconds when given.
-    pub fn speed(&mut self, now: f64, span: Option<f64>) -> f64 {
-        self.prune(now);
-        let Some(&(oldest, _)) = self.samples.front() else { return 0.0 };
-        if let Some(span) = span.filter(|&s| s > 0.0) {
-            return self.samples.iter().filter(|&&(t, _)| t > now - span).map(|&(_, n)| n as f64).sum::<f64>() / span;
-        }
-        let elapsed = now - oldest;
-        if elapsed <= 0.0 {
-            return 0.0;
-        }
-        self.samples.iter().map(|&(_, n)| n as f64).sum::<f64>() / elapsed
-    }
-
-    /// The target, evaluated at most once per tick; a change goes out as a workers event.
-    pub fn update(&mut self, now: f64, inflight_plus_remaining: usize) -> usize {
-        let Some(last) = self.last_tick else {
-            self.last_tick = Some(now);
-            return self.target;
+    /// The count after the bytes received by now, with the failures and 429s since the last call; room is the most
+    /// connections the batch may hold now. A frozen batch (its tail, or a fan-out over HTTP/1) only goes down.
+    pub fn update(
+        &mut self,
+        now: f64,
+        bytes: u64,
+        errors: u32,
+        limited: u32,
+        room: usize,
+        frozen: bool,
+    ) -> Option<Move> {
+        self.errors += errors;
+        self.limited += limited;
+        let Some((at, before)) = self.last else {
+            self.last = Some((now, bytes));
+            return None;
         };
-        if now - last < self.tick {
-            return self.target;
+        if now - at < self.tick {
+            return None;
         }
-        self.last_tick = Some(now);
-        if !self.first.is_some_and(|f| now - f >= self.tick / 2.0) {
-            self.errors = 0;
-            return self.target;
-        }
-        let errors = std::mem::take(&mut self.errors);
-        let speed_now = self.speed(now, None);
-        let probe_speed = self.speed(now, Some(self.tick.min(self.window)));
+        self.last = Some((now, bytes));
+        let speed = bytes.saturating_sub(before) as f64 / (now - at);
+        let (errors, limited) = (std::mem::take(&mut self.errors), std::mem::take(&mut self.limited));
         let old = self.target;
-        if self.cooldown {
-            self.cooldown = false;
-            self.increased = false;
-            return self.target;
+        let reason = self.decide(now, speed, errors, limited, room.clamp(self.min, self.cap), frozen)?;
+        (self.target != old).then_some(Move { old, new: self.target, speed, reason })
+    }
+
+    fn decide(
+        &mut self,
+        now: f64,
+        v: f64,
+        errors: u32,
+        limited: u32,
+        room: usize,
+        frozen: bool,
+    ) -> Option<&'static str> {
+        let t = self.target;
+        if room > self.room && t >= self.room {
+            (self.climbing, self.next, self.wait) = (true, now, self.first_wait);
         }
-        let mut reason = None;
+        self.room = room;
+        if t > room {
+            return self.lower(room, now, 1, "budget");
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return None;
+        }
+        // the step that led to the failures, else half the count
+        let back = match self.probe {
+            Some(p) if p.from < t => p.from,
+            _ => (t / 2).max(self.min),
+        };
+        if limited > 0 {
+            self.cap = back.min(self.cap);
+            return self.lower(back, now, 2, "rate_limited");
+        }
         if errors >= self.burst {
-            self.target = self.min.max(self.target / 2);
-            self.cooldown = true;
-            self.increased = false;
-            reason = Some("error_burst");
-        } else if inflight_plus_remaining < self.target {
-            // too little work to fill the target, so a low speed is starvation, not a plateau
-        } else if self.increased && probe_speed < self.gain * self.speed_before {
-            self.target = self.min.max(self.target_before);
-            self.increased = false;
-            reason = Some("plateau");
-        } else if self.target < self.cap {
-            self.speed_before = probe_speed;
-            self.target_before = self.target;
-            self.target = self.cap.min(self.target + self.step);
-            self.increased = true;
-            reason = Some("increase");
+            return self.lower(back, now, 2, "errors");
+        }
+        if frozen {
+            self.probe = None;
+            self.held = 0;
+            return None;
+        }
+        match self.probe {
+            Some(p) => self.judge(p, v, now, room),
+            None => self.hold(v, now, room),
+        }
+    }
+
+    /// The gain a step must show: the gain of the tuning, or more on a link whose speed varies more from tick to tick.
+    fn needed(&self) -> f64 {
+        self.gain.max(2.5 * self.var.sqrt())
+    }
+
+    fn lower(&mut self, to: usize, now: f64, skip: u32, reason: &'static str) -> Option<&'static str> {
+        (self.target, self.skip, self.probe, self.climbing, self.held) = (to, skip, None, false, 0);
+        self.next = now + self.wait;
+        Some(reason)
+    }
+
+    fn try_count(&mut self, to: usize, reason: &'static str) -> Option<&'static str> {
+        self.probe = Some(Probe { from: self.target, base: self.speed, ticks: 0, sum: 0.0 });
+        self.target = to;
+        Some(reason)
+    }
+
+    /// A probe that did not pay: back to the count it came from, the other way next, after twice the wait.
+    fn back(&mut self, p: Probe, now: f64, reason: &'static str) -> Option<&'static str> {
+        let went_up = self.target > p.from;
+        self.lower(p.from, now, u32::from(went_up), reason);
+        (self.up, self.wait) = (!went_up, self.wait * 2.0);
+        Some(reason)
+    }
+
+    /// Double the count while there is room, else end the climb.
+    fn climb(&mut self, room: usize) -> Option<&'static str> {
+        self.climbing = self.target < room;
+        if self.climbing {
+            return self.try_count((self.target * 2).min(room), "climb");
+        }
+        None
+    }
+
+    /// A probe that paid: the count stays, and the next step goes the same way once the speed settles, or after the
+    /// wait when that way is closed.
+    fn keep(&mut self, v: f64, now: f64, room: usize) {
+        self.up = self.probe.is_some_and(|p| self.target > p.from);
+        let open = if self.up { self.target < room } else { self.target > self.start };
+        (self.probe, self.speed, self.prev, self.held, self.settled, self.wait) = (None, v, v, 1, v, self.first_wait);
+        self.next = if open { now } else { now + self.wait };
+    }
+
+    fn judge(&mut self, mut p: Probe, v: f64, now: f64, room: usize) -> Option<&'static str> {
+        p.ticks += 1;
+        if v < p.base / 2.0 {
+            return self.back(p, now, if self.target > p.from { "collapse" } else { "slower" });
+        }
+        if self.target > p.from {
+            if v >= p.base * (1.0 + self.needed()) {
+                self.keep(v, now, room);
+                // a step that pays doubles the next one
+                return self.climb(room);
+            }
+            if p.ticks >= 2 {
+                return self.back(p, now, "plateau");
+            }
+        } else if p.ticks >= 2 {
+            // the first tick still runs the requests above the lower count
+            p.sum += v;
+            if p.ticks >= 3 {
+                let mean = p.sum / 2.0;
+                if mean >= p.base * (1.0 - self.gain) {
+                    self.keep(mean, now, room);
+                    return None;
+                }
+                return self.back(p, now, "slower");
+            }
+        }
+        self.probe = Some(p);
+        None
+    }
+
+    fn hold(&mut self, v: f64, now: f64, room: usize) -> Option<&'static str> {
+        if self.held == 0 {
+            (self.speed, self.settled) = (v, 0.0);
         } else {
-            self.increased = false;
+            // half the square of a step from one tick to the next: a level shift counts once, not until the mean
+            // catches up
+            let step = (v - self.prev) / self.prev.max(1.0);
+            self.var = 0.8 * self.var + 0.1 * step * step;
+            self.speed = 0.7 * self.speed + 0.3 * v;
         }
-        self.target = self.target.clamp(self.min, self.cap);
-        if self.target != old {
-            emit(serde_json::json!({
-                "ev": "workers", "old": old, "new": self.target, "speed_bps": speed_now.round(), "reason": reason,
-            }));
+        (self.prev, self.held) = (v, self.held + 1);
+        if self.climbing && self.climb(room).is_some() {
+            return Some("climb");
         }
-        self.target
+        let t = self.target;
+        if self.held < 3 {
+            return None;
+        }
+        if self.settled == 0.0 {
+            self.settled = self.speed;
+        } else if (self.speed - self.settled).abs() > self.settled * 0.15f64.max(3.0 * self.var.sqrt()) {
+            // the link changed: measure it afresh, then probe, toward fewer when it got slower
+            (self.up, self.held, self.wait, self.next) = (self.speed > self.settled, 0, self.first_wait, now);
+            return None;
+        }
+        if now < self.next {
+            return None;
+        }
+        let step = (t / 4).max(1);
+        let (up, down) = (t < room, t > self.start);
+        if up && (self.up || !down) {
+            self.try_count((t + step).min(room), "probe_up")
+        } else if down {
+            self.try_count((t - step).max(self.start), "probe_down")
+        } else {
+            self.next = now + self.wait;
+            None
+        }
     }
 }
 
@@ -399,7 +544,7 @@ struct Coordinator {
     s: Arc<Shared>,
     rx: mpsc::UnboundedReceiver<End>,
     workers: usize,
-    /// The slots of the pool: workers times the largest fan-out.
+    /// The slots of the pool: clients times the largest fan-out.
     slots: usize,
     /// The workers that may run at once: workers, or the target of the controller.
     target: usize,
@@ -445,7 +590,18 @@ impl Coordinator {
     /// The requests that may run at once, the one count that launch, the window, the hedge and the tail boost read: the
     /// controller sets the workers (target) and the fan-out the requests per worker (fan); neither changes it directly.
     fn limit(&self) -> usize {
-        self.target * self.fan
+        let conns = self.conns();
+        if self.s.ctx.h1.load(Ordering::Relaxed) {
+            (self.target * self.fan).min(conns)
+        } else {
+            self.target.min(conns) * self.fan
+        }
+    }
+
+    /// The most connections the batch may hold now: its workers and its share of the run budget, up to the ceiling.
+    fn conns(&self) -> usize {
+        let ctx = &self.s.ctx;
+        ctx.ceiling.min(self.workers.saturating_add(ctx.extra.load(Ordering::Relaxed)))
     }
 
     fn window(&self) -> usize {
@@ -468,17 +624,22 @@ impl Coordinator {
                 if self.slots - free.len() >= self.limit() {
                     return;
                 }
-                let other = match self.waiting.front() {
-                    Some(&Work::Race(i, true)) => {
-                        let (first, n) = (self.first_slot[i], self.s.groups[self.s.client_of[i]].len());
-                        free.iter().copied().find(|s| s % n != first % n)
-                    }
-                    _ => None,
+                let (i, hedge) = match self.waiting.front() {
+                    Some(&Work::Race(i, hedge)) => (i, hedge),
+                    Some(&Work::Part(i, _)) => (i, false),
+                    None => return,
                 };
-                match other {
-                    Some(slot) => free.take(&slot),
-                    None => free.pop_first(),
-                }
+                // the requests go to the first target clients of each block of n slots, so that a count above the
+                // target holds no connection; a hedge goes to another client than its first racer when one is free
+                let n = self.s.groups[self.s.client_of[i]].len();
+                let t = self.target.min(n);
+                let pick = |avoid: Option<usize>| {
+                    (0..self.slots)
+                        .step_by(n)
+                        .find_map(|b| free.range(b..b + t).copied().find(|s| Some(s % n) != avoid))
+                };
+                let other = hedge.then(|| pick(Some(self.first_slot[i] % n))).flatten();
+                other.or_else(|| pick(None)).and_then(|slot| free.take(&slot))
             };
             let Some(slot) = slot else { return };
             let (s, work) = (self.s.clone(), self.waiting.pop_front().expect("checked above"));
@@ -511,10 +672,6 @@ impl Coordinator {
             End::Wrote(n) => {
                 self.wrote += 1;
                 self.total_bytes += n;
-                let now = self.now();
-                if let Some(c) = &mut self.controller {
-                    c.record_bytes(n, now);
-                }
             }
             End::Yielded(i) => {
                 self.handing.remove(&i);
@@ -552,16 +709,16 @@ impl Coordinator {
     }
 
     /// The fan-out for the average size of the finished segments: enough requests per worker to keep fan_bytes in
-    /// flight, at most fan_max_h2 on an HTTP/2 connection and, over HTTP/1, fan_max_h1 per worker and
-    /// fan_max_connections in all. It doubles once per round of requests at the current fan-out, drops at once, and
-    /// stays 1 after any failure with no progress.
+    /// flight, at most fan_max_h2 on an HTTP/2 connection and, over HTTP/1, fan_max_h1 per worker and the connections
+    /// of the batch in all. It doubles once per round of requests at the current fan-out, drops at once, and stays 1
+    /// after any failure with no progress.
     fn adjust_fan(&mut self, errors: u32) {
         let t = &self.s.ctx.tuning;
         if errors > 0 {
             self.fan_cap = 1;
         }
         let cap = if self.s.ctx.h1.load(Ordering::Relaxed) {
-            t.fan_max_h1.min(t.fan_max_connections / self.workers)
+            t.fan_max_h1.min(self.conns().div_ceil(self.workers))
         } else {
             t.fan_max_h2
         };
@@ -683,9 +840,6 @@ impl Coordinator {
 
     async fn run(&mut self) -> bool {
         let n = self.s.segments.len();
-        if let Some(c) = &mut self.controller {
-            self.target = c.update(0.0, n);
-        }
         self.submit(self.window());
         let mut first = None;
         while self.pending > 0 || !self.remaining.is_empty() {
@@ -698,13 +852,21 @@ impl Coordinator {
             if self.s.ctx.cancel.is_set() {
                 self.remaining.clear();
             }
-            let errors = self.s.ctx.errors.swap(0, Ordering::Relaxed);
+            let ctx = &self.s.ctx;
+            let (errors, limited) = (ctx.errors.swap(0, Ordering::Relaxed), ctx.limited.swap(0, Ordering::Relaxed));
             self.erred |= errors > 0;
             self.adjust_fan(errors);
-            let (now, work) = (self.now(), self.pending + self.remaining.len());
+            let (now, bytes, conns) = (self.now(), self.s.ctx.bytes.load(Ordering::Relaxed), self.conns());
+            // near the end there is too little work to judge a count by, and over HTTP/1 a fan-out and more workers both
+            // add connections, so the fan-out decides alone
+            let frozen = self.remaining.len() < self.limit() || (self.s.ctx.h1.load(Ordering::Relaxed) && self.fan > 1);
             if let Some(c) = &mut self.controller {
-                c.record_errors(errors);
-                self.target = c.update(now, work);
+                if let Some(m) = c.update(now, bytes, errors, limited, conns, frozen) {
+                    emit(serde_json::json!({
+                        "ev": "workers", "old": m.old, "new": m.new, "speed_bps": m.speed.round(), "reason": m.reason,
+                    }));
+                }
+                self.target = c.target;
             }
             self.launch();
             self.tail_boost();
@@ -737,8 +899,9 @@ impl Coordinator {
     }
 }
 
-/// Runs the batch with workers clients per group; true when every segment downloaded. With fan, a worker may run more
-/// than one request while the segments are small.
+/// Runs the batch of workers requests at a time, on the clients of each group; true when every segment downloaded.
+/// With adaptive, the count follows the controller up to the clients of a group; with fan, a worker may run more than
+/// one request while the segments are small.
 pub async fn run(
     ctx: Arc<Ctx>,
     groups: Vec<Vec<Client>>,
@@ -762,9 +925,10 @@ fn coordinator(
 ) -> Coordinator {
     let n = segments.len();
     let (tx, rx) = mpsc::unbounded_channel();
-    let controller = adaptive.then(|| Controller::new(&ctx.tuning, workers, workers));
+    let clients = groups.iter().map(Vec::len).max().unwrap_or(workers);
+    let controller = adaptive.then(|| Controller::new(&ctx.tuning, workers, ctx.ceiling.min(clients)));
     let fan_cap = if fan { ctx.tuning.fan_max_h1.max(ctx.tuning.fan_max_h2).max(1) } else { 1 };
-    let slots = workers * fan_cap;
+    let slots = clients * fan_cap;
     let s = Arc::new(Shared {
         ctx,
         groups,
@@ -1132,6 +1296,46 @@ mod tests {
         assert_eq!(fs::read(dir.join("2.mp4")).unwrap(), b"data");
     }
 
+    /// An adaptive batch on a server that sends each response at a fixed speed runs more requests at once than its start
+    /// count, since more requests are faster there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_adaptive_batch_climbs_above_its_start_while_more_requests_are_faster() {
+        use std::io::Write;
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (count, peak) = (now.clone(), most.clone());
+        let port = answering(move |_, stream| {
+            peak.fetch_max(count.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n");
+            for _ in 0..16 {
+                std::thread::sleep(Duration::from_millis(10));
+                let _ = stream.write_all(&[7u8; 2048]);
+            }
+            count.fetch_sub(1, Ordering::SeqCst);
+        });
+        let (n, dir) = (120, crate::tests::scratch("climb"));
+        let mut ctx = crate::fetch::tests::ctx();
+        (ctx.tuning.adaptive_tick, ctx.tuning.hedge_min_wait) = (0.2, 60.0);
+        let clients = vec![vec![crate::fetch::tests::client(); 16]];
+        assert!(run(Arc::new(ctx), clients, vec![0; n], segments(n, port, &dir), 4, true, false).await);
+        let most = most.load(Ordering::SeqCst);
+        assert!(most > 4, "{most} requests at once");
+    }
+
+    #[test]
+    fn the_connections_are_the_workers_and_their_share_up_to_the_ceiling() {
+        let dir = crate::tests::scratch("conns");
+        let mut ctx = crate::fetch::tests::ctx();
+        (ctx.ceiling, ctx.extra) = (10, Arc::new(AtomicUsize::new(3)));
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        let mut c = coordinator(Arc::new(ctx), clients, vec![0; 8], segments(8, 1, &dir), 4, false, true);
+        c.fan = 4;
+        assert_eq!(c.limit(), 16, "HTTP/2: four streams on each of the 4 connections");
+        c.s.ctx.h1.store(true, Ordering::Relaxed);
+        assert_eq!(c.limit(), 7, "HTTP/1: the 4 workers and a share of 3");
+        c.s.ctx.extra.store(100, Ordering::Relaxed);
+        assert_eq!(c.limit(), 10, "the ceiling");
+    }
+
     #[test]
     fn the_tail_boost_engages_when_idle_workers_outnumber_the_remaining_segments() {
         assert!(tail_boost_engages(2, 2, 4));
@@ -1213,46 +1417,133 @@ mod tests {
         assert_eq!(median(&[4.0, 1.0, 2.0, 3.0]), 2.5);
     }
 
-    fn controller() -> Controller {
-        Controller::new(&tuning(), 8, 8)
+    /// A controller from 16 workers up to 64, run for secs seconds in steps of 0.1 s on speed(t, n) bytes/s at n
+    /// workers; fail(t, n) gives the failures and 429s of a step. Gives the count of each step and the reasons.
+    fn simulate(
+        secs: f64,
+        speed: impl Fn(f64, usize) -> f64,
+        fail: impl Fn(f64, usize) -> (u32, u32),
+    ) -> (Vec<usize>, Vec<&'static str>) {
+        let mut c = Controller::new(&tuning(), 16, 64);
+        let (mut bytes, mut counts, mut reasons) = (0.0, Vec::new(), Vec::new());
+        for step in 0..(secs * 10.0) as usize {
+            let t = step as f64 / 10.0;
+            bytes += speed(t, c.target) / 10.0;
+            let (errors, limited) = fail(t, c.target);
+            if let Some(m) = c.update(t, bytes as u64, errors, limited, 64, false) {
+                reasons.push(m.reason);
+            }
+            counts.push(c.target);
+        }
+        (counts, reasons)
+    }
+
+    fn none(_: f64, _: usize) -> (u32, u32) {
+        (0, 0)
+    }
+
+    /// 5 MB/s per request.
+    fn per_request(_: f64, n: usize) -> f64 {
+        5e6 * n as f64
+    }
+
+    /// A noise of up to 10% either way, the same on each run.
+    fn noisy(t: f64) -> f64 {
+        let x = ((t * 10.0) as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 33;
+        1.0 + 0.2 * (x as f64 / (1u64 << 31) as f64 - 0.5)
     }
 
     #[test]
-    fn an_error_burst_halves_the_target_and_cools_down_for_one_tick() {
-        let mut c = controller();
-        c.update(0.0, 100);
-        c.record_bytes(1000, 0.0);
-        c.record_errors(3);
-        assert_eq!(c.update(4.0, 100), 4);
-        assert_eq!(c.update(8.0, 100), 4);
-        assert_eq!(c.update(12.0, 100), 6);
+    fn more_workers_that_pay_climb_by_doubling_to_the_ceiling() {
+        let (counts, reasons) = simulate(60.0, per_request, none);
+        assert_eq!((counts[9], counts[10], counts[15]), (16, 32, 64), "{reasons:?}");
+        assert!(counts[25..].iter().all(|&n| n >= 48), "{reasons:?}");
+        assert_eq!(*counts.last().unwrap(), 64);
     }
 
     #[test]
-    fn a_probe_that_does_not_pay_off_is_reverted() {
-        let mut c = Controller::new(&tuning(), 8, 4);
-        c.update(0.0, 100);
-        c.record_bytes(4000, 1.0);
-        assert_eq!(c.update(4.0, 100), 6);
-        c.record_bytes(4000, 7.0);
-        assert_eq!(c.update(8.0, 100), 4);
+    fn a_gain_that_ends_at_a_count_holds_near_that_count() {
+        let (counts, reasons) = simulate(120.0, |_, n| 5e6 * n.min(40) as f64, none);
+        assert!((40..=52).contains(counts.last().unwrap()), "{counts:?} {reasons:?}");
+        assert!(reasons.len() <= 14, "{reasons:?}");
     }
 
     #[test]
-    fn too_little_work_holds_the_target() {
-        let mut c = Controller::new(&tuning(), 8, 4);
-        c.update(0.0, 100);
-        c.record_bytes(4000, 1.0);
-        assert_eq!(c.update(4.0, 3), 4);
+    fn a_plateau_holds_the_start_and_probes_less_and_less_often() {
+        let (counts, reasons) = simulate(300.0, |_, _| 100e6, none);
+        let at_start = counts.iter().filter(|&&n| n == 16).count();
+        assert!(at_start * 100 >= counts.len() * 95, "{at_start} of {} {reasons:?}", counts.len());
+        assert_eq!(*counts.last().unwrap(), 16);
+        assert!(reasons.len() <= 14, "{reasons:?}");
     }
 
     #[test]
-    fn no_tick_before_warm_up_and_errors_before_it_are_dropped() {
-        let mut c = controller();
-        c.update(0.0, 100);
-        c.record_errors(5);
-        assert_eq!(c.update(4.0, 100), 8);
-        c.record_bytes(1, 4.5);
-        assert_eq!(c.update(8.0, 100), 8);
+    fn noise_with_no_gain_holds_and_does_not_wander() {
+        let (counts, reasons) = simulate(300.0, |t, _| 100e6 * noisy(t), none);
+        let at_start = counts.iter().filter(|&&n| n == 16).count();
+        assert!(at_start * 100 >= counts.len() * 90, "{at_start} of {} {reasons:?}", counts.len());
+        assert_eq!(*counts.last().unwrap(), 16, "{reasons:?}");
+    }
+
+    #[test]
+    fn a_step_that_slows_the_link_goes_back_and_a_collapse_goes_back_at_once() {
+        let vpn = |_: f64, n: usize| if n <= 16 { 13e6 * n as f64 } else { 211e6 * (16.0 / n as f64).sqrt() };
+        let (counts, reasons) = simulate(120.0, vpn, none);
+        assert_eq!(*counts.last().unwrap(), 16, "{reasons:?}");
+        assert!(counts.iter().filter(|&&n| n > 16).count() <= 40, "{reasons:?}");
+        let collapse = |_: f64, n: usize| if n <= 16 { 13e6 * n as f64 } else { 50e6 };
+        let (counts, reasons) = simulate(120.0, collapse, none);
+        assert_eq!(reasons[..2], ["climb", "collapse"]);
+        assert_eq!(*counts.last().unwrap(), 16);
+        assert!(counts.iter().filter(|&&n| n > 16).count() <= 25, "{reasons:?}");
+    }
+
+    #[test]
+    fn a_link_that_changes_in_the_middle_moves_the_count_both_ways() {
+        let (counts, reasons) = simulate(120.0, |t, n| if t < 40.0 { per_request(t, n) } else { 100e6 }, none);
+        assert_eq!(counts[399], 64, "{reasons:?}");
+        let late = &counts[700..];
+        assert!(late.iter().filter(|&&n| n == 16).count() * 10 >= late.len() * 9, "{reasons:?}");
+        assert_eq!(*late.last().unwrap(), 16, "{reasons:?}");
+        let (counts, reasons) = simulate(120.0, |t, n| if t < 40.0 { 100e6 } else { per_request(t, n) }, none);
+        assert_eq!(counts[399], 16, "{reasons:?}");
+        assert!(counts[800..].iter().all(|&n| n >= 48), "{reasons:?}");
+    }
+
+    #[test]
+    fn a_429_above_a_count_settles_under_it_for_the_rest_of_the_batch() {
+        let (counts, reasons) = simulate(120.0, per_request, |_, n| (u32::from(n > 24), u32::from(n > 24)));
+        assert!(reasons.contains(&"rate_limited"), "{reasons:?}");
+        let first = counts.iter().position(|&n| n > 24).unwrap();
+        assert!(counts[first + 10..].iter().all(|&n| n <= 24), "{reasons:?}");
+        let (counts, reasons) = simulate(60.0, per_request, |_, n| (u32::from(n > 8), u32::from(n > 8)));
+        assert!(counts[30..].iter().all(|&n| n <= 8), "{counts:?} {reasons:?}");
+    }
+
+    #[test]
+    fn a_failure_burst_halves_the_count_and_a_shrunk_budget_lowers_it_at_once() {
+        let (counts, reasons) = simulate(20.0, |_, _| 100e6, |t, _| (if (10.0..10.1).contains(&t) { 3 } else { 0 }, 0));
+        assert_eq!(counts[105], 8, "{reasons:?}");
+        let mut c = Controller::new(&tuning(), 16, 64);
+        c.update(0.0, 0, 0, 0, 64, false);
+        let m = c.update(0.5, 1, 0, 0, 10, false).unwrap();
+        assert_eq!((m.old, m.new, m.reason), (16, 10, "budget"));
+        let mut bytes = 1;
+        for step in 6..60 {
+            bytes += 50_000_000;
+            c.update(f64::from(step) / 10.0, bytes, 0, 0, 10, false);
+        }
+        assert_eq!(c.target, 10);
+        let m = c.update(6.0, bytes + 50_000_000, 0, 0, 64, false).unwrap();
+        assert_eq!((m.old, m.new, m.reason), (10, 20, "climb"), "more room opens the climb at once");
+    }
+
+    #[test]
+    fn a_frozen_batch_keeps_its_count() {
+        let mut c = Controller::new(&tuning(), 16, 64);
+        for step in 0..100 {
+            assert_eq!(c.update(f64::from(step) / 10.0, step as u64 * 1_000_000, 0, 0, 64, true), None);
+        }
+        assert_eq!(c.target, 16);
     }
 }

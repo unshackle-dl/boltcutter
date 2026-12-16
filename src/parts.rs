@@ -243,8 +243,6 @@ pub fn split_ranges(size: u64, max_parts: Option<u64>, target: u64) -> Vec<(u64,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, AtomicU64};
-    use std::sync::Arc;
 
     #[test]
     fn split_ranges_covers_the_file_without_gaps() {
@@ -287,24 +285,7 @@ mod tests {
         let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut tuning = crate::tests::tuning();
         tuning.outage_attempts = 1;
-        let ctx = Ctx {
-            tuning,
-            cancel: Flag::default(),
-            bytes: AtomicU64::new(0),
-            segmented: false,
-            headers: Vec::new(),
-            grants: None,
-            set: wreq::cookie::Jar::default(),
-            jar: Arc::default(),
-            anywhere: None,
-            prepared: false,
-            max_redirects: 10,
-            mounts: Vec::new(),
-            errors: AtomicU32::new(0),
-            h1: AtomicBool::new(false),
-            heads: None,
-            netrc: Default::default(),
-        };
+        let ctx = Ctx { tuning, segmented: false, ..crate::fetch::tests::ctx() };
         let dir = crate::tests::scratch("parts");
         let path = dir.join("file");
         let seg = Segment {
