@@ -2,7 +2,7 @@
 //! on each response and the retry budget.
 
 use crate::merge::{Held, Merger};
-use crate::parts::Out;
+use crate::parts::Piece;
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
 use crate::{emit, Segment, Tuning};
 use futures_util::StreamExt;
@@ -826,6 +826,7 @@ struct Head {
     length: u64,
     /// Accept-Ranges: bytes.
     ranges: bool,
+    etag: Option<String>,
 }
 
 impl Head {
@@ -840,6 +841,7 @@ impl Head {
             retry_after: get("retry-after").and_then(retry_after_secs),
             length,
             ranges: get("accept-ranges").is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes")),
+            etag: get("etag").map(str::to_owned),
         }
     }
 
@@ -890,10 +892,10 @@ struct Transfer<'a> {
     ctx: &'a Ctx,
     seg: &'a Segment,
     save: &'a Path,
-    /// The .!dev partial of a whole file; a part writes into save itself, through out.
+    /// The .!dev partial of a whole file; a part writes into save itself, through piece.
     tmp: PathBuf,
     part: Option<(u64, u64)>,
-    out: Option<&'a Out>,
+    piece: Option<Piece<'a>>,
     stop: Stop<'a>,
     finish: Option<Finish<'a>>,
     headers: Vec<(String, String)>,
@@ -1007,6 +1009,10 @@ impl Transfer<'_> {
         if ans.verdict == Verdict::Reject {
             return Err(Fail::io(ans.reason));
         }
+        let total = head.content_range.as_deref().and_then(parse_content_range).and_then(|(_, _, total)| total);
+        if self.piece.is_some_and(|p| !p.same(head.etag.as_deref(), total)) {
+            return Err(Fail::io("the race of a part got another version of the file"));
+        }
         let resumed = ans.verdict == Verdict::Append;
         if self.part.is_none() && !resumed {
             self.resume_offset = 0;
@@ -1028,9 +1034,9 @@ impl Transfer<'_> {
                 return self.in_memory(resp, held, ans.length, merger, i).await;
             }
         }
-        let mut f: Box<dyn Write + Send + '_> = match (self.out, self.part) {
-            (Some(out), Some((offset, end))) => out.writer(offset + self.written, end),
-            _ => sink(self.open(resumed)?, &head.codings, ans.length)?,
+        let mut f: Box<dyn Write + Send + '_> = match self.piece {
+            Some(p) => p.writer(p.from + self.written),
+            None => sink(self.open(resumed)?, &head.codings, ans.length)?,
         };
         let encoded = head.encoded();
         let cut = self.write_body(resp, f.as_mut(), encoded).await?;
@@ -1150,19 +1156,18 @@ impl Transfer<'_> {
                     }
                 }
                 f.write_all(piece).map_err(|e| Fail::write(e, self.dest(), encoded))?;
+                let fresh = self.piece.map_or(n, |p| p.fresh(p.from + self.written, n));
                 self.written += n;
-                ctx.bytes.fetch_add(n, Ordering::Relaxed);
+                since += fresh;
+                ctx.bytes.fetch_add(fresh, Ordering::Relaxed);
                 if let Some(watch) = watch {
                     watch.got.fetch_add(n, Ordering::Relaxed);
                 }
             }
-            if !ctx.segmented {
-                since += chunk.len() as u64;
-                if last.elapsed().as_secs_f64() > t.progress_window {
-                    emit(serde_json::json!({"ev": "advance", "n": since}));
-                    since = 0;
-                    last = Instant::now();
-                }
+            if !ctx.segmented && last.elapsed().as_secs_f64() > t.progress_window {
+                emit(serde_json::json!({"ev": "advance", "n": since}));
+                since = 0;
+                last = Instant::now();
             }
         }
         if !ctx.segmented && since > 0 {
@@ -1253,19 +1258,19 @@ impl Transfer<'_> {
     }
 }
 
-/// download(): the file at save, or with part the inclusive (offset, end) of a ranged part written at its offset in
-/// the pre-sized save path through its Out, with only advance events. Some(bytes) once it is complete, None when stop
+/// download(): the file at save, or with piece the bytes of a ranged part written at their offset in the pre-sized
+/// save path, with only advance events; a racer gives up at its first failure. Some(bytes) once it is complete, None when stop
 /// ends it first. With finish, the complete file goes to finish.to instead of save, and only after its claim is won.
 pub async fn download(
     client: &Client,
     ctx: &Ctx,
     seg: &Segment,
     save: &Path,
-    part: Option<(&Out, (u64, u64))>,
+    piece: Option<Piece<'_>>,
     stop: Stop<'_>,
     finish: Option<Finish<'_>>,
 ) -> Result<Option<u64>, Fail> {
-    let (out, part) = (part.map(|p| p.0), part.map(|p| p.1));
+    let part = piece.map(|p| p.range());
     let tmp = dev_path(save);
     let resume_offset = match part {
         Some(_) => 0,
@@ -1289,7 +1294,7 @@ pub async fn download(
         save,
         tmp,
         part,
-        out,
+        piece,
         stop,
         finish,
         item_range: header(&headers, "range").is_some(),
@@ -1315,6 +1320,9 @@ pub async fn download(
         };
         if stop.now() {
             return Ok(None);
+        }
+        if piece.is_some_and(|p| p.race) {
+            return Err(fail);
         }
         let delay = transfer.retry(fail)?;
         if stop.nap(delay).await {

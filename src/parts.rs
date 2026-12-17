@@ -1,13 +1,14 @@
 //! The ranged parts of one file. A single URL and the tail boost of a batch both download theirs with one runner.
 
+use crate::batch::median;
 use crate::fetch::{download, Client, Ctx, Fail, Flag, Stop};
 use crate::{Segment, Tuning};
 use std::fs;
 use std::io::{self, Seek, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-#[cfg(target_os = "linux")]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 /// The pre-sized file that the parts write into, through a handle per runner. On Linux many writers of one file queue
 /// on its inode lock in the kernel, so there they copy into a shared memory map of the file, or write through one gate.
@@ -37,19 +38,40 @@ impl Out {
         Ok(Out::Own(path.clone()))
     }
 
-    /// A writer from pos to the inclusive end; a body that runs past end fails it.
-    pub fn writer(&self, pos: u64, end: u64) -> Box<dyn Write + Send + '_> {
-        Box::new(At { out: self, pos, end, buf: Vec::new(), own: None })
+    /// A writer from pos to the inclusive end of a part whose front is front; a body that runs past end fails it.
+    pub fn writer<'a>(&'a self, pos: u64, end: u64, front: &'a Mutex<u64>) -> Box<dyn Write + Send + 'a> {
+        Box::new(At { out: self, front, pos, end, buf: Vec::new(), own: None })
     }
 }
 
 /// Writes from pos, once per 256 KiB through the gate or its own handle, not once per network read.
 struct At<'a> {
     out: &'a Out,
+    front: &'a Mutex<u64>,
     pos: u64,
     end: u64,
     buf: Vec<u8>,
     own: Option<fs::File>,
+}
+
+/// Puts the bytes of data at pos that are past the front, under its lock, then moves the front past data. Two runners
+/// of one part never write the same byte, and the front never passes a byte that is not written.
+fn past_front(
+    front: &Mutex<u64>,
+    pos: u64,
+    data: &[u8],
+    put: impl FnOnce(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut front = lock(front);
+    if *front < pos {
+        return Err(io::Error::other(format!("no byte written at {} before the part write at {pos}", *front)));
+    }
+    let skip = usize::try_from(*front - pos).map_or(data.len(), |s| s.min(data.len()));
+    if skip < data.len() {
+        put(pos + skip as u64, &data[skip..])?;
+        *front = pos + data.len() as u64;
+    }
+    Ok(())
 }
 
 impl Write for At<'_> {
@@ -63,7 +85,10 @@ impl Write for At<'_> {
         match self.out {
             #[cfg(target_os = "linux")]
             Out::Map(map) => {
-                map.copy(self.pos, data);
+                past_front(self.front, self.pos, data, |at, rest| {
+                    map.copy(at, rest);
+                    Ok(())
+                })?;
                 self.pos += data.len() as u64;
             }
             _ => {
@@ -83,18 +108,22 @@ impl Write for At<'_> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let write =
-            |file: &mut fs::File| file.seek(io::SeekFrom::Start(self.pos)).and_then(|_| file.write_all(&self.buf));
+        let write = |file: &mut fs::File, at: u64, bytes: &[u8]| {
+            file.seek(io::SeekFrom::Start(at)).and_then(|_| file.write_all(bytes))
+        };
         match self.out {
             #[cfg(target_os = "linux")]
             Out::Map(_) => return Ok(()),
             #[cfg(target_os = "linux")]
-            Out::File(file) => write(&mut file.lock().unwrap_or_else(std::sync::PoisonError::into_inner))?,
+            Out::File(file) => {
+                past_front(self.front, self.pos, &self.buf, |at, bytes| write(&mut lock(file), at, bytes))?
+            }
             Out::Own(path) => {
                 if self.own.is_none() {
                     self.own = Some(fs::OpenOptions::new().write(true).open(path)?);
                 }
-                write(self.own.as_mut().expect("opened above"))?;
+                let own = self.own.as_mut().expect("opened above");
+                past_front(self.front, self.pos, &self.buf, |at, bytes| write(own, at, bytes))?;
             }
         }
         self.pos += self.buf.len() as u64;
@@ -120,7 +149,7 @@ mod map {
         len: usize,
     }
 
-    // the parts copy into ranges that do not overlap, each checked against its own end
+    // each byte is copied once, under the lock of the front of its part, within the end of its part
     unsafe impl Send for Map {}
     unsafe impl Sync for Map {}
 
@@ -145,7 +174,7 @@ mod map {
         pub fn copy(&self, pos: u64, buf: &[u8]) {
             let pos = usize::try_from(pos).expect("checked against the part end");
             assert!(pos.checked_add(buf.len()).is_some_and(|end| end <= self.len));
-            // SAFETY: in bounds, and no other writer has these bytes
+            // SAFETY: in bounds, and past_front gives these bytes to this writer alone
             unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), self.ptr.add(pos), buf.len()) };
         }
     }
@@ -174,15 +203,44 @@ mod map {
     }
 }
 
-/// A pre-sized file and its parts, each written at its offset by whichever runner takes it next.
+/// How often a runner with no part left looks for a part to race, in seconds.
+const RACE_CHECK: f64 = 0.1;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One part of the file.
+struct Part {
+    range: (u64, u64),
+    /// The first byte that no runner has written. It only grows, so each byte is written once.
+    front: Mutex<u64>,
+    /// The first byte that no runner has received, so that a byte two runners get counts once.
+    seen: AtomicU64,
+    began: OnceLock<Instant>,
+    raced: AtomicBool,
+    done: Flag,
+}
+
+/// A pre-sized file and its parts, each written at its offset by whichever runner takes it next. A runner with no part
+/// left races the slowest open part from its front on its own connection, and the first to finish completes the part.
 pub struct Parts {
     pub path: PathBuf,
     pub size: u64,
     out: Out,
-    ranges: Vec<(u64, u64)>,
+    parts: Vec<Part>,
     next: AtomicUsize,
-    /// Whether each part is complete.
-    done: Vec<AtomicBool>,
+    /// The bytes per second of each complete part.
+    speeds: Mutex<Vec<f64>>,
+    /// The ETag of the first answer, which the answer to a racer must match.
+    etag: OnceLock<Option<String>>,
+    /// A race failed, so no other race starts against this host.
+    refused: AtomicBool,
+    /// The runners that look for a part to race.
+    idle: AtomicUsize,
+    /// The parts not complete, and the flag set once none is left.
+    open: AtomicUsize,
+    complete: Flag,
     /// Set by the first part that fails: it stops the other runners, not the job or the batch.
     pub abort: Flag,
 }
@@ -193,36 +251,189 @@ pub struct PartFail {
     pub first: bool,
 }
 
+/// What download() fetches of a part: its bytes from `from` to its end, for the runner that took it or for a racer.
+#[derive(Clone, Copy)]
+pub struct Piece<'a> {
+    parts: &'a Parts,
+    i: usize,
+    pub from: u64,
+    pub race: bool,
+}
+
+impl<'a> Piece<'a> {
+    fn part(&self) -> &'a Part {
+        &self.parts.parts[self.i]
+    }
+
+    pub fn range(&self) -> (u64, u64) {
+        (self.from, self.part().range.1)
+    }
+
+    /// A writer from pos to the end of the part.
+    pub fn writer(&self, pos: u64) -> Box<dyn Write + Send + 'a> {
+        let part = self.part();
+        self.parts.out.writer(pos, part.range.1, &part.front)
+    }
+
+    /// Of n bytes received at pos, those that no runner of the part received before.
+    pub fn fresh(&self, pos: u64, n: u64) -> u64 {
+        let old = self.part().seen.fetch_max(pos + n, Ordering::Relaxed);
+        (pos + n).saturating_sub(old.max(pos))
+    }
+
+    /// Whether an answer with this ETag and complete length is of the same file. The first answer sets the ETag; the
+    /// answer to a racer must match it and the size.
+    pub fn same(&self, etag: Option<&str>, total: Option<u64>) -> bool {
+        let first = self.parts.etag.get_or_init(|| etag.map(str::to_owned));
+        !self.race || (first.as_deref() == etag && total == Some(self.parts.size))
+    }
+}
+
 impl Parts {
     /// Pre-sizes the file at path for the given parts and the count of runners that download them.
     pub fn create(path: PathBuf, size: u64, ranges: Vec<(u64, u64)>, runners: usize, t: &Tuning) -> Result<Self, Fail> {
         let out = Out::create(&path, size, runners >= t.shared_writer_min_runners)?;
-        let done = ranges.iter().map(|_| AtomicBool::new(false)).collect();
-        Ok(Parts { path, size, out, ranges, next: AtomicUsize::new(0), done, abort: Flag::default() })
+        let parts: Vec<Part> = ranges
+            .into_iter()
+            .map(|range| Part {
+                range,
+                front: Mutex::new(range.0),
+                seen: AtomicU64::new(range.0),
+                began: OnceLock::new(),
+                raced: AtomicBool::new(false),
+                done: Flag::default(),
+            })
+            .collect();
+        Ok(Parts {
+            path,
+            size,
+            out,
+            next: AtomicUsize::new(0),
+            speeds: Mutex::default(),
+            etag: OnceLock::new(),
+            refused: AtomicBool::new(false),
+            idle: AtomicUsize::new(0),
+            open: AtomicUsize::new(parts.len()),
+            complete: Flag::default(),
+            parts,
+            abort: Flag::default(),
+        })
     }
 
     pub fn count(&self) -> usize {
-        self.ranges.len()
+        self.parts.len()
     }
 
     /// The bytes before the first part that is not complete.
     pub fn whole(&self) -> u64 {
-        let gap = self.done.iter().position(|d| !d.load(Ordering::Relaxed));
-        gap.map_or(self.size, |i| self.ranges[i].0)
+        let gap = self.parts.iter().find(|p| !p.done.is_set());
+        gap.map_or(self.size, |p| p.range.0)
     }
 
-    /// Downloads the next part not taken yet until none is left or a stop; a failed part aborts the other runners.
-    pub async fn run(&self, client: &Client, ctx: &Ctx, seg: &Segment) -> Result<(), PartFail> {
-        let stop = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: None };
-        loop {
-            let i = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some(&part) = self.ranges.get(i).filter(|_| !stop.now()) else { break };
-            match download(client, ctx, seg, &self.path, Some((&self.out, part)), stop, None).await {
-                Ok(n) => self.done[i].store(n.is_some(), Ordering::Relaxed),
+    /// Downloads the next part not taken yet until none is left, then, with wait, races slow parts while one is open; a
+    /// stop ends it, and a failed part aborts the other runners. A batch races its parts on workers of its own.
+    pub async fn run(&self, client: &Client, ctx: &Ctx, seg: &Segment, wait: bool) -> Result<(), PartFail> {
+        while !ctx.cancel.is_set() && !self.abort.is_set() {
+            let next = self.next.fetch_add(1, Ordering::Relaxed);
+            let (i, race) = match self.parts.get(next) {
+                Some(part) => {
+                    part.began.get_or_init(Instant::now);
+                    (next, false)
+                }
+                None if wait => match self.idle(ctx).await {
+                    Some(i) => (i, true),
+                    None => break,
+                },
+                None => break,
+            };
+            self.take(i, race, client, ctx, seg).await?;
+        }
+        Ok(())
+    }
+
+    /// Downloads part i, or races it from its front. A failed race fails nothing: the first runner goes on.
+    pub async fn take(&self, i: usize, race: bool, client: &Client, ctx: &Ctx, seg: &Segment) -> Result<(), PartFail> {
+        let part = &self.parts[i];
+        let from = if race { *lock(&part.front) } else { part.range.0 };
+        if from <= part.range.1 {
+            let stop = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&part.done) };
+            let piece = Piece { parts: self, i, from, race };
+            match download(client, ctx, seg, &self.path, Some(piece), stop, None).await {
+                Ok(Some(_)) => self.finish(part),
+                Ok(None) => {}
+                Err(_) if race => self.refused.store(true, Ordering::SeqCst),
                 Err(fail) => return Err(PartFail { first: !self.abort.set(), fail }),
             }
         }
+        if race {
+            part.raced.store(false, Ordering::SeqCst);
+        }
         Ok(())
+    }
+
+    fn finish(&self, part: &Part) {
+        if part.done.set() {
+            return;
+        }
+        let secs = part.began.get().map_or(0.0, |at| at.elapsed().as_secs_f64());
+        lock(&self.speeds).push((part.range.1 - part.range.0 + 1) as f64 / secs);
+        if self.open.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.complete.set();
+        }
+    }
+
+    /// The part this runner races, None when it is not needed: no part is open, a stop, a speed limit, a failed race,
+    /// or more runners wait than there are parts to race.
+    async fn idle(&self, ctx: &Ctx) -> Option<usize> {
+        let wait = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.complete) };
+        self.idle.fetch_add(1, Ordering::SeqCst);
+        while !wait.now() && ctx.grants.is_none() && !self.refused.load(Ordering::SeqCst) {
+            let open = self.parts.iter().filter(|p| !p.done.is_set() && !p.raced.load(Ordering::SeqCst)).count();
+            let waiting = self.idle.load(Ordering::SeqCst);
+            let leave = waiting > open;
+            if leave && self.idle.compare_exchange(waiting, waiting - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return None;
+            }
+            let picked = self.slowest(ctx);
+            if picked.is_some() || wait.nap(RACE_CHECK).await {
+                self.idle.fetch_sub(1, Ordering::SeqCst);
+                return picked;
+            }
+        }
+        self.idle.fetch_sub(1, Ordering::SeqCst);
+        None
+    }
+
+    /// The slowest open part that no runner races, once no part waits and it has run hedge_stall_wait at less than the
+    /// median speed of the complete parts over hedge_factor; a crawl counts, not only silence. It is marked raced. None
+    /// under a speed limit, after a failed race or a stop.
+    pub fn slowest(&self, ctx: &Ctx) -> Option<usize> {
+        let t = &ctx.tuning;
+        let queued = self.next.load(Ordering::Relaxed) < self.parts.len();
+        let stopped = ctx.cancel.is_set() || self.abort.is_set() || self.complete.is_set();
+        if queued || stopped || ctx.grants.is_some() || self.refused.load(Ordering::SeqCst) {
+            return None;
+        }
+        let typical = {
+            let speeds = lock(&self.speeds);
+            if speeds.is_empty() {
+                return None;
+            }
+            median(&speeds)
+        };
+        let now = Instant::now();
+        let (i, _) = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.done.is_set() && !p.raced.load(Ordering::SeqCst))
+            .filter_map(|(i, p)| {
+                let secs = now.saturating_duration_since(*p.began.get()?).as_secs_f64();
+                let speed = (p.seen.load(Ordering::Relaxed) - p.range.0) as f64 / secs;
+                (secs >= t.hedge_stall_wait && speed * t.hedge_factor < typical).then_some((i, speed))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (!self.parts[i].raced.swap(true, Ordering::SeqCst)).then_some(i)
     }
 }
 
@@ -241,8 +452,319 @@ pub fn split_ranges(size: u64, max_parts: Option<u64>, target: u64) -> Vec<(u64,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// How the origin answers one request.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum Serve {
+        Fast,
+        /// The first bytes at once, then 4 KiB each 100 ms.
+        Crawl(u64),
+        Refuse(u16),
+        /// Another ETag.
+        Changed,
+        /// Another complete length.
+        Longer,
+    }
+
+    /// The bytes of a test file of size bytes.
+    pub(crate) fn body(size: usize) -> Arc<Vec<u8>> {
+        Arc::new((0..size).map(|i| (i % 251) as u8).collect())
+    }
+
+    /// A loopback origin of body that takes ranges and sends an ETag, one request per connection. plan(start, nth)
+    /// answers the nth request (from 0) whose range starts at start, None for a request with no range. Gives the port
+    /// and the range start of each request.
+    pub(crate) fn origin(
+        body: Arc<Vec<u8>>,
+        plan: impl Fn(Option<u64>, usize) -> Serve + Send + Sync + 'static,
+    ) -> (u16, Arc<Mutex<Vec<Option<u64>>>>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, log) = (Arc::new(Mutex::new(Vec::new())), Arc::new(plan));
+        let starts = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, body, seen, plan) = (stream.unwrap(), body.clone(), seen.clone(), log.clone());
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    let range = request.lines().find_map(|l| l.strip_prefix("range: bytes=")).map(|r| {
+                        let (a, b) = r.trim().split_once('-').unwrap();
+                        (a.parse::<u64>().unwrap(), b.parse::<u64>().ok())
+                    });
+                    let start = range.map(|r| r.0);
+                    let nth = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(start);
+                        seen.iter().filter(|&&s| s == start).count() - 1
+                    };
+                    let size = body.len() as u64;
+                    let (from, to) = range.map_or((0, size - 1), |(a, b)| (a, b.unwrap_or(size - 1).min(size - 1)));
+                    let answer = plan(start, nth);
+                    let (etag, total) = match answer {
+                        Serve::Changed => ("\"v2\"", size),
+                        Serve::Longer => ("\"v1\"", size + 1),
+                        _ => ("\"v1\"", size),
+                    };
+                    let head = match answer {
+                        Serve::Refuse(code) => format!(
+                            "HTTP/1.1 {code} X\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        _ if range.is_none() => format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                        ),
+                        _ => format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Range: bytes {from}-{to}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            to - from + 1
+                        ),
+                    };
+                    if stream.write_all(head.as_bytes()).is_err() || matches!(answer, Serve::Refuse(_)) {
+                        return;
+                    }
+                    let data = &body[from as usize..=to as usize];
+                    let fast = match answer {
+                        Serve::Crawl(after) => (after as usize).min(data.len()),
+                        _ => data.len(),
+                    };
+                    if stream.write_all(&data[..fast]).is_err() {
+                        return;
+                    }
+                    for piece in data[fast..].chunks(4096) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if stream.write_all(piece).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, starts)
+    }
+
+    /// Runs the parts of body, of part bytes each, from an origin that answers by plan, with the given runners on
+    /// clients of their own. Gives whether every part arrived, the file, the range starts of the requests, the bytes
+    /// counted and the ctx.
+    async fn race(
+        data: Arc<Vec<u8>>,
+        part: u64,
+        runners: usize,
+        tune: impl FnOnce(&mut Ctx),
+        plan: impl Fn(Option<u64>, usize) -> Serve + Send + Sync + 'static,
+    ) -> (bool, Vec<u8>, Vec<Option<u64>>, Arc<Ctx>) {
+        let (port, starts) = origin(data.clone(), plan);
+        let mut ctx = crate::fetch::tests::ctx();
+        ctx.tuning.hedge_stall_wait = 0.2;
+        tune(&mut ctx);
+        let ctx = Arc::new(ctx);
+        let dir = crate::tests::scratch(&format!("race-{port}"));
+        let path = dir.join("file");
+        let seg = Arc::new(Segment {
+            index: 0,
+            url: format!("http://127.0.0.1:{port}/file"),
+            path: path.clone(),
+            headers: Vec::new(),
+            proxy: None,
+        });
+        let size = data.len() as u64;
+        let parts = Parts::create(path.clone(), size, split_ranges(size, None, part), runners, &ctx.tuning);
+        let parts = Arc::new(parts.map_err(|f| f.message).unwrap());
+        let tasks: Vec<_> = (0..runners)
+            .map(|_| {
+                let (ctx, seg, parts, client) =
+                    (ctx.clone(), seg.clone(), parts.clone(), crate::fetch::tests::client());
+                tokio::spawn(async move { parts.run(&client, &ctx, &seg, true).await.is_ok() })
+            })
+            .collect();
+        let mut ok = true;
+        for task in tasks {
+            ok &= tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+        }
+        ok &= parts.whole() == size;
+        drop(parts);
+        let starts = starts.lock().unwrap().clone();
+        (ok, fs::read(&path).unwrap(), starts, ctx)
+    }
+
+    /// The range starts of the races: the requests after the first one of each part.
+    fn races(starts: &[Option<u64>], part: u64) -> Vec<u64> {
+        let mut first = std::collections::HashSet::new();
+        starts.iter().flatten().copied().filter(|&s| s % part != 0 || !first.insert(s)).collect()
+    }
+
+    #[test]
+    fn two_writers_of_one_part_write_each_byte_once_and_none_once_it_is_complete() {
+        let dir = crate::tests::scratch("writers");
+        let path = dir.join("file");
+        let data = body(1 << 20);
+        for kind in ["shared", "gated", "own"] {
+            for round in 0..20 {
+                let out = Out::create(&path, data.len() as u64, kind != "own").map_err(|f| f.message).unwrap();
+                #[cfg(target_os = "linux")]
+                let out = if kind == "gated" {
+                    Out::File(Mutex::new(fs::OpenOptions::new().write(true).open(&path).unwrap()))
+                } else {
+                    out
+                };
+                let (front, end) = (Mutex::new(0), data.len() as u64 - 1);
+                std::thread::scope(|s| {
+                    for step in [1000 + round, 4096 * 3 + 7] {
+                        let (out, front, data) = (&out, &front, &data);
+                        s.spawn(move || {
+                            // the second writer starts where the front is, as a racer does
+                            let from = if step == 1000 + round { 0 } else { *lock(front) };
+                            let mut w = out.writer(from, end, front);
+                            for chunk in data[from as usize..].chunks(step) {
+                                w.write_all(chunk).unwrap();
+                            }
+                            w.flush().unwrap();
+                        });
+                    }
+                });
+                assert_eq!(*lock(&front), end + 1);
+                let mut late = out.writer(0, end, &front);
+                late.write_all(&vec![0xff; data.len()]).unwrap();
+                late.flush().unwrap();
+                drop(late);
+                drop(out);
+                assert!(fs::read(&path).unwrap() == *data, "{kind} round {round}: wrong bytes");
+            }
+        }
+    }
+
+    /// A host that refuses the race, or answers it from another version of the file, fails nothing: the first runner
+    /// completes its part, no byte counts twice, no failure counts, and no other race starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_race_leaves_the_part_to_its_first_runner_and_starts_no_other() {
+        let part = 256u64 << 10;
+        let refusals = [403, 416, 429, 503, 200].map(Serve::Refuse);
+        for answer in refusals.into_iter().chain([Serve::Changed, Serve::Longer]) {
+            let data = body(4 * part as usize);
+            let plan = move |start: Option<u64>, nth| match start {
+                Some(s) if s == part && nth == 0 => Serve::Crawl(part - (32 << 10)),
+                // a writer with a buffer has written none of the crawl, so the race starts at the part
+                Some(s) if s == part || s % part != 0 => answer,
+                _ => Serve::Fast,
+            };
+            let (ok, file, starts, ctx) = race(data.clone(), part, 4, |_| {}, plan).await;
+            assert!(ok, "{answer:?}: {starts:?}");
+            assert!(file == *data, "{answer:?}: wrong bytes");
+            assert_eq!(races(&starts, part).len(), 1, "{answer:?}: {starts:?}");
+            assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64, "{answer:?}");
+            assert_eq!(ctx.errors.load(Ordering::Relaxed), 0, "{answer:?}");
+        }
+    }
+
+    /// A race asks only for the bytes after those the crawling runner got, and starts only once no part waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_race_starts_once_no_part_waits_and_asks_for_the_bytes_left() {
+        let part = 512u64 << 10;
+        let data = body(6 * part as usize);
+        let plan = move |start: Option<u64>, nth| match start {
+            Some(0) if nth == 0 => Serve::Crawl(320 << 10),
+            _ => Serve::Fast,
+        };
+        let shared = |ctx: &mut Ctx| ctx.tuning.shared_writer_min_runners = 1;
+        let (ok, file, starts, ctx) = race(data.clone(), part, 2, shared, plan).await;
+        assert!(ok && file == *data, "{starts:?}");
+        let raced = races(&starts, part);
+        assert_eq!(raced.len(), 1, "{starts:?}");
+        // a writer with a buffer has written 256 KiB of the 320 the runner got
+        assert!(raced[0] >= 256 << 10, "{starts:?}");
+        assert_eq!(starts.last(), Some(&Some(raced[0])), "a race started while parts waited: {starts:?}");
+        assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64);
+    }
+
+    /// Parts that are all as slow as each other start no race, nor does a crawl under a speed limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_equally_slow_line_or_a_speed_limit_starts_no_race() {
+        let part = 32u64 << 10;
+        let data = body(4 * part as usize);
+        let (ok, file, starts, _) = race(data.clone(), part, 4, |_| {}, |_, _| Serve::Crawl(0)).await;
+        assert!(ok && file == *data, "{starts:?}");
+        assert!(races(&starts, part).is_empty(), "{starts:?}");
+        let limited = |ctx: &mut Ctx| {
+            let grants = crate::fetch::Grants::new(1 << 20);
+            grants.give(u64::MAX / 2);
+            ctx.grants = Some(grants);
+        };
+        let plan = move |start: Option<u64>, _| if start == Some(part) { Serve::Crawl(0) } else { Serve::Fast };
+        let (ok, file, starts, _) = race(data.clone(), part, 4, limited, plan).await;
+        assert!(ok && file == *data, "{starts:?}");
+        assert!(races(&starts, part).is_empty(), "{starts:?}");
+    }
+
+    /// Of the runners with no part left, only as many wait as there are parts to race: the others free their worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_as_many_runners_wait_as_there_are_parts_to_race() {
+        let mut ctx = crate::fetch::tests::ctx();
+        ctx.tuning.hedge_stall_wait = 60.0;
+        let dir = crate::tests::scratch("idle");
+        let parts = Parts::create(dir.join("file"), 20, split_ranges(20, None, 10), 3, &ctx.tuning)
+            .map_err(|f| f.message)
+            .unwrap();
+        parts.parts[0].began.get_or_init(Instant::now);
+        parts.parts[1].began.get_or_init(Instant::now);
+        parts.finish(&parts.parts[1]);
+        let left = AtomicUsize::new(0);
+        let wait = || async {
+            let picked = parts.idle(&ctx).await;
+            left.fetch_add(1, Ordering::SeqCst);
+            picked
+        };
+        let check = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(left.load(Ordering::SeqCst), 2, "the runners that are not needed went on waiting");
+            parts.finish(&parts.parts[0]);
+        };
+        let (a, b, c, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(wait(), wait(), wait(), check) })
+                .await
+                .unwrap();
+        assert_eq!((a, b, c), (None, None, None));
+        assert_eq!(parts.idle.load(Ordering::SeqCst), 0);
+    }
+
+    /// A cancel ends the runners that wait for a part to race at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancel_ends_the_runners_that_wait_to_race() {
+        let part = 1u64 << 20;
+        let data = body(4 * part as usize);
+        let plan = move |start: Option<u64>, _| if start == Some(0) { Serve::Crawl(0) } else { Serve::Fast };
+        let began = std::time::Instant::now();
+        let cancel = |ctx: &mut Ctx| ctx.tuning.hedge_stall_wait = 60.0;
+        let (port, _) = origin(data.clone(), plan);
+        let mut ctx = crate::fetch::tests::ctx();
+        cancel(&mut ctx);
+        let ctx = Arc::new(ctx);
+        let dir = crate::tests::scratch("race-cancel");
+        let seg = Segment {
+            index: 0,
+            url: format!("http://127.0.0.1:{port}/file"),
+            path: dir.join("file"),
+            headers: Vec::new(),
+            proxy: None,
+        };
+        let size = data.len() as u64;
+        let parts = Parts::create(seg.path.clone(), size, split_ranges(size, None, part), 4, &ctx.tuning)
+            .map_err(|f| f.message)
+            .unwrap();
+        let client = crate::fetch::tests::client();
+        let stopper = ctx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stopper.cancel.set();
+        });
+        let run = || parts.run(&client, &ctx, &seg, true);
+        let (a, b, c, d) = tokio::join!(run(), run(), run(), run());
+        assert!(a.is_ok() && b.is_ok() && c.is_ok() && d.is_ok());
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+    }
 
     #[test]
     fn split_ranges_covers_the_file_without_gaps() {
@@ -266,13 +788,14 @@ mod tests {
             } else {
                 out
             };
-            for (pos, end, bytes) in [(0, 4, b"abcde"), (5, 9, b"fghij")] {
-                let mut w = out.writer(pos, end);
+            let fronts = [Mutex::new(0), Mutex::new(5)];
+            for ((pos, end, bytes), front) in [(0, 4, b"abcde"), (5, 9, b"fghij")].into_iter().zip(&fronts) {
+                let mut w = out.writer(pos, end, front);
                 w.write_all(&bytes[..2]).unwrap();
                 w.write_all(&bytes[2..]).unwrap();
                 w.flush().unwrap();
             }
-            let mut w = out.writer(8, 9);
+            let mut w = out.writer(8, 9, &fronts[1]);
             assert!(w.write_all(b"xyz").is_err(), "a write past the part end was taken");
             drop(w);
             drop(out);
@@ -299,9 +822,9 @@ mod tests {
         let parts =
             Parts::create(path.clone(), 30, split_ranges(30, None, 10), 3, &ctx.tuning).map_err(|f| f.message).unwrap();
         let (a, b, c) = tokio::join!(
-            parts.run(&client, &ctx, &seg),
-            parts.run(&client, &ctx, &seg),
-            parts.run(&client, &ctx, &seg)
+            parts.run(&client, &ctx, &seg, true),
+            parts.run(&client, &ctx, &seg, true),
+            parts.run(&client, &ctx, &seg, true)
         );
         let firsts: Vec<bool> = [a, b, c].into_iter().filter_map(Result::err).map(|f| f.first).collect();
         assert_eq!(firsts.iter().filter(|&&first| first).count(), 1, "{firsts:?}");

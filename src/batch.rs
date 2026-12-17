@@ -18,10 +18,12 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// The work of one worker task: a segment, as a hedge or not, or a part runner of a tail-boosted segment.
+/// The work of one worker task: a segment, as a hedge or not, a part runner of a tail-boosted segment, or the race of
+/// one of its parts.
 enum Work {
     Race(usize, bool),
     Part(usize, Arc<Tail>),
+    PartRace(usize, usize, Arc<Tail>),
 }
 
 /// The end of one worker task: every task sends one.
@@ -40,6 +42,21 @@ enum End {
 struct Tail {
     parts: Parts,
     left: AtomicUsize,
+}
+
+impl Tail {
+    /// Adds a runner while one still runs: a runner that joins after the last one has ended would end "last" a second
+    /// time and delete the file that the first is renaming.
+    fn join(&self) -> bool {
+        let mut n = self.left.load(Ordering::SeqCst);
+        while n > 0 {
+            match self.left.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => n = now,
+            }
+        }
+        false
+    }
 }
 
 /// The start time of the first racer of each segment, and the started segments that hedge() may race, oldest first.
@@ -217,11 +234,17 @@ impl Shared {
             Err(fail) => End::GaveUp(i, fail),
         }
     }
-    /// One part runner of a tail-boosted segment; the last runner to end finishes the segment.
-    async fn tail_part(&self, i: usize, tail: &Tail, worker: usize) -> End {
+    /// One part runner of a tail-boosted segment, or the racer of its part race; the last runner to end finishes the
+    /// segment.
+    async fn tail_part(&self, i: usize, tail: &Tail, worker: usize, race: Option<usize>) -> End {
         let slot = self.slot(worker);
         let seg = &self.segments[i];
-        let failure = tail.parts.run(self.client(i, &slot), &self.ctx, seg).await.err();
+        let client = self.client(i, &slot);
+        let failure = match race {
+            Some(part) => tail.parts.take(part, true, client, &self.ctx, seg).await,
+            None => tail.parts.run(client, &self.ctx, seg, false).await,
+        }
+        .err();
         drop(slot);
         let last = tail.left.fetch_sub(1, Ordering::SeqCst) == 1;
         let parts = &tail.parts;
@@ -273,7 +296,7 @@ pub fn plan_tail_parts(t: &Tuning, size: u64, spare: usize) -> Vec<(u64, u64)> {
 }
 
 /// The middle value, or the mean of the two middle values.
-fn median(values: &[f64]) -> f64 {
+pub(crate) fn median(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let mid = sorted.len() / 2;
@@ -587,7 +610,7 @@ struct Coordinator {
     skipped: HashSet<usize>,
     /// The boosted segments whose racer has not stopped yet; one whose parts failed races again once it has.
     handing: HashSet<usize>,
-    tails: Vec<Weak<Tail>>,
+    tails: Vec<(usize, Weak<Tail>)>,
     waiting: VecDeque<Work>,
     last_hedge: Option<Instant>,
     median: (usize, f64),
@@ -644,7 +667,7 @@ impl Coordinator {
                 }
                 let (i, hedge) = match self.waiting.front() {
                     Some(&Work::Race(i, hedge)) => (i, hedge),
-                    Some(&Work::Part(i, _)) => (i, false),
+                    Some(&Work::Part(i, _) | &Work::PartRace(i, _, _)) => (i, false),
                     None => return,
                 };
                 // the requests go to the first target clients of each block of n slots, so that a count above the
@@ -667,7 +690,8 @@ impl Coordinator {
             tokio::spawn(async move {
                 let end = match work {
                     Work::Race(i, hedge) => s.race(i, hedge, slot).await,
-                    Work::Part(i, tail) => s.tail_part(i, &tail, slot).await,
+                    Work::Part(i, tail) => s.tail_part(i, &tail, slot, None).await,
+                    Work::PartRace(i, part, tail) => s.tail_part(i, &tail, slot, Some(part)).await,
                 };
                 let _ = s.tx.send(end);
             });
@@ -796,9 +820,24 @@ impl Coordinator {
             s.starts.lock().unwrap().set(i, Instant::now());
             self.boosted.insert(i);
             let tail = Arc::new(Tail { parts, left: AtomicUsize::new(runners) });
-            self.tails.push(Arc::downgrade(&tail));
+            self.tails.push((i, Arc::downgrade(&tail)));
             for _ in 0..runners {
                 self.queue(Work::Part(i, tail.clone()));
+            }
+        }
+    }
+
+    /// Race the slowest part of each tail-boosted segment on a free worker, which a runner with no part left does not
+    /// hold while it waits.
+    fn race_parts(&mut self) {
+        let s = self.s.clone();
+        let live: Vec<(usize, Arc<Tail>)> = self.tails.iter().filter_map(|(i, t)| Some((*i, t.upgrade()?))).collect();
+        for (i, tail) in &live {
+            if self.pending >= self.limit() {
+                return;
+            }
+            if let Some(part) = tail.parts.slowest(&s.ctx).filter(|_| tail.join()) {
+                self.queue(Work::PartRace(*i, part, tail.clone()));
             }
         }
     }
@@ -919,6 +958,7 @@ impl Coordinator {
                 self.submit(self.window() - self.pending);
             }
             self.hedge();
+            self.race_parts();
             if self.wrote == n {
                 break;
             }
@@ -929,8 +969,10 @@ impl Coordinator {
         }
         // stops the losers and the parts still running; each deletes its own partial
         self.s.abort.set();
-        for tail in self.tails.iter().filter_map(Weak::upgrade) {
-            tail.parts.abort.set();
+        for (_, tail) in &self.tails {
+            if let Some(tail) = tail.upgrade() {
+                tail.parts.abort.set();
+            }
         }
         self.pending -= self.waiting.len();
         self.waiting.clear();
@@ -1432,6 +1474,51 @@ mod tests {
         assert!(run(Arc::new(ctx), clients, vec![0; n], segments(n, port, &dir), 4, true, false).await);
         let most = most.load(Ordering::SeqCst);
         assert!(most > 4, "{most} requests at once");
+    }
+
+    /// One tail part of a big segment falls to a crawl after 256 KiB: an idle part runner races the rest of it on
+    /// another connection, and no byte counts twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_crawling_tail_part_is_raced_on_another_connection() {
+        use crate::parts::tests::{body, origin, Serve};
+        let (size, part) = (4usize << 20, 1u64 << 20);
+        let data = body(size);
+        let (port, starts) = origin(data.clone(), move |start, nth| match start {
+            None => Serve::Crawl(0),
+            Some(s) if s == 2 * part && nth == 0 => Serve::Crawl(256 << 10),
+            _ => Serve::Fast,
+        });
+        let mut ctx = crate::fetch::tests::ctx();
+        (ctx.tuning.tail_boost_min_segment_size, ctx.tuning.tail_boost_part_size) = (part, part);
+        let ctx = Arc::new(ctx);
+        let dir = crate::tests::scratch("crawl-tail");
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        let batch = run(ctx.clone(), clients, vec![0], segments(1, port, &dir), 4, false, false);
+        let done = tokio::time::timeout(Duration::from_secs(8), batch).await;
+        assert!(done.is_ok_and(|ok| ok), "the crawling part held the segment: {:?}", starts.lock().unwrap());
+        assert!(fs::read(dir.join("0.mp4")).unwrap() == *data, "wrong bytes");
+        let parts: u64 = starts.lock().unwrap().iter().flatten().count() as u64;
+        assert!(parts >= 5, "no race: {:?}", starts.lock().unwrap());
+        assert!(
+            ctx.bytes.load(Ordering::Relaxed) <= size as u64 + (256 << 10),
+            "{}",
+            ctx.bytes.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn a_racer_joins_a_tail_only_while_one_of_its_runners_runs() {
+        let dir = crate::tests::scratch("join");
+        let tuning = crate::tests::tuning();
+        let parts = Parts::create(dir.join("file"), 20, crate::parts::split_ranges(20, None, 10), 2, &tuning)
+            .map_err(|f| f.message)
+            .unwrap();
+        let tail = Tail { parts, left: AtomicUsize::new(1) };
+        assert!(tail.join());
+        assert_eq!(tail.left.load(Ordering::SeqCst), 2);
+        tail.left.store(0, Ordering::SeqCst);
+        assert!(!tail.join(), "a racer joined a tail whose last runner had ended");
+        assert_eq!(tail.left.load(Ordering::SeqCst), 0);
     }
 
     #[test]

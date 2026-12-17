@@ -296,7 +296,7 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
         .take(parts.count())
         .map(|client| {
             let (ctx, seg, parts) = (ctx.clone(), seg.clone(), parts.clone());
-            tokio::spawn(async move { parts.run(&client, &ctx, &seg).await })
+            tokio::spawn(async move { parts.run(&client, &ctx, &seg, true).await })
         })
         .collect();
     let mut first = None;
@@ -805,6 +805,42 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), ["0-0", "0-9", "10-19", "20-29", "20-"]);
         assert_eq!(fs::read(&path).unwrap(), body);
         assert!(!dev_path(&path).exists());
+    }
+
+    /// One part of a single URL falls to a crawl after 256 KiB: an idle runner races the rest of it on another
+    /// connection, and no byte counts twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_crawling_part_of_one_url_is_raced_on_another_connection() {
+        use parts::tests::{body, origin, Serve};
+        let (size, part) = (4usize << 20, 1u64 << 20);
+        let data = body(size);
+        let (port, starts) = origin(data.clone(), move |start, nth| {
+            if start == Some(2 * part) && nth == 0 {
+                Serve::Crawl(256 << 10)
+            } else {
+                Serve::Fast
+            }
+        });
+        let mut ctx = fetch::tests::ctx();
+        ctx.segmented = false;
+        (ctx.tuning.range_parallel_min_size, ctx.tuning.range_parallel_min_part_size) = (1, part);
+        ctx.tuning.range_parallel_part_size = part;
+        ctx.tuning.shared_writer_min_runners = 1;
+        let ctx = Arc::new(ctx);
+        let dir = scratch("crawl-one");
+        let path = dir.join("file");
+        let seg = Segment {
+            index: 0,
+            url: format!("http://127.0.0.1:{port}/file"),
+            path: path.clone(),
+            headers: Vec::new(),
+            proxy: None,
+        };
+        let clients = vec![fetch::tests::client(); 4];
+        let done = tokio::time::timeout(Duration::from_secs(8), single(ctx.clone(), clients, seg, true)).await;
+        assert!(done.is_ok_and(|ok| ok), "the crawling part held the file: {:?}", starts.lock().unwrap());
+        assert!(fs::read(&path).unwrap() == *data, "wrong bytes");
+        assert_eq!(ctx.bytes.load(Ordering::Relaxed), size as u64);
     }
 
     #[test]
