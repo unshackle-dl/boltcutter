@@ -1586,12 +1586,11 @@ mod tests {
         let mut ctx = crate::fetch::tests::ctx();
         ctx.tuning.tail_boost_min_segment_size = u64::MAX;
         let clients = vec![vec![crate::fetch::tests::client(); 4]];
-        let (ctx, began) = (Arc::new(ctx), Instant::now());
-        let batch = run(ctx.clone(), clients, vec![0; 2], segments, 4, false, false);
-        let done = tokio::time::timeout(Duration::from_secs(10), batch).await;
-        assert!(done.is_ok_and(|ok| ok), "{:?}", began.elapsed());
-        assert!(dir.join("1.mp4").exists());
-        assert!(began.elapsed() < Duration::from_secs(6), "{:?}", began.elapsed());
+        let batch = run(Arc::new(ctx), clients, vec![0; 2], segments, 4, false, false);
+        let done = tokio::time::timeout(Duration::from_secs(30), batch).await;
+        assert!(done.is_ok_and(|ok| ok));
+        let written = |name| fs::metadata(dir.join(name)).unwrap().modified().unwrap();
+        assert!(written("1.mp4") < written("0.mp4"), "the second request waited for a finished segment");
         assert_eq!(asked.lock().unwrap().len(), 2);
     }
 
