@@ -205,7 +205,7 @@ impl Shared {
         let finish = Finish {
             to: &seg.path,
             claim: &claim,
-            watch: (!hedge).then(|| (&self.watch[i], &self.sized)),
+            watch: Some((&self.watch[i], &self.sized)),
             merge: self.ctx.merge.as_deref().map(|m| (m, i)),
         };
         match download(self.client(i, &slot), &self.ctx, seg, &target, None, stop, Some(finish)).await {
@@ -606,6 +606,8 @@ struct Coordinator {
     /// The hedged segments that one of their two racers gave up.
     gave_up: HashSet<usize>,
     boosted: HashSet<usize>,
+    /// The hedged segments whose first request had no answer: the size from the hedge lets the tail boost take them.
+    headless: HashSet<usize>,
     /// The segments whose tail parts failed: they run whole and are not split again.
     skipped: HashSet<usize>,
     /// The boosted segments whose racer has not stopped yet; one whose parts failed races again once it has.
@@ -796,7 +798,8 @@ impl Coordinator {
                 size >= t.tail_boost_min_segment_size
                     && s.watch[i].got.load(Ordering::Relaxed) < size / 8
                     && !s.done[i].is_set()
-                    && ![&self.hedged, &self.boosted, &self.skipped].iter().any(|set| set.contains(&i))
+                    && (!self.hedged.contains(&i) || self.headless.contains(&i))
+                    && ![&self.boosted, &self.skipped].iter().any(|set| set.contains(&i))
             })
             .take(t.tail_boost_max_per_cycle)
             .collect();
@@ -843,9 +846,9 @@ impl Coordinator {
     }
 
     /// Race each segment stuck past max(HEDGE_FACTOR x median duration, HEDGE_MIN_WAIT) with a second request, or
-    /// past max(HEDGE_FACTOR x median duration, HEDGE_STALL_WAIT) when no byte of it arrived in HEDGE_STALL_WAIT.
+    /// past max(HEDGE_FACTOR x median duration, HEDGE_STALL_WAIT) when no byte of it arrived in HEDGE_STALL_WAIT, or as
+    /// no_head() finds it before any segment is finished.
     fn hedge(&mut self) {
-        let t = &self.s.ctx.tuning;
         let limit = self.limit();
         let due = self.last_hedge.is_none_or(|at| at.elapsed() > Duration::from_millis(500));
         // the merge waits on the segment at its cursor, so a stuck one is raced even when the window is full
@@ -860,6 +863,14 @@ impl Coordinator {
         if full || self.s.ctx.grants.is_some() || !due || self.s.ctx.cancel.is_set() {
             return;
         }
+        let now = Instant::now();
+        self.last_hedge = Some(now);
+        for i in self.no_head(now, limit.saturating_sub(self.pending)) {
+            self.hedged.insert(i);
+            self.headless.insert(i);
+            self.queue(Work::Race(i, true));
+        }
+        let t = &self.s.ctx.tuning;
         {
             let durations = self.s.durations.lock().unwrap();
             if durations.is_empty() {
@@ -869,8 +880,6 @@ impl Coordinator {
                 self.median = (durations.len(), median(&durations));
             }
         }
-        let now = Instant::now();
-        self.last_hedge = Some(now);
         let slow = (t.hedge_factor * self.median.1).max(t.hedge_min_wait);
         let stall_wait = Duration::from_secs_f64(t.hedge_stall_wait);
         let stall =
@@ -914,6 +923,37 @@ impl Coordinator {
             self.hedged.insert(i);
             self.queue(Work::Race(i, true));
         }
+    }
+
+    /// The first racers with no response head after max(HEDGE_STALL_WAIT, HEDGE_FACTOR x the median time to the head
+    /// of the others), oldest first and up to want: a server that answers the others and not these. None before any
+    /// head or after a failure, which may be a Retry-After wait.
+    fn no_head(&self, now: Instant, want: usize) -> Vec<usize> {
+        let (s, t) = (&self.s, &self.s.ctx.tuning);
+        let starts = s.starts.lock().unwrap();
+        let late = |wait: Duration| {
+            starts.order.iter().take_while(move |&&(at, _)| now.saturating_duration_since(at) >= wait).filter(
+                |&&(_, i)| {
+                    s.watch[i].head.get().is_none()
+                        && !s.done[i].is_set()
+                        && !self.hedged.contains(&i)
+                        && !self.boosted.contains(&i)
+                },
+            )
+        };
+        let stall = Duration::from_secs_f64(t.hedge_stall_wait);
+        if self.erred || want == 0 || late(stall).next().is_none() {
+            return Vec::new();
+        }
+        let heads: Vec<f64> = (0..s.watch.len())
+            .filter(|i| !self.boosted.contains(i))
+            .filter_map(|i| Some(s.watch[i].head.get()?.checked_duration_since(starts.at[i]?)?.as_secs_f64()))
+            .collect();
+        if heads.is_empty() {
+            return Vec::new();
+        }
+        let wait = stall.max(Duration::from_secs_f64(t.hedge_factor * median(&heads)));
+        late(wait).take(want).map(|&(_, i)| i).collect()
     }
 
     async fn run(&mut self) -> bool {
@@ -1049,6 +1089,7 @@ fn coordinator(
         hedged: HashSet::new(),
         gave_up: HashSet::new(),
         boosted: HashSet::new(),
+        headless: HashSet::new(),
         skipped: HashSet::new(),
         handing: HashSet::new(),
         tails: Vec::new(),
@@ -1068,6 +1109,7 @@ mod tests {
     use crate::tests::tuning;
 
     /// A loopback server that answers every request with the 4 bytes "data".
+    #[cfg(unix)]
     fn serving() -> u16 {
         serving_with(|_| {})
     }
@@ -1504,6 +1546,65 @@ mod tests {
             "{}",
             ctx.bytes.load(Ordering::Relaxed)
         );
+    }
+
+    /// One tail part gets no answer for its first runner, and none or a crawl for its first racer: a second racer
+    /// completes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tail_part_whose_racer_gets_no_answer_or_crawls_is_raced_again() {
+        use crate::parts::tests::{body, origin, Serve};
+        let (size, part) = (4usize << 20, 1u64 << 20);
+        let data = body(size);
+        for racer in [Serve::Hang, Serve::Crawl(0)] {
+            let (port, starts) = origin(data.clone(), move |start, nth| match (start, nth) {
+                (None, _) => Serve::Crawl(0),
+                (Some(s), 0) if s == 2 * part => Serve::Hang,
+                (Some(s), 1) if s == 2 * part => racer,
+                _ => Serve::Fast,
+            });
+            let mut ctx = crate::fetch::tests::ctx();
+            (ctx.tuning.tail_boost_min_segment_size, ctx.tuning.tail_boost_part_size) = (part, part);
+            let dir = crate::tests::scratch(&format!("hung-tail-{port}"));
+            let clients = vec![vec![crate::fetch::tests::client(); 4]];
+            let batch = run(Arc::new(ctx), clients, vec![0], segments(1, port, &dir), 4, false, false);
+            let done = tokio::time::timeout(Duration::from_secs(8), batch).await;
+            assert!(done.is_ok_and(|ok| ok), "{racer:?} held the segment: {:?}", starts.lock().unwrap());
+            assert!(fs::read(dir.join("0.mp4")).unwrap() == *data, "{racer:?}: wrong bytes");
+        }
+    }
+
+    /// While the only other segment is still running, so none is finished, the first request of a segment gets no
+    /// answer at all: a second request goes out after the stall wait, and only one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_first_request_with_no_answer_gets_a_second_before_any_segment_is_finished() {
+        use crate::parts::tests::{body, origin, Serve};
+        let (slow, _) = origin(body(160 << 10), |_, _| Serve::Crawl(0));
+        let (hung, asked) = origin(body(4096), |_, nth| if nth == 0 { Serve::Hang } else { Serve::Fast });
+        let dir = crate::tests::scratch("hung-first");
+        let mut segments = segments(2, slow, &dir);
+        segments[1].url = format!("http://127.0.0.1:{hung}/1");
+        let mut ctx = crate::fetch::tests::ctx();
+        ctx.tuning.tail_boost_min_segment_size = u64::MAX;
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        let (ctx, began) = (Arc::new(ctx), Instant::now());
+        let batch = run(ctx.clone(), clients, vec![0; 2], segments, 4, false, false);
+        let done = tokio::time::timeout(Duration::from_secs(10), batch).await;
+        assert!(done.is_ok_and(|ok| ok), "{:?}", began.elapsed());
+        assert!(dir.join("1.mp4").exists());
+        assert!(began.elapsed() < Duration::from_secs(6), "{:?}", began.elapsed());
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    /// A server that takes longer than the stall wait to answer each request gets no second request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_server_slow_to_answer_every_request_gets_no_second_request() {
+        use crate::parts::tests::{body, origin, Serve};
+        let (port, asked) = origin(body(4096), |_, _| Serve::Late);
+        let dir = crate::tests::scratch("late");
+        let clients = vec![vec![crate::fetch::tests::client(); 2]];
+        let ctx = Arc::new(crate::fetch::tests::ctx());
+        assert!(run(ctx, clients, vec![0; 4], segments(4, port, &dir), 2, false, false).await);
+        assert_eq!(asked.lock().unwrap().len(), 4);
     }
 
     /// Clients of their own for each worker, as the workers have, that share the resolver dns.

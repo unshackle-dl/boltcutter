@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, Seek, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 /// The pre-sized file that the parts write into, through a handle per runner. On Linux many writers of one file queue
@@ -206,6 +206,9 @@ pub(crate) mod map {
 /// How often a runner with no part left looks for a part to race, in seconds.
 const RACE_CHECK: f64 = 0.1;
 
+/// The most racers one part has, one after the other, so that a host that answers nothing gets no storm of connections.
+const PART_RACES: usize = 3;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -218,8 +221,18 @@ struct Part {
     /// The first byte that no runner has received, so that a byte two runners get counts once.
     seen: AtomicU64,
     began: OnceLock<Instant>,
-    raced: AtomicBool,
+    /// The racer that runs, if one does.
+    race: Mutex<Option<Racer>>,
+    /// The racers started, PART_RACES at most.
+    races: AtomicUsize,
     done: Flag,
+}
+
+/// When a racer of a part began, the bytes of the part seen then, and what stops it.
+struct Racer {
+    began: Instant,
+    seen: u64,
+    stop: Arc<Flag>,
 }
 
 /// A pre-sized file and its parts, each written at its offset by whichever runner takes it next. A runner with no part
@@ -238,6 +251,8 @@ pub struct Parts {
     refused: AtomicBool,
     /// The runners that look for a part to race.
     idle: AtomicUsize,
+    /// Held while slowest() picks, so that two runners never race one part at once.
+    picking: Mutex<()>,
     /// The parts not complete, and the flag set once none is left.
     open: AtomicUsize,
     complete: Flag,
@@ -300,7 +315,8 @@ impl Parts {
                 front: Mutex::new(range.0),
                 seen: AtomicU64::new(range.0),
                 began: OnceLock::new(),
-                raced: AtomicBool::new(false),
+                race: Mutex::default(),
+                races: AtomicUsize::new(0),
                 done: Flag::default(),
             })
             .collect();
@@ -313,6 +329,7 @@ impl Parts {
             etag: OnceLock::new(),
             refused: AtomicBool::new(false),
             idle: AtomicUsize::new(0),
+            picking: Mutex::default(),
             open: AtomicUsize::new(parts.len()),
             complete: Flag::default(),
             parts,
@@ -351,22 +368,35 @@ impl Parts {
         Ok(())
     }
 
-    /// Downloads part i, or races it from its front. A failed race fails nothing: the first runner goes on.
+    /// Downloads part i, or races it from its front until slowest() puts another racer in its place. A failed race
+    /// fails nothing: the first runner goes on.
     pub async fn take(&self, i: usize, race: bool, client: &Client, ctx: &Ctx, seg: &Segment) -> Result<(), PartFail> {
         let part = &self.parts[i];
+        let replaced = if race { lock(&part.race).as_ref().map(|r| r.stop.clone()) } else { None };
         let from = if race { *lock(&part.front) } else { part.range.0 };
-        if from <= part.range.1 {
+        if from <= part.range.1 && (!race || replaced.is_some()) {
             let stop = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&part.done) };
             let piece = Piece { parts: self, i, from, race };
-            match download(client, ctx, seg, &self.path, Some(piece), stop, None).await {
+            let fetch = download(client, ctx, seg, &self.path, Some(piece), stop, None);
+            let fetched = match &replaced {
+                Some(replaced) => tokio::select! {
+                    got = fetch => got,
+                    () = replaced.wait() => Ok(None),
+                },
+                None => fetch.await,
+            };
+            match fetched {
                 Ok(Some(_)) => self.finish(part),
                 Ok(None) => {}
                 Err(_) if race => self.refused.store(true, Ordering::SeqCst),
                 Err(fail) => return Err(PartFail { first: !self.abort.set(), fail }),
             }
         }
-        if race {
-            part.raced.store(false, Ordering::SeqCst);
+        if let Some(own) = replaced {
+            let mut racer = lock(&part.race);
+            if racer.as_ref().is_some_and(|r| Arc::ptr_eq(&r.stop, &own)) {
+                *racer = None;
+            }
         }
         Ok(())
     }
@@ -388,7 +418,13 @@ impl Parts {
         let wait = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.complete) };
         self.idle.fetch_add(1, Ordering::SeqCst);
         while !wait.now() && ctx.grants.is_none() && !self.refused.load(Ordering::SeqCst) {
-            let open = self.parts.iter().filter(|p| !p.done.is_set() && !p.raced.load(Ordering::SeqCst)).count();
+            // a part keeps a runner for its next racer while its racer runs, so a racer that hangs can give way
+            let open: usize = self
+                .parts
+                .iter()
+                .filter(|p| !p.done.is_set())
+                .map(|p| (PART_RACES - p.races.load(Ordering::SeqCst)).min(2))
+                .sum();
             let waiting = self.idle.load(Ordering::SeqCst);
             let leave = waiting > open;
             if leave && self.idle.compare_exchange(waiting, waiting - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
@@ -404,9 +440,10 @@ impl Parts {
         None
     }
 
-    /// The slowest open part that no runner races, once no part waits and it has run hedge_stall_wait at less than the
-    /// median speed of the complete parts over hedge_factor; a crawl counts, not only silence. It is marked raced. None
-    /// under a speed limit, after a failed race or a stop.
+    /// The slowest open part, once no part waits and it has run hedge_stall_wait at less than the median speed of the
+    /// complete parts over hedge_factor; a crawl counts, not only silence. A racer is judged the same way from its own
+    /// start, with a wait that doubles for each racer after the first, and gives way to a new one, PART_RACES at most.
+    /// None under a speed limit, after a failed race or a stop.
     pub fn slowest(&self, ctx: &Ctx) -> Option<usize> {
         let t = &ctx.tuning;
         let queued = self.next.load(Ordering::Relaxed) < self.parts.len();
@@ -421,19 +458,35 @@ impl Parts {
             }
             median(&speeds)
         };
+        let _one = lock(&self.picking);
         let now = Instant::now();
         let (i, _) = self
             .parts
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.done.is_set() && !p.raced.load(Ordering::SeqCst))
+            .filter(|(_, p)| !p.done.is_set())
             .filter_map(|(i, p)| {
-                let secs = now.saturating_duration_since(*p.began.get()?).as_secs_f64();
-                let speed = (p.seen.load(Ordering::Relaxed) - p.range.0) as f64 / secs;
-                (secs >= t.hedge_stall_wait && speed * t.hedge_factor < typical).then_some((i, speed))
+                let races = p.races.load(Ordering::SeqCst);
+                let (since, from, wait) = match lock(&p.race).as_ref() {
+                    None if races == 0 => (*p.began.get()?, p.range.0, t.hedge_stall_wait),
+                    Some(r) if races < PART_RACES => (r.began, r.seen, t.hedge_stall_wait * (1 << (races - 1)) as f64),
+                    _ => return None,
+                };
+                let secs = now.saturating_duration_since(since).as_secs_f64();
+                let speed = (p.seen.load(Ordering::Relaxed) - from) as f64 / secs;
+                // a server slow to answer each request makes every part take long, not only this one
+                let typical_secs = (p.range.1 - p.range.0 + 1) as f64 / typical;
+                let wait = wait.max(t.hedge_factor * typical_secs);
+                (secs >= wait && speed * t.hedge_factor < typical).then_some((i, speed))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))?;
-        (!self.parts[i].raced.swap(true, Ordering::SeqCst)).then_some(i)
+        let part = &self.parts[i];
+        let racer = Racer { began: now, seen: part.seen.load(Ordering::Relaxed), stop: Arc::default() };
+        if let Some(old) = lock(&part.race).replace(racer) {
+            old.stop.set();
+        }
+        part.races.fetch_add(1, Ordering::SeqCst);
+        Some(i)
     }
 }
 
@@ -468,6 +521,10 @@ pub(crate) mod tests {
         Changed,
         /// Another complete length.
         Longer,
+        /// No answer at all on a connection it accepts.
+        Hang,
+        /// The head after 1.5 s, then the body at once.
+        Late,
     }
 
     /// The bytes of a test file of size bytes.
@@ -507,6 +564,11 @@ pub(crate) mod tests {
                     let size = body.len() as u64;
                     let (from, to) = range.map_or((0, size - 1), |(a, b)| (a, b.unwrap_or(size - 1).min(size - 1)));
                     let answer = plan(start, nth);
+                    match answer {
+                        Serve::Hang => return std::thread::sleep(Duration::from_secs(60)),
+                        Serve::Late => std::thread::sleep(Duration::from_millis(1500)),
+                        _ => {}
+                    }
                     let (etag, total) = match answer {
                         Serve::Changed => ("\"v2\"", size),
                         Serve::Longer => ("\"v1\"", size + 1),
@@ -680,6 +742,42 @@ pub(crate) mod tests {
         assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64);
     }
 
+    /// The first runner of a part gets no answer at all, and its first racer gets none or crawls: the racer is judged
+    /// by its speed as a runner is, and a second racer on another connection completes the part.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_racer_that_gets_no_answer_or_crawls_gives_way_to_another() {
+        let part = 256u64 << 10;
+        let data = body(4 * part as usize);
+        for racer in [Serve::Hang, Serve::Crawl(0)] {
+            let plan = move |start: Option<u64>, nth| match (start == Some(part), nth) {
+                (true, 0) => Serve::Hang,
+                (true, 1) => racer,
+                _ => Serve::Fast,
+            };
+            let began = Instant::now();
+            let (ok, file, starts, ctx) = race(data.clone(), part, 4, |_| {}, plan).await;
+            assert!(ok && file == *data, "{racer:?}: {starts:?}");
+            assert!(began.elapsed().as_secs_f64() < 3.0, "{racer:?}: {:?}", began.elapsed());
+            assert_eq!(races(&starts, part).len(), 2, "{racer:?}: {starts:?}");
+            assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64, "{racer:?}");
+        }
+    }
+
+    /// A part that no request gets an answer for has at most PART_RACES racers, one after the other, until its first
+    /// runner gives up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_part_that_gets_no_answer_has_a_bounded_count_of_racers() {
+        let part = 64u64 << 10;
+        let data = body(4 * part as usize);
+        let plan = move |start: Option<u64>, _| if start == Some(part) { Serve::Hang } else { Serve::Fast };
+        let short = |ctx: &mut Ctx| {
+            (ctx.tuning.connect_timeout, ctx.tuning.read_timeout, ctx.tuning.max_attempts) = (1.0, 2.0, 1);
+        };
+        let (ok, _, starts, _) = race(data.clone(), part, 4, short, plan).await;
+        assert!(!ok);
+        assert_eq!(races(&starts, part).len(), PART_RACES, "{starts:?}");
+    }
+
     /// Parts that are all as slow as each other start no race, nor does a crawl under a speed limit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_equally_slow_line_or_a_speed_limit_starts_no_race() {
@@ -699,7 +797,8 @@ pub(crate) mod tests {
         assert!(races(&starts, part).is_empty(), "{starts:?}");
     }
 
-    /// Of the runners with no part left, only as many wait as there are parts to race: the others free their worker.
+    /// Of the runners with no part left, two wait for each part to race, one for its racer and one for the racer that
+    /// may take its place: the others free their worker.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn only_as_many_runners_wait_as_there_are_parts_to_race() {
         let mut ctx = crate::fetch::tests::ctx();
@@ -719,7 +818,7 @@ pub(crate) mod tests {
         };
         let check = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(left.load(Ordering::SeqCst), 2, "the runners that are not needed went on waiting");
+            assert_eq!(left.load(Ordering::SeqCst), 1, "the runners that are not needed went on waiting");
             parts.finish(&parts.parts[0]);
         };
         let (a, b, c, ()) =

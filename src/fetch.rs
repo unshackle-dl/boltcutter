@@ -566,6 +566,8 @@ pub struct Watch {
     pub size: AtomicU64,
     /// The bytes written so far.
     pub got: AtomicU64,
+    /// When the first response head came in.
+    pub head: std::sync::OnceLock<Instant>,
 }
 
 /// Moves the complete file at from to its final name: save, or for a racer the segment once it won the claim. A lost
@@ -1025,6 +1027,7 @@ impl Transfer<'_> {
         self.secured = self.kept();
         self.seed(resumed, ans.length);
         if let Some((watch, wake)) = self.finish.and_then(|f| f.watch) {
+            watch.head.get_or_init(Instant::now);
             if self.resume_offset == 0 && head.ranges && !self.item_range {
                 watch.size.store(ans.length, Ordering::Relaxed);
                 if ans.length >= self.ctx.tuning.tail_boost_min_segment_size {
@@ -1346,14 +1349,26 @@ pub fn report(index: usize, fail: &Fail) {
 
 /// The complete length when bytes=0-0 gets a 206 with a numeric Content-Range total and no content
 /// coding. A small body is drained so the connection can go back to the pool.
-pub async fn probe(client: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
+pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
     let mut hdrs = request_headers(ctx, seg);
     set_header(&mut hdrs, "Range", "bytes=0-0".into());
     let stop = Stop::new(&ctx.cancel);
+    let ask = |client| send(client, ctx, seg.index, &seg.url, &hdrs);
+    let mut first = Box::pin(ask(client));
+    // no other request shows how fast this server answers, so a second one waits for the floor of the slow rule
     let resp = tokio::select! {
-        r = send(client, ctx, seg.index, &seg.url, &hdrs) => r.ok()?,
+        r = &mut first => r,
+        () = tokio::time::sleep(Duration::from_secs_f64(ctx.tuning.hedge_min_wait)), if ctx.grants.is_none() => {
+            let mut second = Box::pin(ask(other));
+            tokio::select! {
+                r = &mut first => if r.is_ok() { r } else { second.await },
+                r = &mut second => if r.is_ok() { r } else { first.await },
+                () = stop.wait() => return None,
+            }
+        }
         () = stop.wait() => return None,
-    };
+    }
+    .ok()?;
     let head = Head::read(&resp);
     let partial = head.status.as_u16() == 206;
     let usable = partial && !head.encoded();

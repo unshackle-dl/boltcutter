@@ -467,7 +467,10 @@ const PROTOCOL: u32 = 9;
 async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bool) -> bool {
     let seg = Arc::new(seg);
     if ranged_ok {
-        if let Some(size) = probe(&clients[0], &ctx, &seg).await.filter(|&n| n >= ctx.tuning.range_parallel_min_size) {
+        if let Some(size) = probe(&clients[0], &clients[1 % clients.len()], &ctx, &seg)
+            .await
+            .filter(|&n| n >= ctx.tuning.range_parallel_min_size)
+        {
             match ranged(ctx.clone(), clients.clone(), seg.clone(), size).await {
                 // a cancel leaves the hole-filled file beside its control file, which the next run starts over
                 Ok(done) => {
@@ -843,6 +846,41 @@ mod tests {
         assert!(done.is_ok_and(|ok| ok), "the crawling part held the file: {:?}", starts.lock().unwrap());
         assert!(fs::read(&path).unwrap() == *data, "wrong bytes");
         assert_eq!(ctx.bytes.load(Ordering::Relaxed), size as u64);
+    }
+
+    /// The first request of a single URL, which asks for its size, gets no answer at all: a second one goes out after
+    /// HEDGE_MIN_WAIT on another connection, and the parts follow. A server slow to answer gets no second one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_size_request_with_no_answer_gets_a_second_one() {
+        use parts::tests::{body, origin, Serve};
+        for (hung, late) in [(true, false), (false, true)] {
+            let (size, part) = (4usize << 20, 1u64 << 20);
+            let data = body(size);
+            let (port, starts) = origin(data.clone(), move |start, nth| match start {
+                Some(0) if hung && nth == 0 => Serve::Hang,
+                _ if late => Serve::Late,
+                _ => Serve::Fast,
+            });
+            let mut ctx = fetch::tests::ctx();
+            ctx.segmented = false;
+            (ctx.tuning.range_parallel_min_size, ctx.tuning.range_parallel_min_part_size) = (1, part);
+            ctx.tuning.range_parallel_part_size = part;
+            if hung {
+                ctx.tuning.hedge_min_wait = 1.0;
+            }
+            let dir = scratch("hung-size");
+            let path = dir.join("file");
+            let url = format!("http://127.0.0.1:{port}/file");
+            let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
+            let (clients, began) = (vec![fetch::tests::client(); 4], Instant::now());
+            let done = tokio::time::timeout(Duration::from_secs(8), single(Arc::new(ctx), clients, seg, true)).await;
+            assert!(done.is_ok_and(|ok| ok), "{:?}", starts.lock().unwrap());
+            assert!(fs::read(&path).unwrap() == *data, "wrong bytes");
+            let asked = starts.lock().unwrap().clone();
+            assert_eq!(asked.len(), if hung { 6 } else { 5 }, "{asked:?}");
+            assert!(asked.iter().all(Option::is_some), "a download with no ranges: {asked:?}");
+            assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        }
     }
 
     #[test]
