@@ -4,3 +4,4 @@ dist/
 .base-ast-cache/
 __pycache__/
 verify/
+bench/
