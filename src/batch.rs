@@ -1506,6 +1506,45 @@ mod tests {
         );
     }
 
+    /// Clients of their own for each worker, as the workers have, that share the resolver dns.
+    fn resolving(dns: &crate::dns::Dns, n: usize) -> Vec<Vec<Client>> {
+        let route = || crate::fetch::Route {
+            http: wreq::Client::builder().dns_resolver(dns.clone()).build().unwrap(),
+            level: 0,
+            checked: Arc::default(),
+        };
+        vec![(0..n).map(|_| Client { routes: vec![route()] }).collect()]
+    }
+
+    fn named(n: usize, port: u16, dir: &Path) -> Vec<Segment> {
+        let mut segments = segments(n, port, dir);
+        for s in &mut segments {
+            s.url = s.url.replace("127.0.0.1", "media.example");
+        }
+        segments
+    }
+
+    /// The first lookup of the host is lost: 32 connections wait for one second lookup, not for the 5 s of the system
+    /// resolver, and make two lookups in all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_connections_of_a_batch_share_one_lookup_and_a_lost_one_costs_a_second() {
+        use crate::dns::tests::{fake, loopback};
+        let (dns, looks) = fake(|n| {
+            if n == 0 {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            loopback()
+        });
+        let (port, _) =
+            crate::parts::tests::origin(crate::parts::tests::body(4096), |_, _| crate::parts::tests::Serve::Fast);
+        let dir = crate::tests::scratch("lookup");
+        let began = Instant::now();
+        let ctx = Arc::new(crate::fetch::tests::ctx());
+        assert!(run(ctx, resolving(&dns, 32), vec![0; 64], named(64, port, &dir), 32, false, false).await);
+        assert!(began.elapsed() < Duration::from_millis(1600), "{:?}", began.elapsed());
+        assert_eq!(looks.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn a_racer_joins_a_tail_only_while_one_of_its_runners_runs() {
         let dir = crate::tests::scratch("join");

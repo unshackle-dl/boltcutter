@@ -8,6 +8,7 @@
 mod batch;
 mod cenc;
 mod decrypt;
+mod dns;
 mod fetch;
 mod merge;
 mod parts;
@@ -400,6 +401,7 @@ fn build_route(
     // OpenSSL checks key sizes while it verifies the chain, so an unverified session has no level
     let level = if job.verify { ciphers.map_or(job.level, |c| c.level) } else { 0 };
     let mut b = wreq::Client::builder()
+        .dns_resolver(dns::DNS.clone())
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs_f64(t.connect_timeout))
         .tls_cert_verification(job.verify)

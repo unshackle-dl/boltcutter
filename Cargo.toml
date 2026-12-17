@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 wreq = { version = "=6.0.0-rc.31", features = ["stream", "socks", "cookies"] }
 btls = "=0.5.6"
 # the AES of BoringSSL, which btls links already: in place, with its CTR and CBC state kept between calls

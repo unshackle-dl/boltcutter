@@ -723,7 +723,12 @@ async fn send(
         let mut resp = tokio::time::timeout(limit, rb.send())
             .await
             .map_err(|_| Fail::io("operation timed out"))?
-            .map_err(Fail::send)?;
+            .map_err(|e| {
+                if let Some(host) = e.uri().and_then(|u| u.host()).filter(|_| e.is_connect()) {
+                    crate::dns::DNS.forget(host);
+                }
+                Fail::send(e)
+            })?;
         // the HTTP session keeps the cookies of each redirect hop and of the response, as it keeps those of its own
         let keep = |resp: &wreq::Response| {
             if let Some(history) = resp.extensions().get::<wreq::redirect::History>() {
