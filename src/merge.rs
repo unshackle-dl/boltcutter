@@ -127,12 +127,30 @@ impl Work {
         self.init.is_some() || self.aes.iter().any(Option::is_some)
     }
 
+    fn name(&self, i: usize) -> String {
+        self.paths[i].file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
     /// Segment i as the output takes it; true when its bytes differ from the body the server sent.
     fn process(&self, i: usize, buf: &mut Vec<u8>) -> Result<bool, Stop> {
-        let name = || self.paths[i].file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mut changed = inflate(buf, self.inflate_max).map_err(|()| {
-            Stop::Failed(Fail::io(format!("Segment {} inflates beyond {} bytes", name(), self.inflate_max)))
+            Stop::Failed(Fail::io(format!("Segment {} inflates beyond {} bytes", self.name(i), self.inflate_max)))
         })?;
+        changed |= self.convert(i, buf)?;
+        if let Some((aes, iv)) = self.aes.get(i).and_then(Option::as_ref).filter(|_| self.init.is_none()) {
+            if let Some(note) = aes128(aes, *iv, buf) {
+                emit(
+                    serde_json::json!({"ev": "aes", "index": i, "note": note, "bytes": buf.len(), "file": self.name(i)}),
+                );
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// The steps of process that keep the length of segment i: the PIFF rewrite and CENC decryption.
+    fn convert(&self, i: usize, buf: &mut [u8]) -> Result<bool, Stop> {
+        let mut changed = false;
         if let Some(size) = self.piff {
             changed |= piff_to_cenc(buf, size);
         }
@@ -145,20 +163,54 @@ impl Work {
             })
             .map_err(|stop| match stop {
                 crate::decrypt::Stop::Refused(r) => Stop::Refused(r),
-                _ => Stop::Failed(Fail::io(format!("cannot read segment {}", name()))),
+                _ => Stop::Failed(Fail::io(format!("cannot read segment {}", self.name(i)))),
             })?;
             let mut kids = Vec::new();
             init.decrypt_kids(buf, None, &mut kids).map_err(Stop::Refused)?;
             let kids: Vec<Vec<String>> = kids.iter().map(|traf| traf.iter().map(|kid| hex(kid)).collect()).collect();
             emit(serde_json::json!({"ev": "kids", "index": i, "kids": kids}));
             changed = true;
-        } else if let Some((aes, iv)) = self.aes.get(i).and_then(Option::as_ref) {
-            if let Some(note) = aes128(aes, *iv, buf) {
-                emit(serde_json::json!({"ev": "aes", "index": i, "note": note, "bytes": buf.len(), "file": name()}));
-            }
-            changed = true;
         }
         Ok(changed)
+    }
+
+    /// Whether segment i is AES-128, whose length the output learns only from its decryption.
+    fn unpads(&self, i: usize) -> bool {
+        self.init.is_none() && self.aes.get(i).is_some_and(Option::is_some)
+    }
+
+    /// The segment file at path, open at its start, with the length it gives the output when that is the length of
+    /// the file: not for an AES-128 or a gzip body.
+    fn fixed(&self, i: usize, path: &Path, clear: bool) -> io::Result<(File, Option<u64>)> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if clear {
+            return Ok((file, Some(len)));
+        }
+        if self.unpads(i) {
+            return Ok((file, None));
+        }
+        let mut magic = [0; 3];
+        let n = file.read(&mut magic)?;
+        file.seek(SeekFrom::Start(0))?;
+        Ok((file, (magic[..n] != GZIP).then_some(len)))
+    }
+
+    /// Writes segment i into out, its range of the output: from bytes read into memory before, from its body, or from
+    /// its segment file, open at its start, whose length fixed out.
+    fn copy(&self, i: usize, piece: &Piece, src: Src, out: &mut [u8]) -> Result<(), Stop> {
+        match (src, piece) {
+            (Src::Read(held), _) => out.copy_from_slice(&held.buf),
+            (_, Piece::Held(held, _)) => out.copy_from_slice(&held.buf),
+            (Src::File(mut file), Piece::File(path, clear)) => {
+                file.read_exact(out).map_err(|e| Stop::Failed(Fail::file(e, path)))?;
+                if !clear {
+                    self.convert(i, out)?;
+                }
+            }
+            (Src::Body, Piece::File(..)) => {}
+        }
+        Ok(())
     }
 
     /// Whether segment i goes out as its file holds it: no decryption, no PIFF rewrite and no gzip body. Leaves the
@@ -186,7 +238,7 @@ impl Work {
     }
 
     /// Writes segment i to out, reading and processing a segment file first and removing it after; its bytes.
-    fn append(&self, i: usize, piece: Piece, out: &mut File) -> Result<u64, Stop> {
+    fn append(&self, i: usize, piece: Piece, mut out: &File) -> Result<u64, Stop> {
         let written = |e| Stop::Failed(Fail::file(e, &self.output));
         match piece {
             Piece::Held(held, _) => {
@@ -199,7 +251,7 @@ impl Work {
                 if clear || self.keeps(i, &mut file).map_err(read)? {
                     // io::copy of one file into another copies in the kernel where the system can, and in
                     // blocks of the BufReader elsewhere
-                    let n = io::copy(&mut io::BufReader::with_capacity(1 << 20, file), out).map_err(written)?;
+                    let n = io::copy(&mut io::BufReader::with_capacity(1 << 20, file), &mut out).map_err(written)?;
                     let _ = fs::remove_file(&path);
                     return Ok(n);
                 }
@@ -415,12 +467,12 @@ impl Merger {
             .iter()
             .map(|pair| pair.as_ref().map(|(key, iv)| (Aes::new(&key16(key, "merge key")), key16(iv, "merge IV"))))
             .collect();
+        // read too: a shared map of the output needs it
+        let open = fs::OpenOptions::new().read(true).write(true).clone();
         let opened = if m.length == 0 {
-            File::create(&m.output).and_then(|mut f| f.write_all(&head).map(|()| f))
+            open.clone().create(true).truncate(true).open(&m.output).and_then(|mut f| f.write_all(&head).map(|()| f))
         } else {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&m.output)
+            open.open(&m.output)
                 .and_then(|mut f| f.set_len(m.length).and_then(|()| f.seek(SeekFrom::End(0))).map(|_| f))
         };
         let out = match opened {
@@ -444,7 +496,12 @@ impl Merger {
         let (cursor, waiting) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let writer = {
             let (work, cursor, waiting) = (work.clone(), cursor.clone(), waiting.clone());
-            std::thread::spawn(move || write(&rx, out, length, m.keep, &work, &cursor, &waiting))
+            // the copy threads are blocking threads of the runtime of the job
+            let runtime = tokio::runtime::Handle::try_current().ok();
+            std::thread::spawn(move || {
+                let _rt = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                write(rx, out, length, m.keep, work, &cursor, &waiting);
+            })
         };
         Some(Merger {
             landed: (0..segments.len()).map(|_| AtomicBool::new(false)).collect(),
@@ -512,64 +569,440 @@ impl Merger {
 }
 
 /// The merged event; with sync, after the bytes it names are on disk. Err, with no event, when the sync failed.
-fn checkpoint(out: &File, sync: bool, cursor: usize, length: u64) -> io::Result<()> {
+fn checkpoint(out: &File, sync: bool, cursor: usize, length: u64, work: &Work) -> io::Result<()> {
     if sync {
         out.sync_data()?;
     }
+    #[cfg(test)]
+    tests::MERGED.lock().unwrap_or_else(|p| p.into_inner()).push((work.output.clone(), cursor, length));
+    #[cfg(not(test))]
+    let _ = work;
     emit(serde_json::json!({"ev": "merged", "cursor": cursor, "length": length}));
     Ok(())
 }
 
-/// The writer: appends the segments in index order as they come, until every one is in or the senders are gone.
+/// A wait of the writer for its next message longer than this means it follows the line.
+const IDLE: Duration = Duration::from_millis(1);
+const BEHIND: Duration = Duration::from_secs(1);
+/// Below this mean segment length the map and the job of each segment cost more than the threads give.
+const COPY_MIN: u64 = 1 << 20;
+
+/// Whether a writer that worked for wall with no wait, cpu of it on a core, falls behind the line with segments of
+/// mean bytes. Threads help a writer that copies, not one that waits on a slow disk.
+fn falls_behind(wall: Duration, cpu: Duration, mean: u64) -> bool {
+    #[cfg(test)]
+    if tests::AT_ONCE.load(Ordering::Relaxed) {
+        return true;
+    }
+    wall >= BEHIND && cpu * 2 >= wall && mean >= COPY_MIN
+}
+
+/// A message to the writer: a finished segment, a job of the copy threads back with its piece, or the end of the
+/// segments.
+enum Msg {
+    Piece(usize, Piece),
+    /// Copied into the output (None), or read into memory to learn its length.
+    Done(usize, Piece, Result<Option<Held>, Stop>),
+    Closed,
+}
+
+/// The threads that copy segments into their ranges of the output once the writer falls behind.
+struct Copies {
+    runtime: tokio::runtime::Handle,
+    threads: usize,
+    tx: mpsc::Sender<Msg>,
+    out: Arc<File>,
+    work: Arc<Work>,
+}
+
+impl Copies {
+    /// None when the file system of the output cannot reserve blocks for a map, as on a network share, exFAT, a
+    /// Windows drive in WSL or an ext3 volume: the writer stays alone. length bytes of the output are written.
+    fn start(work: &Arc<Work>, out: &Arc<File>, tx: &mpsc::Sender<Msg>, length: u64) -> Option<Copies> {
+        let reserves = window::reserves(out);
+        #[cfg(test)]
+        let reserves = reserves || tests::ANY_FS.load(Ordering::Relaxed);
+        // the last written byte tries a reservation and a map, which change nothing
+        let at = length.checked_sub(1)?;
+        if !reserves || window::reserve(out, at, 1).is_err() || window::Window::new(out, at, 1).is_err() {
+            return None;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        #[cfg(test)]
+        tests::COPIED.lock().unwrap_or_else(|p| p.into_inner()).push(work.output.clone());
+        Some(Copies {
+            runtime,
+            threads: std::thread::available_parallelism().map_or(4, |n| n.get().min(8)),
+            tx: tx.clone(),
+            out: out.clone(),
+            work: work.clone(),
+        })
+    }
+
+    fn spawn(
+        &self,
+        i: usize,
+        piece: Piece,
+        job: impl FnOnce(&Work, &File, &Piece) -> Result<Option<Held>, Stop> + Send + 'static,
+    ) {
+        let (work, out, tx) = (self.work.clone(), self.out.clone(), self.tx.clone());
+        self.runtime.spawn_blocking(move || {
+            let result = job(&work, &out, &piece);
+            let _ = tx.send(Msg::Done(i, piece, result));
+        });
+    }
+
+    /// Reads segment file i at path into held and processes it, to learn its length.
+    fn read(&self, i: usize, path: PathBuf, held: Held, piece: Piece) {
+        self.spawn(i, piece, move |work, _, _| {
+            let mut held = held;
+            let mut file = File::open(&path).map_err(|e| Stop::Failed(Fail::file(e, &path)))?;
+            file.read_to_end(&mut held.buf).map_err(|e| Stop::Failed(Fail::file(e, &path)))?;
+            work.process(i, &mut held.buf)?;
+            held.settle();
+            Ok(Some(held))
+        });
+    }
+
+    /// Copies segment i into the len bytes at at, whose blocks are reserved.
+    fn copy(&self, i: usize, piece: Piece, src: Src, at: u64, len: u64) {
+        self.spawn(i, piece, move |work, out, piece| {
+            let mut map = window::Window::new(out, at, len).map_err(|e| Stop::Failed(Fail::file(e, &work.output)))?;
+            work.copy(i, piece, src, map.bytes())?;
+            Ok(None)
+        });
+    }
+}
+
+/// Where a copy job takes the bytes of its segment: the body in memory, its segment file, or the bytes that a job
+/// read into memory before.
+enum Src {
+    Body,
+    File(File),
+    Read(Held),
+}
+
+/// What the writer holds: the segments that wait for their place, and the placed ones past the cursor.
+#[derive(Default)]
+struct Queue {
+    ready: BTreeMap<usize, Piece>,
+    /// The segments read into memory to learn their length.
+    read: HashMap<usize, Held>,
+    /// The length of each placed segment past the cursor, and its piece once copied.
+    placed: BTreeMap<usize, (u64, Option<Piece>)>,
+    jobs: usize,
+    closed: bool,
+}
+
+impl Queue {
+    fn take(&mut self, msg: Msg, work: &Work) {
+        match msg {
+            Msg::Piece(i, piece) => {
+                self.ready.insert(i, piece);
+            }
+            Msg::Done(i, piece, result) => {
+                self.jobs -= 1;
+                match result {
+                    Ok(None) => {
+                        if let Some(slot) = self.placed.get_mut(&i) {
+                            slot.1 = Some(piece);
+                        }
+                    }
+                    Ok(Some(bytes)) => {
+                        self.read.insert(i, bytes);
+                        self.ready.insert(i, piece);
+                    }
+                    Err(stop) => {
+                        self.placed.remove(&i);
+                        self.ready.insert(i, piece);
+                        work.fail(i, stop);
+                    }
+                }
+            }
+            Msg::Closed => self.closed = true,
+        }
+    }
+
+    /// Moves the cursor over the copied segments with no gap, and removes their segment files.
+    fn advance(&mut self, done: &mut usize, length: &mut u64) {
+        while let Some(entry) = self.placed.first_entry().filter(|e| *e.key() == *done && e.get().1.is_some()) {
+            let (len, piece) = entry.remove();
+            if let Some(Piece::File(path, _)) = piece {
+                let _ = fs::remove_file(path);
+            }
+            *length += len;
+            *done += 1;
+        }
+    }
+}
+
+/// The writer: places the segments in index order as they come, until every one is in or the senders are gone. It
+/// appends each one itself until it falls behind; then it gives each one its offset, and threads copy it there.
 fn write(
-    rx: &mpsc::Receiver<(usize, Piece)>,
-    mut out: File,
+    rx: mpsc::Receiver<(usize, Piece)>,
+    out: File,
     mut length: u64,
     keep: bool,
-    work: &Work,
+    work: Arc<Work>,
     cursor: &AtomicUsize,
     waiting: &AtomicUsize,
 ) {
     let n = work.paths.len();
-    let mut ready = BTreeMap::new();
-    let (mut next, mut last, mut lost) = (0, Instant::now(), false);
-    while next < n && !work.broken() {
-        match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok((i, piece)) => {
-                ready.insert(i, piece);
+    let (tx, msgs) = mpsc::channel();
+    let forward = tx.clone();
+    // the copy threads answer on the channel of the segments, so the end of the senders comes as a message
+    std::thread::spawn(move || {
+        for (i, piece) in rx {
+            if forward.send(Msg::Piece(i, piece)).is_err() {
+                return;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        while let Some(piece) = ready.remove(&next) {
-            match work.append(next, piece, &mut out) {
-                Ok(bytes) => length += bytes,
-                Err(stop) => {
-                    work.fail(next, stop);
+        let _ = forward.send(Msg::Closed);
+    });
+    let out = Arc::new(out);
+    let mut q = Queue::default();
+    let (mut next, mut done, mut end) = (0, 0, length);
+    let mut copies: Option<Copies> = None;
+    // since when the writer works with no wait: the time, its CPU time, the output length and the segment then
+    let mut streak: Option<(Instant, Duration, u64, usize)> = None;
+    let (mut last, mut lost) = (Instant::now(), false);
+    while done < n && !work.broken() && !(q.closed && q.jobs == 0) {
+        let wait = Instant::now();
+        let msg = msgs.recv_timeout(Duration::from_secs(1));
+        if wait.elapsed() >= IDLE {
+            streak = None;
+        }
+        if let Ok(msg) = msg {
+            q.take(msg, &work);
+        }
+        while !work.broken() {
+            let Some(piece) = q.ready.remove(&next) else { break };
+            let Some(c) = &copies else {
+                let (since, spent, from, first) =
+                    *streak.get_or_insert_with(|| (Instant::now(), window::cpu(), length, next));
+                match work.append(next, piece, &out) {
+                    Ok(bytes) => length += bytes,
+                    Err(stop) => {
+                        work.fail(next, stop);
+                        break;
+                    }
+                }
+                next += 1;
+                (done, end) = (next, length);
+                let wall = since.elapsed();
+                let mean = (length - from) / (next - first) as u64;
+                if falls_behind(wall, window::cpu().saturating_sub(spent), mean) {
+                    copies = Copies::start(&work, &out, &tx, length);
+                    streak = None;
+                } else if wall >= BEHIND {
+                    streak = None;
+                }
+                continue;
+            };
+            if q.jobs >= c.threads {
+                q.ready.insert(next, piece);
+                break;
+            }
+            let sized = match (&piece, q.read.remove(&next)) {
+                (_, Some(held)) => Ok((held.buf.len() as u64, Some(Src::Read(held)))),
+                (Piece::Held(held, _), None) => Ok((held.buf.len() as u64, Some(Src::Body))),
+                (Piece::File(path, clear), None) => match work.fixed(next, path, *clear) {
+                    Ok((file, len)) => Ok((len.unwrap_or(0), len.map(|_| Src::File(file)))),
+                    Err(e) => Err(Fail::file(e, path)),
+                },
+            };
+            let (len, src) = match sized {
+                Ok((len, Some(src))) => (len, src),
+                Ok((_, None)) => {
+                    // the segment at the cursor goes past the budget, as one that the writer alone reads does
+                    if let Piece::File(path, _) = &piece {
+                        c.read(next, path.clone(), Held { buf: Vec::new(), size: 0 }, piece);
+                        q.jobs += 1;
+                    }
                     break;
                 }
+                Err(fail) => {
+                    q.ready.insert(next, piece);
+                    work.fail(next, Stop::Failed(fail));
+                    break;
+                }
+            };
+            if len == 0 {
+                q.placed.insert(next, (0, Some(piece)));
+            } else if let Err(e) = window::reserve(&out, end, len) {
+                // a full disk fails here, where a copy into an unreserved map would be a SIGBUS
+                q.ready.insert(next, piece);
+                work.fail(next, Stop::Failed(Fail::file(e, &work.output)));
+                break;
+            } else {
+                c.copy(next, piece, src, end, len);
+                q.jobs += 1;
+                q.placed.insert(next, (len, None));
             }
+            end += len;
             next += 1;
-            cursor.store(next, Ordering::SeqCst);
         }
-        waiting.store(ready.len(), Ordering::Relaxed);
+        q.advance(&mut done, &mut length);
+        if let Some(c) = copies.as_ref().filter(|_| !work.broken()) {
+            // AES-128 segment files learn their length from their decryption, so they decrypt ahead of the cursor
+            // while their bodies fit in the budget
+            let free = c.threads.saturating_sub(q.jobs + q.read.len());
+            let ahead: Vec<(usize, PathBuf)> = (q.ready.range(next + 1..))
+                .filter_map(|(&i, piece)| match piece {
+                    Piece::File(path, false) if work.unpads(i) && !q.read.contains_key(&i) => Some((i, path.clone())),
+                    _ => None,
+                })
+                .take(free)
+                .collect();
+            for (i, path) in ahead {
+                let Some(held) = Held::new(crate::fetch::file_len(&path)) else { break };
+                if let Some(piece) = q.ready.remove(&i) {
+                    c.read(i, path, held, piece);
+                    q.jobs += 1;
+                }
+            }
+        }
+        cursor.store(next, Ordering::SeqCst);
+        waiting.store(q.ready.len(), Ordering::Relaxed);
         if keep && last.elapsed() >= CHECKPOINT {
             // a failed sync may not fail again on the next try, so no later checkpoint can vouch for these bytes
-            if let Err(e) = checkpoint(&out, true, next, length) {
+            if let Err(e) = checkpoint(&out, true, done, length, &work) {
                 lost = true;
-                work.fail(next, Stop::Failed(Fail::file(e, &work.output)));
+                work.fail(done, Stop::Failed(Fail::file(e, &work.output)));
             }
             last = Instant::now();
         }
     }
-    let unfinished = next < n;
-    if unfinished && keep && work.stop.load(Ordering::SeqCst) != REFUSED {
-        // after a failure the batch still ends: the segments on their way come until the senders are gone
-        ready.extend(rx.iter());
-        work.spill(ready);
+    let unfinished = done < n;
+    let spill = unfinished && keep && work.stop.load(Ordering::SeqCst) != REFUSED;
+    // a copy on its way writes into the output, and after a failure the batch still ends: the segments on their way
+    // come until the senders are gone
+    while q.jobs > 0 || (spill && !q.closed) {
+        match msgs.recv() {
+            Ok(msg) => q.take(msg, &work),
+            Err(_) => break,
+        }
+    }
+    q.advance(&mut done, &mut length);
+    let unfinished = done < n;
+    if spill {
+        let copied = std::mem::take(&mut q.placed).into_iter().filter_map(|(i, (_, piece))| Some(i).zip(piece));
+        q.ready.extend(copied);
+        work.spill(q.ready);
+    }
+    drop(copies);
+    if unfinished {
+        // bytes past the cursor, placed or cut short by a failed write, are no part of the output; no map is left
+        let _ = out.set_len(length);
     }
     if !lost {
-        let _ = checkpoint(&out, keep && unfinished, next, length);
+        let _ = checkpoint(&out, keep && unfinished, done, length, &work);
+    }
+}
+
+/// The maps of segment ranges: shared writable maps of an output whose blocks are reserved first.
+#[cfg(target_os = "linux")]
+mod window {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    pub(crate) use crate::parts::map::reserves;
+
+    pub struct Window {
+        ptr: *mut u8,
+        len: usize,
+        skip: usize,
+    }
+
+    // a copy thread owns its window, a range no other window has
+    unsafe impl Send for Window {}
+
+    impl Window {
+        /// A map of the len bytes of file at at, which must be reserved.
+        pub fn new(file: &File, at: u64, len: u64) -> io::Result<Window> {
+            // SAFETY: sysconf reads no memory
+            let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+            let skip = at % page;
+            let (Ok(size), Ok(start)) = (usize::try_from(len + skip), libc::off_t::try_from(at - skip)) else {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            };
+            let prot = libc::PROT_READ | libc::PROT_WRITE;
+            // SAFETY: a new shared map of an open file, which Drop unmaps
+            let ptr =
+                unsafe { libc::mmap(std::ptr::null_mut(), size, prot, libc::MAP_SHARED, file.as_raw_fd(), start) };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Window { ptr: ptr.cast(), len: size, skip: skip as usize })
+        }
+
+        pub fn bytes(&mut self) -> &mut [u8] {
+            // SAFETY: the map is len bytes and lives as long as the borrow
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.add(self.skip), self.len - self.skip) }
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            // SAFETY: the map that new made, unmapped once
+            unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        }
+    }
+
+    /// Allocates the blocks of len bytes at at, and the file grows to hold them.
+    pub fn reserve(file: &File, at: u64, len: u64) -> io::Result<()> {
+        let (Ok(at), Ok(len)) = (libc::off_t::try_from(at), libc::off_t::try_from(len)) else {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        };
+        // SAFETY: an open file descriptor; fallocate reads no memory
+        if unsafe { libc::fallocate(file.as_raw_fd(), 0, at, len) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The CPU time of this thread.
+    pub fn cpu() -> Duration {
+        // SAFETY: a zeroed timespec that the call fills
+        let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid clock and timespec
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        #[allow(clippy::useless_conversion)]
+        Duration::new(u64::try_from(t.tv_sec).unwrap_or(0), u32::try_from(t.tv_nsec).unwrap_or(0))
+    }
+}
+
+/// Only Linux has the maps here, so elsewhere the writer stays alone.
+#[cfg(not(target_os = "linux"))]
+mod window {
+    use std::fs::File;
+    use std::io;
+    use std::time::Duration;
+
+    pub struct Window(std::convert::Infallible);
+
+    impl Window {
+        pub fn new(_: &File, _: u64, _: u64) -> io::Result<Window> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub fn bytes(&mut self) -> &mut [u8] {
+            match self.0 {}
+        }
+    }
+
+    pub fn reserves(_: &File) -> bool {
+        false
+    }
+
+    pub fn reserve(_: &File, _: u64, _: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn cpu() -> Duration {
+        Duration::ZERO
     }
 }
 

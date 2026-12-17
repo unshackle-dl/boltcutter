@@ -139,7 +139,7 @@ impl Drop for At<'_> {
 }
 
 #[cfg(target_os = "linux")]
-mod map {
+pub(crate) mod map {
     use std::io;
     use std::os::fd::AsRawFd;
 
@@ -182,7 +182,7 @@ mod map {
     /// Whether fallocate reserves the blocks, so a write into the map cannot fail for space: ext4 and XFS. A
     /// copy-on-write file system (btrfs, ZFS) allocates at write time, where a full disk would be a SIGBUS. tmpfs
     /// reserves too, but zeroing every page first makes the map slower there than the gated write.
-    fn reserves(file: &std::fs::File) -> bool {
+    pub(crate) fn reserves(file: &std::fs::File) -> bool {
         const EXT4: i64 = 0xEF53;
         const XFS: i64 = 0x5846_5342;
         // SAFETY: an open file descriptor and a zeroed statfs that the call fills

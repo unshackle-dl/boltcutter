@@ -5,6 +5,47 @@ use crate::tests::scratch;
 /// The budget is one per process, so the tests that set it run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// The writer gives its segments to copy threads after its first append, on a file system that reserves blocks.
+pub static AT_ONCE: AtomicBool = AtomicBool::new(false);
+/// Any file system reserves blocks.
+pub static ANY_FS: AtomicBool = AtomicBool::new(false);
+/// The outputs whose writer started copy threads, and the merged events of each output.
+pub static COPIED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+pub static MERGED: Mutex<Vec<(PathBuf, usize, u64)>> = Mutex::new(Vec::new());
+
+/// Sets a flag for one test.
+struct Set(&'static AtomicBool);
+
+impl Set {
+    fn on(flag: &'static AtomicBool) -> Set {
+        flag.store(true, Ordering::SeqCst);
+        Set(flag)
+    }
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Whether the budget holds no body, once the bodies of a batch test that runs beside this one are gone.
+fn settled() -> bool {
+    let end = Instant::now() + Duration::from_secs(20);
+    while HELD.load(Ordering::SeqCst) != 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    HELD.load(Ordering::SeqCst) == 0
+}
+
+fn copied(out: &Path) -> bool {
+    COPIED.lock().unwrap().iter().any(|p| p == out)
+}
+
+fn last_merged(out: &Path) -> Option<(usize, u64)> {
+    MERGED.lock().unwrap().iter().rev().find(|m| m.0 == out).map(|m| (m.1, m.2))
+}
+
 fn hex(s: &str) -> Vec<u8> {
     unhex(s).unwrap()
 }
@@ -59,7 +100,7 @@ fn segments_go_out_in_index_order_from_memory_and_from_their_files() {
     assert!(merger.finish());
     assert_eq!(fs::read(dir.join("out.mp4")).unwrap(), b"\x11\x11aabbccdd");
     assert!(!segments[0].path.exists() && !segments[3].path.exists());
-    assert_eq!(HELD.load(Ordering::Relaxed), 0);
+    assert!(settled());
 }
 
 #[test]
@@ -134,6 +175,7 @@ fn a_failed_segment_leaves_each_later_finished_segment_in_its_file() {
 #[test]
 fn the_budget_holds_what_fits_and_frees_it_on_drop() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(settled());
     BUDGET.store(100, Ordering::Relaxed);
     let a = Held::new(60).unwrap();
     assert!(Held::new(41).is_none());
@@ -141,7 +183,7 @@ fn the_budget_holds_what_fits_and_frees_it_on_drop() {
     drop(a);
     assert!(Held::new(60).is_some());
     drop(b);
-    assert_eq!(HELD.load(Ordering::Relaxed), 0);
+    assert!(settled());
 }
 
 #[test]
@@ -255,4 +297,299 @@ fn only_one_whole_gzip_member_inflates() {
         assert_eq!(b, body);
     }
     assert_eq!(inflate(&mut gz(&[0; 101]), 100), Err(()));
+}
+
+const AES_KEY: &str = "000102030405060708090a0b0c0d0e0f";
+const AES_IV: &str = "101112131415161718191a1b1c1d1e1f";
+const AES_PLAIN: &str = "7365676d656e74207061796c6f6164206f6620666f7274792062797465732c207061646465642121";
+const AES_CIPHER: &str =
+    "29021959dc4188e3c148624a97bd1f725573720efbc7de4be57cf2ee14e1b734a38edd5b4e1dc016c4ba32b1da98ffbc";
+
+/// Bytes that look random and do not start with the gzip magic.
+fn noise(seed: usize, len: usize) -> Vec<u8> {
+    let mut x = seed as u64 * 2_654_435_761 + 1;
+    (0..len)
+        .map(|_| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as u8 | 0x80
+        })
+        .collect()
+}
+
+/// How segment i reaches the merge: from memory, from its file, or from a file that an earlier run decrypted.
+#[derive(Clone, Copy)]
+enum Way {
+    Held,
+    File,
+    Clear,
+}
+
+/// Runs a merge of bodies, handed over in a shuffled order, and gives the output, whether copy threads ran and
+/// whether it finished.
+fn run_merge(dir: &Path, m: Merge, bodies: &[(Vec<u8>, Way)], copies: bool) -> (Vec<u8>, bool, bool) {
+    let rt = runtime();
+    let _rt = rt.enter();
+    let _at_once = copies.then(|| Set::on(&AT_ONCE));
+    let segments: Vec<Segment> = (0..bodies.len()).map(|i| seg(dir, i)).collect();
+    let out = m.output.clone();
+    let merger = Merger::start(m, &segments).unwrap();
+    let mut order: Vec<usize> = (0..bodies.len()).collect();
+    // the first segment goes alone, so the writer appends it before the others come
+    let mut x = bodies.len();
+    for i in (2..order.len()).rev() {
+        x = (x * 7 + 3) % 1013;
+        order.swap(i, 1 + x % i);
+    }
+    for (n, &i) in order.iter().enumerate() {
+        let (body, way) = &bodies[i];
+        match way {
+            Way::Held => merger.deliver(i, held(body)),
+            Way::File => {
+                fs::write(&segments[i].path, body).unwrap();
+                merger.landed(i, segments[i].path.clone(), false);
+            }
+            Way::Clear => {
+                let clear = clear_path(&segments[i].path);
+                fs::write(&clear, body).unwrap();
+                merger.landed(i, clear, true);
+            }
+        }
+        if n == 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let ok = merger.finish();
+    for s in &segments {
+        assert!(!s.path.exists() || !ok, "{} stays", s.path.display());
+    }
+    (fs::read(&out).unwrap(), copied(&out), ok)
+}
+
+/// Whether the scratch folder is on a file system whose blocks a map can reserve; the copy threads need one.
+fn maps(dir: &Path) -> bool {
+    let reserves = File::open(dir).is_ok_and(|dir| window::reserves(&dir));
+    if !reserves {
+        eprintln!("skipped: {} cannot reserve blocks", dir.display());
+    }
+    reserves
+}
+
+#[test]
+fn a_writer_that_follows_its_line_or_waits_on_its_disk_stays_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let s = Duration::from_millis;
+    let mib = 1 << 20;
+    assert!(falls_behind(s(1500), s(1400), 4 * mib));
+    assert!(!falls_behind(s(1500), s(200), 4 * mib), "a writer that waits on its disk");
+    assert!(!falls_behind(s(500), s(500), 4 * mib), "a short burst");
+    assert!(!falls_behind(s(1500), s(1400), mib / 4), "small segments");
+    let rt = runtime();
+    let _rt = rt.enter();
+    let dir = scratch("merge-follows");
+    let segments: Vec<Segment> = (0..6).map(|i| seg(&dir, i)).collect();
+    let merger = Merger::start(merge(&dir), &segments).unwrap();
+    for i in 0..6 {
+        merger.deliver(i, held(&noise(i, 1 << 16)));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(merger.finish());
+    assert!(!copied(&dir.join("out.mp4")));
+}
+
+#[test]
+fn copy_threads_give_the_bytes_of_the_writer_alone_for_each_kind_of_segment() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = scratch("merge-copies");
+    if !maps(&dir) {
+        return;
+    }
+    let ways = [Way::Held, Way::File, Way::Clear];
+    let piff = hex("000000606d6f6f66000000106d66686400000000000000000000004874726166000000107466686400020000000000010000003075756964a2394f525a9b4f14a2446c427c648df40000000000000002000102030405060708090a0b0c0d0e0f000000186d64617400000000000000000000000000000000");
+    // clear, gzip, PIFF and AES-128 bodies, some empty, from memory and from files
+    let mut bodies = Vec::new();
+    let mut aes = Vec::new();
+    for i in 0..36 {
+        let way = ways[i % 3];
+        let (body, pair) = match (i / 3) % 6 {
+            0 => (noise(i, 1000 + i * 9000), None),
+            1 => (gz(&noise(i, 70_000)), None),
+            2 => (piff.clone(), None),
+            3 => (hex(AES_CIPHER), Some((AES_KEY.to_owned(), AES_IV.to_owned()))),
+            4 => (Vec::new(), None),
+            _ => (hex(AES_CIPHER)[..32].to_vec(), Some((AES_KEY.to_owned(), AES_IV.to_owned()))),
+        };
+        // a file that an earlier run decrypted is plain already
+        let body = match (way, &pair) {
+            (Way::Clear, Some(_)) => hex(AES_PLAIN),
+            _ => body,
+        };
+        bodies.push((body, way));
+        aes.push(pair);
+    }
+    let mut outputs = Vec::new();
+    for copies in [false, true] {
+        let mut m = merge(&dir);
+        m.init = Some("1111".to_owned());
+        m.piff = Some(8);
+        m.aes.clone_from(&aes);
+        m.memory = 1 << 30;
+        let (out, used, ok) = run_merge(&dir, m, &bodies, copies);
+        assert!(ok);
+        assert_eq!(used, copies);
+        outputs.push(out);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert!(outputs[0].starts_with(b"\x11\x11") && outputs[0].len() > 36 * 20_000);
+}
+
+#[test]
+fn copy_threads_decrypt_cenc_segments_as_the_writer_alone_does() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = scratch("merge-copies-cenc");
+    if !maps(&dir) {
+        return;
+    }
+    let (file, _, keys) = whole_file();
+    let first = file.windows(4).position(|w| w == b"moof").unwrap() - 4;
+    let mut cuts = vec![first];
+    let mut at = first;
+    while at < file.len() {
+        at += u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        if at < file.len() && &file[at + 4..at + 8] == b"moof" {
+            cuts.push(at);
+        }
+    }
+    cuts.push(file.len());
+    let ways = [Way::File, Way::Held, Way::File];
+    let bodies: Vec<(Vec<u8>, Way)> =
+        cuts.windows(2).enumerate().map(|(i, w)| (file[w[0]..w[1]].to_vec(), ways[i % 3])).collect();
+    let mut outputs = Vec::new();
+    for copies in [false, true] {
+        let mut m = merge(&dir);
+        m.init = Some(crate::cenc::hex(&file[..first]));
+        m.keys = keys.by_kid.iter().map(|(kid, key)| (crate::cenc::hex(kid), crate::cenc::hex(key))).collect();
+        let (out, used, ok) = run_merge(&dir, m, &bodies, copies);
+        assert!(ok && used == copies);
+        outputs.push(out);
+    }
+    let mut whole = file.clone();
+    let mut head = whole[..first].to_vec();
+    Init::new(&mut head, &keys).unwrap().decrypt(&mut whole[first..], Some(first as u64)).unwrap();
+    whole[..first].copy_from_slice(&head);
+    assert_eq!(outputs[0], whole);
+    assert_eq!(outputs[1], whole);
+}
+
+#[test]
+fn a_failed_copy_holds_the_cursor_and_leaves_each_copied_segment_past_it_for_the_next_run() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = scratch("merge-copy-fail");
+    // a folder opens and has a length, and its read fails
+    let broken = dir.join("broken.clear");
+    fs::create_dir(&broken).unwrap();
+    if !maps(&dir) || fs::metadata(&broken).unwrap().len() == 0 {
+        return;
+    }
+    let (plain, cipher) = (hex(AES_PLAIN), hex(AES_CIPHER));
+    let pair = Some((AES_KEY.to_owned(), AES_IV.to_owned()));
+    for keep in [true, false] {
+        let rt = runtime();
+        let _rt = rt.enter();
+        let _at_once = Set::on(&AT_ONCE);
+        let segments: Vec<Segment> = (0..4).map(|i| seg(&dir, i)).collect();
+        let out = dir.join("out.mp4");
+        let mut m = merge(&dir);
+        m.init = Some("1111".to_owned());
+        m.aes = vec![pair.clone(); 4];
+        m.keep = keep;
+        let merger = Merger::start(m, &segments).unwrap();
+        merger.deliver(0, held(&cipher));
+        while merger.cursor.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        merger.deliver(2, held(&cipher));
+        fs::write(&segments[3].path, &cipher).unwrap();
+        merger.landed(3, segments[3].path.clone(), false);
+        std::thread::sleep(Duration::from_millis(50));
+        merger.landed(1, broken.clone(), true);
+        assert!(!merger.finish());
+        assert!(copied(&out));
+        let length = 2 + plain.len() as u64;
+        assert_eq!(last_merged(&out), Some((1, length)));
+        assert_eq!(fs::metadata(&out).unwrap().len(), length, "the output ends at the cursor");
+        let kept = clear_path(&segments[2].path);
+        assert_eq!(fs::read(&kept).ok(), keep.then(|| plain.clone()), "a body copied past the cursor");
+        assert_eq!(fs::read(&segments[3].path).unwrap(), cipher, "a segment file copied past the cursor");
+        if !keep {
+            let _ = fs::remove_file(&segments[3].path);
+            continue;
+        }
+        fs::write(&segments[1].path, &cipher).unwrap();
+        let rest: Vec<Segment> = (0..3).map(|i| Segment { index: i, ..seg(&dir, i + 1) }).collect();
+        let mut m = merge(&dir);
+        m.length = length;
+        m.aes = vec![pair.clone(); 3];
+        let merger = Merger::start(m, &rest).unwrap();
+        merger.landed(0, rest[0].path.clone(), false);
+        merger.landed(1, clear_path(&rest[1].path), true);
+        merger.landed(2, rest[2].path.clone(), false);
+        assert!(merger.finish());
+        assert_eq!(fs::read(&out).unwrap(), [&b"\x11\x11"[..], &plain, &plain, &plain, &plain].concat());
+    }
+}
+
+/// The merge of a full disk: the parent runs it in a small tmpfs of its own, which only a user namespace can mount.
+#[test]
+fn a_full_disk_fails_the_merge_with_the_error_of_a_write_and_no_sigbus() {
+    if let Ok(full) = std::env::var("BOLTCUTTER_FULL_DIR") {
+        return full_disk(Path::new(&full));
+    }
+    let dir = scratch("merge-full");
+    let free = std::process::Command::new("unshare").args(["-rm", "true"]).status();
+    if !free.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no user namespace to mount a small file system");
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let name = "merge::tests::a_full_disk_fails_the_merge_with_the_error_of_a_write_and_no_sigbus";
+    let child = std::process::Command::new("unshare")
+        .args(["-rm", "sh", "-c", r#"mount -t tmpfs -o size=1m none "$0" && exec "$@""#])
+        .arg(&*dir)
+        .arg(exe)
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env("BOLTCUTTER_FULL_DIR", &*dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{:?}\n{stdout}\n{}", child.status, String::from_utf8_lossy(&child.stderr));
+    assert_eq!(stdout.matches(r#""kind":"disk""#).count(), 2, "{stdout}");
+}
+
+fn full_disk(dir: &Path) {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for copies in [false, true] {
+        let rt = runtime();
+        let _rt = rt.enter();
+        let _flags = copies.then(|| (Set::on(&AT_ONCE), Set::on(&ANY_FS)));
+        let segments: Vec<Segment> = (0..8).map(|i| seg(dir, i)).collect();
+        let out = dir.join("out.mp4");
+        let mut m = merge(dir);
+        m.memory = 1 << 30;
+        let merger = Merger::start(m, &segments).unwrap();
+        merger.deliver(0, held(&noise(0, 100_000)));
+        while merger.cursor.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for i in 1..8 {
+            merger.deliver(i, held(&noise(i, 256 << 10)));
+        }
+        assert!(!merger.finish());
+        assert_eq!(copied(&out), copies);
+        let (_, length) = last_merged(&out).unwrap();
+        assert_eq!(fs::metadata(&out).unwrap().len(), length);
+        fs::remove_file(&out).unwrap();
+        for s in &segments {
+            let _ = fs::remove_file(&s.path);
+        }
+    }
 }
