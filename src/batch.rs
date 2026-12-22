@@ -839,7 +839,7 @@ impl Coordinator {
             if self.pending >= self.limit() {
                 return;
             }
-            if let Some(part) = tail.parts.slowest(&s.ctx).filter(|_| tail.join()) {
+            if let Some(part) = tail.parts.slowest(&s.ctx, || tail.join()) {
                 self.queue(Work::PartRace(*i, part, tail.clone()));
             }
         }
@@ -1571,6 +1571,26 @@ mod tests {
             assert!(done.is_ok_and(|ok| ok), "{racer:?} held the segment: {:?}", starts.lock().unwrap());
             assert!(fs::read(dir.join("0.mp4")).unwrap() == *data, "{racer:?}: wrong bytes");
         }
+    }
+
+    /// The first runner of a tail part gives up while its racer streams: the racer completes the part and the segment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tail_part_whose_first_runner_gives_up_is_completed_by_its_racer() {
+        use crate::parts::tests::{body, handoff, origin, Serve};
+        let (size, part) = (4usize << 20, 1u64 << 20);
+        let data = body(size);
+        let plan = handoff(2 * part, 3 * part, part - (64 << 10));
+        let (port, starts) =
+            origin(data.clone(), move |start, nth| if start.is_none() { Serve::Crawl(0) } else { plan(start, nth) });
+        let mut ctx = crate::fetch::tests::ctx();
+        (ctx.tuning.tail_boost_min_segment_size, ctx.tuning.tail_boost_part_size) = (part, part);
+        ctx.tuning.max_attempts = 1;
+        let dir = crate::tests::scratch("left-tail");
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        let batch = run(Arc::new(ctx), clients, vec![0], segments(1, port, &dir), 4, false, false);
+        let done = tokio::time::timeout(Duration::from_secs(8), batch).await;
+        assert!(done.is_ok_and(|ok| ok), "the segment went back to one request: {:?}", starts.lock().unwrap());
+        assert!(fs::read(dir.join("0.mp4")).unwrap() == *data, "wrong bytes");
     }
 
     /// While the only other segment is still running, so none is finished, the first request of a segment gets no

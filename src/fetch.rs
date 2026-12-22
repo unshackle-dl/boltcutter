@@ -1019,7 +1019,7 @@ impl Transfer<'_> {
         }
         let total = head.content_range.as_deref().and_then(parse_content_range).and_then(|(_, _, total)| total);
         if self.piece.is_some_and(|p| !p.same(head.etag.as_deref(), total)) {
-            return Err(Fail::io("the race of a part got another version of the file"));
+            return Err(Fail::io("a part got another version of the file"));
         }
         let resumed = ans.verdict == Verdict::Append;
         if self.part.is_none() && !resumed {
