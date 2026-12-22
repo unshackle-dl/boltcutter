@@ -9,7 +9,7 @@ const KID2: Kid = [2; 16];
 const KEY1: Key = [0x11; 16];
 const KEY2: Key = [0x22; 16];
 
-fn bx(kind: &[u8], body: &[u8]) -> Vec<u8> {
+pub(crate) fn bx(kind: &[u8], body: &[u8]) -> Vec<u8> {
     [&((8 + body.len()) as u32).to_be_bytes()[..], kind, body].concat()
 }
 
@@ -735,4 +735,20 @@ pub(crate) fn whole_file() -> (Vec<u8>, Vec<u8>, Keys) {
         file.extend(fragment(&[t], file.len() as u64));
     }
     (file, clear_samples, keys())
+}
+
+/// The start of each moof of a whole file, then its length: where its init and its segments end.
+pub(crate) fn cuts(file: &[u8]) -> Vec<usize> {
+    let boxes = children(file, 0, file.len()).unwrap();
+    boxes.iter().filter(|b| b.is(b"moof")).map(|b| b.start).chain([file.len()]).collect()
+}
+
+/// The bytes of a whole file decrypted at once, the expected output of a merge or a decrypt of it.
+pub(crate) fn decrypted(file: &[u8], keys: &Keys) -> Vec<u8> {
+    let first = cuts(file)[0];
+    let mut whole = file.to_vec();
+    let mut head = whole[..first].to_vec();
+    Init::new(&mut head, keys).unwrap().decrypt(&mut whole[first..], Some(first as u64)).unwrap();
+    whole[..first].copy_from_slice(&head);
+    whole
 }

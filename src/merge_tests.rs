@@ -1,5 +1,5 @@
 use super::*;
-use crate::cenc::tests::whole_file;
+use crate::cenc::tests::{bx, cuts, decrypted, whole_file};
 use crate::tests::scratch;
 
 /// The budget is one per process, so the tests that set it run one at a time.
@@ -189,20 +189,8 @@ fn the_budget_holds_what_fits_and_frees_it_on_drop() {
 #[test]
 fn segments_of_a_whole_file_decrypt_one_by_one_into_the_bytes_of_the_whole_file_decrypt() {
     let (file, _, keys) = whole_file();
-    let mut head_end = 0;
-    let mut at = 0;
-    let mut cuts = Vec::new();
-    while at < file.len() {
-        let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
-        if &file[at + 4..at + 8] == b"moof" {
-            if head_end == 0 {
-                head_end = at;
-            }
-            cuts.push(at);
-        }
-        at += size;
-    }
-    cuts.push(file.len());
+    let cuts = cuts(&file);
+    let head_end = cuts[0];
     let mut head = file[..head_end].to_vec();
     let init = Init::new(&mut head, &keys).unwrap();
     let work = Work {
@@ -220,12 +208,7 @@ fn segments_of_a_whole_file_decrypt_one_by_one_into_the_bytes_of_the_whole_file_
         assert!(work.process(i, &mut buf).is_ok());
         merged.extend(buf);
     }
-    let mut whole = file.clone();
-    let mut whole_head = whole[..head_end].to_vec();
-    let init = Init::new(&mut whole_head, &keys).unwrap();
-    init.decrypt(&mut whole[head_end..], Some(head_end as u64)).unwrap();
-    whole[..head_end].copy_from_slice(&whole_head);
-    assert_eq!(merged, whole);
+    assert_eq!(merged, decrypted(&file, &keys));
 }
 
 #[test]
@@ -450,16 +433,8 @@ fn copy_threads_decrypt_cenc_segments_as_the_writer_alone_does() {
         return;
     }
     let (file, _, keys) = whole_file();
-    let first = file.windows(4).position(|w| w == b"moof").unwrap() - 4;
-    let mut cuts = vec![first];
-    let mut at = first;
-    while at < file.len() {
-        at += u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
-        if at < file.len() && &file[at + 4..at + 8] == b"moof" {
-            cuts.push(at);
-        }
-    }
-    cuts.push(file.len());
+    let cuts = cuts(&file);
+    let first = cuts[0];
     let ways = [Way::File, Way::Held, Way::File];
     let bodies: Vec<(Vec<u8>, Way)> =
         cuts.windows(2).enumerate().map(|(i, w)| (file[w[0]..w[1]].to_vec(), ways[i % 3])).collect();
@@ -472,12 +447,61 @@ fn copy_threads_decrypt_cenc_segments_as_the_writer_alone_does() {
         assert!(ok && used == copies);
         outputs.push(out);
     }
-    let mut whole = file.clone();
-    let mut head = whole[..first].to_vec();
-    Init::new(&mut head, &keys).unwrap().decrypt(&mut whole[first..], Some(first as u64)).unwrap();
-    whole[..first].copy_from_slice(&head);
+    let whole = decrypted(&file, &keys);
     assert_eq!(outputs[0], whole);
     assert_eq!(outputs[1], whole);
+}
+
+#[test]
+fn fewer_than_8_bytes_after_the_last_box_of_a_segment_join_that_box_and_the_merge_keeps_them() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = scratch("merge-padding");
+    let (file, _, keys) = whole_file();
+    let cuts = cuts(&file);
+    let first = cuts[0];
+    let pad = [0xab, 0, 7];
+    let ways = [Way::Held, Way::File];
+    let bodies: Vec<(Vec<u8>, Way)> =
+        cuts.windows(2).enumerate().map(|(i, w)| ([&file[w[0]..w[1]], &pad].concat(), ways[i % 2])).collect();
+    let mut m = merge(&dir);
+    m.init = Some(crate::cenc::hex(&file[..first]));
+    m.keys = keys.by_kid.iter().map(|(kid, key)| (crate::cenc::hex(kid), crate::cenc::hex(key))).collect();
+    let (out, _, ok) = run_merge(&dir, m, &bodies, false);
+    assert!(ok);
+    let whole = decrypted(&file, &keys);
+    let mut want = whole[..first].to_vec();
+    for w in cuts.windows(2) {
+        let mut segment = [&whole[w[0]..w[1]], &pad].concat();
+        let mdat = u32::from_be_bytes(segment[..4].try_into().unwrap()) as usize;
+        let grown = u32::from_be_bytes(segment[mdat..mdat + 4].try_into().unwrap()) + 3;
+        segment[mdat..mdat + 4].copy_from_slice(&grown.to_be_bytes());
+        want.extend(segment);
+    }
+    assert_eq!(out, want);
+    assert_eq!(crate::cenc::children(&out, 0, out.len()).unwrap().last().unwrap().end, out.len());
+}
+
+#[test]
+fn padding_joins_only_a_last_mdat_free_or_skip_box() {
+    let wide = [&1u32.to_be_bytes()[..], b"mdat", &20u64.to_be_bytes(), &[0; 4]].concat();
+    for (body, size) in [
+        ([bx(b"moof", &[0; 8]), bx(b"mdat", &[0; 4]), vec![9; 3]].concat(), Some((16, 15u32.to_be_bytes().to_vec()))),
+        ([bx(b"free", &[]), vec![9; 7]].concat(), Some((0, 15u32.to_be_bytes().to_vec()))),
+        ([wide, vec![9; 2]].concat(), Some((8, 22u64.to_be_bytes().to_vec()))),
+        (bx(b"mdat", &[0; 4]), Some((0, 12u32.to_be_bytes().to_vec()))),
+        ([bx(b"mdat", &[0; 4]), bx(b"emsg", &[0; 4]), vec![9; 3]].concat(), None),
+    ] {
+        let mut buf = body.clone();
+        match size {
+            Some((at, size)) => {
+                absorb_padding(&mut buf).unwrap();
+                let mut want = body;
+                want[at..at + size.len()].copy_from_slice(&size);
+                assert_eq!(buf, want);
+            }
+            None => assert_eq!(absorb_padding(&mut buf).unwrap_err().reason, "structure"),
+        }
+    }
 }
 
 #[test]

@@ -142,7 +142,8 @@ fn write_at(f: &File, mut buf: &[u8], mut pos: u64) -> io::Result<()> {
 /// The start of each top-level moof, its size and the size of its fragment, up to the next moof or the end, of the len
 /// bytes that read gives at an offset. A whole file must hold a moof: a WebM file, one that is no ISO BMFF and a
 /// progressive one are refused. A segment (whole false) may hold no moof, and a moov in it is a second one. A fragment
-/// too large to decrypt is refused.
+/// too large to decrypt is refused. Fewer than 8 bytes after the last box are padding, as cenc::children reads them, and
+/// the last fragment keeps them; with no box before them they are refused.
 pub(crate) fn moofs(
     len: u64,
     whole: bool,
@@ -155,7 +156,10 @@ pub(crate) fn moofs(
         let mut head = [0u8; 16];
         let n = (len - pos).min(16) as usize;
         if n < 8 {
-            return Err(refuse("structure", format!("{n} bytes after the last box")).into());
+            if pos == 0 {
+                return Err(refuse("structure", format!("{n} bytes and no box")).into());
+            }
+            break;
         }
         read(&mut head[..n], pos).map_err(input)?;
         if whole && pos == 0 && head[..4] == [0x1a, 0x45, 0xdf, 0xa3] {
@@ -385,7 +389,7 @@ impl Drop for Mapping {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cenc::tests::whole_file;
+    use crate::cenc::tests::{decrypted, whole_file};
     use crate::tests::scratch;
 
     fn request(dir: &Path) -> Request {
@@ -421,6 +425,20 @@ mod tests {
     }
 
     #[test]
+    fn fewer_than_8_bytes_after_the_last_box_are_padding_that_the_output_keeps() {
+        let dir = scratch("decrypt-padding");
+        let (file, _, keys) = whole_file();
+        let want = decrypted(&file, &keys);
+        let r = request(&dir);
+        for pad in [&[0u8][..], &[0xab, 0, 7, 0xff, 1, 2, 3]] {
+            fs::write(&r.input, [&file[..], pad].concat()).unwrap();
+            assert!(matches!(decrypt(&r, &keys), Ok((3, 12, _))));
+            assert_eq!(fs::read(&r.output).unwrap(), [&want[..], pad].concat());
+        }
+        assert!(matches!(moofs(3, false, |_, _| Ok(())), Err(Stop::Refused(_))), "a segment of padding alone");
+    }
+
+    #[test]
     fn what_it_refuses_leaves_no_output() {
         let dir = scratch("refuse");
         let (file, _, keys) = whole_file();
@@ -431,6 +449,7 @@ mod tests {
             (file[..first_moof].to_vec(), keys.clone(), "progressive"),
             ([&[0x1a, 0x45, 0xdf, 0xa3][..], &[0; 40]].concat(), keys.clone(), "webm"),
             (vec![0xff; 64], keys.clone(), "not_mp4"),
+            (vec![0; 7], keys.clone(), "structure"),
             (file[..file.len() - 1].to_vec(), keys.clone(), "structure"),
             ([&file[..], &file[..first_moof]].concat(), keys.clone(), "structure"),
         ] {

@@ -10,7 +10,7 @@
 //! and a failed or cancelled batch leaves each finished segment that the output does not hold in its segment file, a
 //! decrypted one as <segment>.clear.
 
-use crate::cenc::{hex, refuse, Aes, Init, Keys, Refusal, PIFF_SENC};
+use crate::cenc::{children, fourcc, hex, refuse, Aes, Init, Keys, Refusal, PIFF_SENC};
 use crate::decrypt::{emit_refused, key16, moofs, unhex, HEAD_MAX};
 use crate::fetch::{dev_path, report, Fail};
 use crate::{emit, fatal, Segment};
@@ -155,7 +155,8 @@ impl Work {
             changed |= piff_to_cenc(buf, size);
         }
         if let Some(init) = &self.init {
-            // a segment must hold whole boxes as each part of a whole file does, so both decrypt alike
+            // a segment must hold whole boxes as each part of a whole file does, so both decrypt alike; padding after
+            // them joins the last box, so the merged output stays a run of boxes
             let len = buf.len() as u64;
             moofs(len, false, |out, pos| {
                 out.copy_from_slice(&buf[pos as usize..pos as usize + out.len()]);
@@ -165,6 +166,7 @@ impl Work {
                 crate::decrypt::Stop::Refused(r) => Stop::Refused(r),
                 _ => Stop::Failed(Fail::io(format!("cannot read segment {}", self.name(i)))),
             })?;
+            absorb_padding(buf).map_err(Stop::Refused)?;
             let mut kids = Vec::new();
             init.decrypt_kids(buf, None, &mut kids).map_err(Stop::Refused)?;
             let kids: Vec<Vec<String>> = kids.iter().map(|traf| traf.iter().map(|kid| hex(kid)).collect()).collect();
@@ -566,6 +568,28 @@ impl Merger {
         }
         !self.broken() && self.cursor.load(Ordering::SeqCst) == self.landed.len()
     }
+}
+
+/// Adds the fewer than 8 bytes after the last top-level box of a segment to that box, which must be an mdat, free or
+/// skip box, so that the merged output stays a run of boxes. The bytes and the length of the segment stay.
+fn absorb_padding(buf: &mut [u8]) -> Result<(), Refusal> {
+    let Some(last) = children(buf, 0, buf.len())?.pop().filter(|b| b.end < buf.len()) else {
+        return Ok(());
+    };
+    let (at, size) = (last.start, (buf.len() - last.start) as u64);
+    let refused = || {
+        refuse("structure", format!("{} bytes after the {} box at byte {at}", buf.len() - last.end, fourcc(last.kind)))
+    };
+    if ![b"mdat", b"free", b"skip"].contains(&&last.kind) {
+        return Err(refused());
+    }
+    if last.body - at == 16 {
+        buf[at + 8..at + 16].copy_from_slice(&size.to_be_bytes());
+    } else {
+        let size = u32::try_from(size).map_err(|_| refused())?;
+        buf[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    Ok(())
 }
 
 /// The merged event; with sync, after the bytes it names are on disk. Err, with no event, when the sync failed.
