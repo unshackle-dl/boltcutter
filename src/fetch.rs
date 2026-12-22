@@ -621,7 +621,8 @@ const ECC_BITS: [u32; 6] = [0, 160, 224, 256, 384, 512];
 
 /// The certificate a security level refuses: BoringSSL has no levels, so the key sizes and the SHA-1 and MD5
 /// signatures are checked here, on the chain from the leaf through each certificate the server sent that issued the
-/// one before it. The check runs after the response, as wreq has no verify callback.
+/// one before it. wreq has no verify callback, so the check runs on the response head, before its cookies are kept or
+/// its hooks run.
 fn weak_key(resp: &wreq::Response, route: &Route) -> Option<String> {
     let info = resp.extensions().get::<wreq::tls::TlsInfo>()?;
     let leaf = info.peer_certificate()?;
@@ -731,6 +732,9 @@ async fn send(
                 }
                 Fail::send(e)
             })?;
+        if let Some(refused) = weak_key(&resp, route) {
+            return Err(Fail::tls(format!("{}: {refused}", resp.uri().host().unwrap_or_default())));
+        }
         // the HTTP session keeps the cookies of each redirect hop and of the response, as it keeps those of its own
         let keep = |resp: &wreq::Response| {
             if let Some(history) = resp.extensions().get::<wreq::redirect::History>() {
@@ -757,9 +761,6 @@ async fn send(
         }
         if ctx.prepared {
             keep(&resp);
-        }
-        if let Some(refused) = weak_key(&resp, route) {
-            return Err(Fail::tls(format!("{}: {refused}", resp.uri().host().unwrap_or_default())));
         }
         let Some(next) = ctx.prepared.then(|| redirect_target(&url, &resp)).flatten() else { return Ok(resp) };
         if hops == ctx.max_redirects {
@@ -1072,6 +1073,7 @@ impl Transfer<'_> {
             if self.finish.is_some_and(|f| (f.claim)()) {
                 return Ok(Step::Stopped);
             }
+            let _ = fs::remove_file(&self.tmp);
             merger.deliver(i, held);
             return Ok(Step::Done(n));
         }
@@ -1348,37 +1350,45 @@ pub fn report(index: usize, fail: &Fail) {
 }
 
 /// The complete length when bytes=0-0 gets a 206 with a numeric Content-Range total and no content
-/// coding. A small body is drained so the connection can go back to the pool.
+/// coding. A small body is drained within the read timeout, so the connection can go back to the pool. A stop ends
+/// the probe with None.
 pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
     let mut hdrs = request_headers(ctx, seg);
     set_header(&mut hdrs, "Range", "bytes=0-0".into());
     let stop = Stop::new(&ctx.cancel);
     let ask = |client| send(client, ctx, seg.index, &seg.url, &hdrs);
-    let mut first = Box::pin(ask(client));
-    // no other request shows how fast this server answers, so a second one waits for the floor of the slow rule
-    let resp = tokio::select! {
-        r = &mut first => r,
-        () = tokio::time::sleep(Duration::from_secs_f64(ctx.tuning.hedge_min_wait)), if ctx.grants.is_none() => {
-            let mut second = Box::pin(ask(other));
-            tokio::select! {
-                r = &mut first => if r.is_ok() { r } else { second.await },
-                r = &mut second => if r.is_ok() { r } else { first.await },
-                () = stop.wait() => return None,
+    let probed = async {
+        let mut first = Box::pin(ask(client));
+        // no other request shows how fast this server answers, so a second one waits for the floor of the slow rule
+        let resp = tokio::select! {
+            r = &mut first => r,
+            () = tokio::time::sleep(Duration::from_secs_f64(ctx.tuning.hedge_min_wait)), if ctx.grants.is_none() => {
+                let mut second = Box::pin(ask(other));
+                tokio::select! {
+                    r = &mut first => if r.is_ok() { r } else { second.await },
+                    r = &mut second => if r.is_ok() { r } else { first.await },
+                }
             }
         }
-        () = stop.wait() => return None,
+        .ok()?;
+        let head = Head::read(&resp);
+        let partial = head.status.as_u16() == 206;
+        let usable = partial && !head.encoded();
+        let total = head
+            .content_range
+            .filter(|_| usable)
+            .and_then(|cr| parse_content_range(&cr))
+            .and_then(|(_, _, total)| total);
+        let declared = resp.content_length().unwrap_or(0);
+        if partial && declared > 0 && declared <= ctx.tuning.probe_drain_limit {
+            let _ = tokio::time::timeout(Duration::from_secs_f64(ctx.tuning.read_timeout), resp.bytes()).await;
+        }
+        total
+    };
+    tokio::select! {
+        total = probed => total,
+        () = stop.wait() => None,
     }
-    .ok()?;
-    let head = Head::read(&resp);
-    let partial = head.status.as_u16() == 206;
-    let usable = partial && !head.encoded();
-    let total =
-        head.content_range.filter(|_| usable).and_then(|cr| parse_content_range(&cr)).and_then(|(_, _, total)| total);
-    let declared = resp.content_length().unwrap_or(0);
-    if partial && declared > 0 && declared <= ctx.tuning.probe_drain_limit {
-        let _ = resp.bytes().await;
-    }
-    total
 }
 
 #[cfg(test)]
@@ -1627,7 +1637,7 @@ pub(crate) mod tests {
 
     type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-    fn routing() -> (u16, Seen, Seen) {
+    pub(crate) fn routing() -> (u16, Seen, Seen) {
         routing_by("x-route")
     }
 
@@ -2035,5 +2045,201 @@ pub(crate) mod tests {
         let started = Instant::now();
         assert!(Stop::new(&cancel).nap(30.0).await);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+    /// A loopback origin that answers each request with a 206 of bytes 0-0 out of 100 and a Content-Length of 1, and
+    /// then sends no body. Gives the port and the count of heads sent.
+    fn stalled_probe() -> (u16, Arc<AtomicU32>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicU32::new(0));
+        let sent = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let sent = sent.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let head =
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nContent-Length: 1\r\n\r\n";
+                    let _ = stream.write_all(head);
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+                });
+            }
+        });
+        (port, count)
+    }
+
+    /// Waits for count to reach n, within a deadline.
+    async fn reach(count: &AtomicU32, n: u32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < deadline, "the count stays at {}", count.load(Ordering::SeqCst));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_whose_body_stalls_ends_at_the_read_timeout_or_the_cancel() {
+        let (port, heads) = stalled_probe();
+        let url = format!("http://127.0.0.1:{port}/seg");
+        let seg = Segment { index: 0, url, path: PathBuf::new(), headers: Vec::new(), proxy: None };
+        let client = client();
+        let mut ctx = ctx();
+        ctx.tuning.read_timeout = 0.4;
+        let got = tokio::time::timeout(Duration::from_secs(10), probe(&client, &client, &ctx, &seg)).await;
+        assert_eq!(got.expect("the probe waits for a body that never comes"), Some(100));
+        ctx.tuning.read_timeout = 600.0;
+        let ctx = Arc::new(ctx);
+        let task_ctx = ctx.clone();
+        let probed = tokio::spawn(async move { probe(&client, &client, &task_ctx, &seg).await });
+        reach(&heads, 2).await;
+        ctx.cancel.set();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), probed).await.is_ok(),
+            "the cancel does not end the probe"
+        );
+    }
+
+    /// A loopback origin that holds its first connection with no answer and closes each later one at once. Gives the
+    /// port and the count of connections closed.
+    fn mute_then_closed() -> (u16, Arc<AtomicU32>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicU32::new(0));
+        let closed = count.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for (n, stream) in listener.incoming().enumerate() {
+                if n == 0 {
+                    held.push(stream);
+                } else {
+                    drop(stream);
+                    closed.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        (port, count)
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_a_probe_that_waits_for_its_first_request_after_the_second_failed() {
+        let (port, closed) = mute_then_closed();
+        let url = format!("http://127.0.0.1:{port}/seg");
+        let seg = Segment { index: 0, url, path: PathBuf::new(), headers: Vec::new(), proxy: None };
+        let mut ctx = ctx();
+        ctx.tuning.hedge_min_wait = 0.05;
+        ctx.tuning.read_timeout = 600.0;
+        let ctx = Arc::new(ctx);
+        let task_ctx = ctx.clone();
+        let client = client();
+        let probed = tokio::spawn(async move { probe(&client, &client, &task_ctx, &seg).await });
+        reach(&closed, 1).await;
+        ctx.cancel.set();
+        let got = tokio::time::timeout(Duration::from_secs(10), probed).await;
+        assert_eq!(got.expect("the cancel does not end the probe").unwrap(), None);
+    }
+
+    /// A loopback HTTPS origin whose self-signed certificate has a 2048-bit RSA key, too weak for security level 3. It
+    /// answers each request with a cookie and "data".
+    fn weak_tls() -> u16 {
+        use btls::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::PKey, rsa::Rsa, ssl, x509};
+        use std::io::Read;
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut cert = x509::X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap()).unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let mut acceptor = ssl::SslAcceptor::mozilla_intermediate_v5(ssl::SslMethod::tls()).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        acceptor.set_certificate(&cert.build()).unwrap();
+        let acceptor = acceptor.build();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut tls) = acceptor.accept(stream.unwrap()) else { continue };
+                let mut buf = [0u8; 4096];
+                let _ = tls.read(&mut buf);
+                let reply = "HTTP/1.1 200 OK\r\nSet-Cookie: k=v\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";
+                let _ = tls.write_all(reply.as_bytes());
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_weak_server_key_fails_before_its_cookies_are_kept_or_its_hooks_run() {
+        let url = format!("https://127.0.0.1:{}/seg", weak_tls());
+        let http = wreq::Client::builder().tls_cert_verification(false).tls_info(true).build().unwrap();
+        let client = Client { routes: vec![Route { http, level: 3, checked: Arc::default() }] };
+        let hooked = Ctx { heads: Some(Heads::default()), prepared: true, ..ctx() };
+        let mut prepared = ctx();
+        prepared.prepared = true;
+        for ctx in [&hooked, &prepared] {
+            let sent = tokio::time::timeout(Duration::from_secs(10), send(&client, ctx, 0, &url, &[])).await;
+            let Err(fail) = sent.expect("the response waits for a hook verdict") else { panic!("a weak key passed") };
+            assert_eq!(fail.kind, "tls");
+            assert!(fail.message.contains("key too weak"), "{}", fail.message);
+        }
+        assert_eq!(hooked.heads.as_ref().unwrap().next.load(Ordering::Relaxed), 0);
+        assert_eq!(cookie_header(&prepared.set, &url, None), None);
+    }
+
+    /// A loopback origin of "data" whose first answer promises 10 bytes and closes after "datada". Each later answer
+    /// is of the 4 bytes: with ranges, a 416 to a Range past them, else the bytes the Range asks for.
+    fn shrunk(ranges: bool) -> u16 {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let mut buf = [0u8; 4096];
+                let got = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..got]).to_lowercase();
+                let from =
+                    request.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()?.parse::<usize>().ok());
+                let reply = match from.filter(|_| ranges) {
+                    _ if n == 0 => "200 OK\r\nContent-Length: 10\r\n\r\ndatada".to_owned(),
+                    None => "200 OK\r\nContent-Length: 4\r\n\r\ndata".to_owned(),
+                    Some(s) if s >= 4 => {
+                        "416 Range Not Satisfiable\r\nContent-Range: bytes */4\r\nContent-Length: 0\r\n\r\n".to_owned()
+                    }
+                    Some(s) => format!(
+                        "206 Partial Content\r\nContent-Range: bytes {s}-3/4\r\nContent-Length: {}\r\n\r\n{}",
+                        4 - s,
+                        &"data"[s..]
+                    ),
+                };
+                let _ = stream.write_all(format!("HTTP/1.1 {reply}").as_bytes());
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_file_that_got_shorter_starts_over_at_its_new_length() {
+        let mut ctx = ctx();
+        ctx.tuning.retry_wait = 0.0;
+        let dir = scratch("shrunk");
+        for ranges in [true, false] {
+            let path = dir.join(format!("{ranges}.mp4"));
+            let url = format!("http://127.0.0.1:{}/seg", shrunk(ranges));
+            let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
+            let got = download(&client(), &ctx, &seg, &path, None, Stop::new(&ctx.cancel), None).await;
+            assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4), "ranges {ranges}");
+            assert_eq!(fs::read(&path).unwrap(), b"data");
+        }
     }
 }

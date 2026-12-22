@@ -130,7 +130,7 @@ fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: b
         let c = complete.map_or_else(|| "None".into(), |c| c.to_string());
         return refuse(
             Verdict::Restart,
-            total,
+            None,
             length,
             format!("resume from byte {start} got a 416, complete length {c}"),
         );
@@ -145,7 +145,7 @@ fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: b
                 if encoded {
                     return refuse(
                         Verdict::Restart,
-                        total,
+                        None,
                         length,
                         format!("resume from byte {start} came back content-encoded"),
                     );
@@ -157,13 +157,13 @@ fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: b
         if !whole {
             return refuse(
                 Verdict::Restart,
-                total,
+                None,
                 length,
                 format!("resume from byte {start} got Content-Range {}", fmt_cr(cr)),
             );
         }
     }
-    if total.is_none() && status == 200 {
+    if status == 200 {
         return answer(Verdict::Write, if length > 0 { Some(length) } else { None }, length);
     }
     if total.is_none() && status == 206 {
@@ -309,7 +309,8 @@ mod tests {
         let rows: &[Row] = &[
             (Resume, None, 200, None, 100, false, None, Write, Some(100), 100, ""),
             (Resume, None, 200, None, 0, false, None, Write, None, 0, ""),
-            (Resume, None, 200, None, 100, false, Some(80), Write, Some(80), 100, ""),
+            (Resume, None, 200, None, 100, false, Some(80), Write, Some(100), 100, ""),
+            (Resume, None, 200, None, 0, false, Some(80), Write, None, 0, ""),
             (Resume, None, 204, None, 0, false, None, Write, None, 0, ""),
             (Resume, None, 416, Some("bytes */100"), 0, false, None, Write, None, 0, ""),
             (Resume, None, 206, None, 0, false, None, Write, None, 0, ""),
@@ -320,13 +321,13 @@ mod tests {
             (Resume, None, 206, Some("bytes 5-99/100"), 0, false, Some(100), Write, Some(100), 0, ""),
             (Resume, Some("bytes=40-"), 416, Some("bytes */40"), 0, false, None, Finished, None, 0, ""),
             (Resume, Some("bytes=40-"), 416, Some("bytes */40"), 0, false, Some(40), Finished, Some(40), 0, ""),
-            (Resume, Some("bytes=40-"), 416, Some("bytes */40"), 0, false, Some(100), Restart, Some(100), 0, "resume from byte 40 got a 416, complete length 40"),
+            (Resume, Some("bytes=40-"), 416, Some("bytes */40"), 0, false, Some(100), Restart, None, 0, "resume from byte 40 got a 416, complete length 40"),
             (Resume, Some("bytes=40-"), 416, Some("bytes */100"), 0, false, None, Restart, None, 0, "resume from byte 40 got a 416, complete length 100"),
             (Resume, Some("bytes=40-"), 416, None, 0, false, None, Restart, None, 0, "resume from byte 40 got a 416, complete length None"),
             (Resume, Some("bytes=40-"), 206, Some("bytes 40-99/100"), 60, false, None, Append, Some(100), 60, ""),
             (Resume, Some("bytes=40-"), 206, Some("BYTES 40-99/*"), 0, false, Some(100), Append, Some(100), 0, ""),
             (Resume, Some("bytes=40-59"), 206, Some("bytes 40-59/100"), 0, false, None, Append, Some(100), 0, ""),
-            (Resume, Some("bytes=40-"), 206, Some("bytes 40-99/100"), 0, true, None, Restart, Some(100), 0, "resume from byte 40 came back content-encoded"),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 40-99/100"), 0, true, None, Restart, None, 0, "resume from byte 40 came back content-encoded"),
             (Resume, Some("bytes=40-"), 206, Some("bytes 0-99/100"), 0, false, None, Write, Some(100), 0, ""),
             (Resume, Some("bytes=40-"), 206, Some("bytes 0-99/100"), 0, false, Some(120), Write, Some(120), 0, ""),
             (Resume, Some("bytes=40-"), 206, Some("bytes 0-49/100"), 0, false, None, Restart, None, 0, "resume from byte 40 got Content-Range (0, 49, 100)"),

@@ -593,3 +593,26 @@ fn full_disk(dir: &Path) {
         }
     }
 }
+
+#[test]
+fn a_racer_that_gets_its_segment_whole_in_memory_removes_its_old_partial() {
+    use crate::fetch::{dev_path, download, tests, Finish, Stop};
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(settled());
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let dir = scratch("merge-partial");
+    let mut segment = seg(&dir, 0);
+    segment.url = format!("http://127.0.0.1:{}/seg", tests::routing().0);
+    let merger = Merger::start(merge(&dir), std::slice::from_ref(&segment)).unwrap();
+    let racer = dir.join("0000.m4s.p");
+    fs::write(dev_path(&racer), b"da").unwrap();
+    let (ctx, client) = (tests::ctx(), tests::client());
+    let won = || false;
+    let finish = Finish { to: &segment.path, claim: &won, watch: None, merge: Some((&merger, 0)) };
+    let got = rt.block_on(download(&client, &ctx, &segment, &racer, None, Stop::new(&ctx.cancel), Some(finish)));
+    assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
+    assert!(!segment.path.exists(), "the body did not stay in memory");
+    assert!(!dev_path(&racer).exists());
+    assert!(merger.finish());
+    assert_eq!(fs::read(dir.join("out.mp4")).unwrap(), b"data");
+}
