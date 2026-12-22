@@ -34,7 +34,7 @@ enum End {
     /// A racer that gave up before it won the claim: the other racer of the segment may still finish it.
     GaveUp(usize, Fail),
     PartFailed(usize, Fail),
-    /// The first racer of a segment that the tail parts took over stopped and deleted its partial.
+    /// A racer of a segment that the tail parts took over stopped and deleted its partial.
     Yielded(usize),
 }
 
@@ -112,6 +112,9 @@ pub struct Shared {
     done: Vec<Flag>,
     /// Set when the tail parts take a segment over: its racer stops and deletes its partial.
     handed: Vec<Flag>,
+    /// The racers of each segment queued or running: a segment whose tail parts failed runs whole again once none is
+    /// left, so that no racer misses its hand-off.
+    racing: Vec<AtomicUsize>,
     watch: Vec<Watch>,
     /// Woken when the response of a first racer shows a size the tail boost could split.
     sized: tokio::sync::Notify,
@@ -224,7 +227,7 @@ impl Shared {
                     let _ = fs::remove_file(dev_path(&target));
                     let _ = fs::remove_file(&target);
                 }
-                if handed && !hedge {
+                if handed {
                     End::Yielded(i)
                 } else {
                     End::Done
@@ -610,8 +613,6 @@ struct Coordinator {
     headless: HashSet<usize>,
     /// The segments whose tail parts failed: they run whole and are not split again.
     skipped: HashSet<usize>,
-    /// The boosted segments whose racer has not stopped yet; one whose parts failed races again once it has.
-    handing: HashSet<usize>,
     tails: Vec<(usize, Weak<Tail>)>,
     waiting: VecDeque<Work>,
     last_hedge: Option<Instant>,
@@ -651,10 +652,17 @@ impl Coordinator {
         self.limit() * self.s.ctx.tuning.submission_window
     }
 
-    /// Queue work for the pool. It starts in the order it was queued.
-    fn queue(&mut self, work: Work) {
+    /// Queue work for the pool, ahead of the queued work when first. It starts in the order it was queued.
+    fn queue(&mut self, work: Work, first: bool) {
+        if let Work::Race(i, _) = work {
+            self.s.racing[i].fetch_add(1, Ordering::Relaxed);
+        }
         self.pending += 1;
-        self.waiting.push_back(work);
+        if first {
+            self.waiting.push_front(work);
+        } else {
+            self.waiting.push_back(work);
+        }
         self.launch();
     }
 
@@ -691,7 +699,11 @@ impl Coordinator {
             }
             tokio::spawn(async move {
                 let end = match work {
-                    Work::Race(i, hedge) => s.race(i, hedge, slot).await,
+                    Work::Race(i, hedge) => {
+                        let end = s.race(i, hedge, slot).await;
+                        s.racing[i].fetch_sub(1, Ordering::Relaxed);
+                        end
+                    }
                     Work::Part(i, tail) => s.tail_part(i, &tail, slot, None).await,
                     Work::PartRace(i, part, tail) => s.tail_part(i, &tail, slot, Some(part)).await,
                 };
@@ -704,7 +716,7 @@ impl Coordinator {
     fn submit(&mut self, count: usize) {
         let picked: Vec<usize> = self.remaining.drain(..count.min(self.remaining.len())).collect();
         for i in picked {
-            self.queue(Work::Race(i, false));
+            self.queue(Work::Race(i, false), false);
         }
     }
 
@@ -717,30 +729,28 @@ impl Coordinator {
                 self.wrote += 1;
                 self.total_bytes += n;
             }
-            End::Yielded(i) => {
-                self.handing.remove(&i);
-                if self.skipped.contains(&i) {
-                    self.race_again(i);
-                }
-            }
+            End::Yielded(i) => self.rerun(i),
             End::PartFailed(i, fail) if !fail.fatal() => {
-                // the segment goes back to one worker, first in line, once its first racer has stopped; a server that
-                // refuses the ranges it announced may still send the whole body
-                if self.skipped.insert(i) {
-                    self.boosted.remove(&i);
-                    if !self.handing.contains(&i) {
-                        self.race_again(i);
-                    }
-                }
+                // a server that refuses the ranges it announced may still send the whole body
+                self.skipped.insert(i);
+                self.rerun(i);
             }
-            End::GaveUp(i, fail) if !fail.fatal() && self.hedged.contains(&i) && self.gave_up.insert(i) => {}
+            End::GaveUp(i, fail) if !fail.fatal() && self.hedged.contains(&i) && self.gave_up.insert(i) => {
+                self.rerun(i)
+            }
             End::Failed(i, fail) | End::GaveUp(i, fail) | End::PartFailed(i, fail) => self.fail(i, &fail),
         }
     }
 
-    fn race_again(&mut self, i: usize) {
-        self.s.handed[i].clear();
-        self.remaining.push_front(i);
+    /// Runs segment i whole again, once and first in line, when its tail parts failed and none of its racers is left.
+    fn rerun(&mut self, i: usize) {
+        if !self.skipped.contains(&i) || self.s.racing[i].load(Ordering::Relaxed) > 0 || self.s.done[i].is_set() {
+            return;
+        }
+        if self.boosted.remove(&i) {
+            self.s.handed[i].clear();
+            self.remaining.push_front(i);
+        }
     }
 
     /// The batch fails on the first segment that gives up.
@@ -819,13 +829,12 @@ impl Coordinator {
                 }
             };
             s.handed[i].set();
-            self.handing.insert(i);
             s.starts.lock().unwrap().set(i, Instant::now());
             self.boosted.insert(i);
             let tail = Arc::new(Tail { parts, left: AtomicUsize::new(runners) });
             self.tails.push((i, Arc::downgrade(&tail)));
             for _ in 0..runners {
-                self.queue(Work::Part(i, tail.clone()));
+                self.queue(Work::Part(i, tail.clone()), false);
             }
         }
     }
@@ -840,7 +849,7 @@ impl Coordinator {
                 return;
             }
             if let Some(part) = tail.parts.slowest(&s.ctx, || tail.join()) {
-                self.queue(Work::PartRace(*i, part, tail.clone()));
+                self.queue(Work::PartRace(*i, part, tail.clone()), false);
             }
         }
     }
@@ -868,7 +877,7 @@ impl Coordinator {
         for i in self.no_head(now, limit.saturating_sub(self.pending)) {
             self.hedged.insert(i);
             self.headless.insert(i);
-            self.queue(Work::Race(i, true));
+            self.queue(Work::Race(i, true), false);
         }
         let t = &self.s.ctx.tuning;
         {
@@ -915,13 +924,11 @@ impl Coordinator {
         drop(starts);
         if let Some(i) = first {
             self.hedged.insert(i);
-            self.pending += 1;
-            self.waiting.push_front(Work::Race(i, true));
-            self.launch();
+            self.queue(Work::Race(i, true), true);
         }
         for i in stuck {
             self.hedged.insert(i);
-            self.queue(Work::Race(i, true));
+            self.queue(Work::Race(i, true), false);
         }
     }
 
@@ -1022,7 +1029,12 @@ impl Coordinator {
                 None => break,
             }
         }
-        !self.failed && !self.s.ctx.cancel.is_set()
+        let ok = !self.failed && !self.s.ctx.cancel.is_set();
+        if ok && self.wrote < n {
+            let i = (0..n).find(|&i| !self.s.done[i].is_set()).unwrap_or(0);
+            self.fail(i, &Fail::io("the batch ended with no file"));
+        }
+        ok && self.wrote == n
     }
 }
 
@@ -1063,6 +1075,7 @@ fn coordinator(
         segments,
         done: (0..n).map(|_| Flag::default()).collect(),
         handed: (0..n).map(|_| Flag::default()).collect(),
+        racing: (0..n).map(|_| AtomicUsize::new(0)).collect(),
         watch: (0..n).map(|_| Watch::default()).collect(),
         sized: tokio::sync::Notify::new(),
         starts: Mutex::new(Starts { at: vec![None; n], order: BTreeSet::new() }),
@@ -1091,7 +1104,6 @@ fn coordinator(
         boosted: HashSet::new(),
         headless: HashSet::new(),
         skipped: HashSet::new(),
-        handing: HashSet::new(),
         tails: Vec::new(),
         waiting: VecDeque::new(),
         last_hedge: None,
@@ -1612,6 +1624,81 @@ mod tests {
         let written = |name| fs::metadata(dir.join(name)).unwrap().modified().unwrap();
         assert!(written("1.mp4") < written("0.mp4"), "the second request waited for a finished segment");
         assert_eq!(asked.lock().unwrap().len(), 2);
+    }
+
+    /// The first request of a big segment gets no head and gives up once its hedge is out; the tail boost then takes
+    /// the segment with the size from the hedge, and its ranged parts fail: the segment runs whole again and the batch
+    /// ends with every file. The other segment, too small to split, crawls meanwhile and gives the head time the hedge
+    /// needs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_boosted_segment_whose_first_racer_gave_up_runs_again_when_its_parts_fail() {
+        use crate::parts::tests::{body, origin, Serve};
+        use std::io::Write;
+        let (slow, _) = origin(body(160 << 10), |_, _| Serve::Crawl(0));
+        let data = body(4 << 20);
+        let (whole, gone, ranged) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (asked, ended, parts, sent) = (whole.clone(), gone.clone(), Arc::clone(&ranged), data.clone());
+        let big = answering(move |request, stream| {
+            let head = |len: usize| format!("HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\n\r\n");
+            if request.contains("range: ") {
+                parts.store(true, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 500 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            match asked.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let end = Instant::now() + Duration::from_secs(10);
+                    while asked.load(Ordering::SeqCst) < 2 && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    ended.store(true, Ordering::SeqCst);
+                }
+                1 => {
+                    let end = Instant::now() + Duration::from_secs(10);
+                    while !ended.load(Ordering::SeqCst) && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = stream.write_all(head(sent.len()).as_bytes());
+                    for piece in sent.chunks(4096) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if stream.write_all(piece).is_err() {
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    let _ = stream.write_all(&[head(sent.len()).as_bytes(), &sent].concat());
+                }
+            }
+        });
+        let dir = crate::tests::scratch("gave-up-boost");
+        let mut segments = segments(2, slow, &dir);
+        segments[1].url = format!("http://127.0.0.1:{big}/1");
+        let mut ctx = crate::fetch::tests::ctx();
+        (ctx.tuning.tail_boost_min_segment_size, ctx.tuning.tail_boost_part_size) = (1 << 20, 1 << 20);
+        (ctx.tuning.max_attempts, ctx.tuning.outage_attempts) = (1, 1);
+        let clients = vec![vec![crate::fetch::tests::client(); 8]];
+        let batch = run(Arc::new(ctx), clients, vec![0; 2], segments, 8, false, false);
+        let ok = tokio::time::timeout(Duration::from_secs(30), batch).await.expect("the batch did not end");
+        assert!(gone.load(Ordering::SeqCst), "the first request did not give up");
+        assert!(ranged.load(Ordering::SeqCst), "the tail boost did not take the segment");
+        assert!(whole.load(Ordering::SeqCst) >= 3, "the segment did not run whole again");
+        assert!(fs::read(dir.join("1.mp4")).is_ok_and(|b| b == *data), "the boosted segment is missing or wrong");
+        assert!(ok, "the batch failed");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "a partial stayed");
+    }
+
+    /// A batch whose loop ends with a segment that no racer ran does not end ok.
+    #[tokio::test]
+    async fn a_batch_never_ends_ok_short_of_files() {
+        let dir = crate::tests::scratch("short");
+        let clients = vec![vec![crate::fetch::tests::client(); 1]];
+        let mut c =
+            coordinator(Arc::new(crate::fetch::tests::ctx()), clients, vec![0], segments(1, 1, &dir), 1, false, false);
+        c.remaining.clear();
+        assert!(!c.run().await);
     }
 
     /// A server that takes longer than the stall wait to answer each request gets no second request.
