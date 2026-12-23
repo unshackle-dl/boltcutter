@@ -1,6 +1,8 @@
 //! The pre-sized file of a ranged download, the state of its parts, and the piece of a part that download() fetches.
 
 use crate::job::{Fail, Flag, Tuning};
+#[cfg(target_os = "linux")]
+use crate::mapped::{reserve, reserves, Mapped};
 use std::fs;
 use std::io::{self, Seek, Write};
 use std::path::PathBuf;
@@ -13,7 +15,7 @@ use std::time::Instant;
 /// Windows NTFS takes the writes of many handles at once, where one gate halves the speed.
 pub enum Out {
     #[cfg(target_os = "linux")]
-    Map(map::Map),
+    Map(Mapped),
     #[cfg(target_os = "linux")]
     File(Mutex<fs::File>),
     Own(PathBuf),
@@ -28,8 +30,13 @@ impl Out {
         let file = file.and_then(|f| f.set_len(size).map(|()| f)).map_err(|e| Fail::file(e, path))?;
         #[cfg(target_os = "linux")]
         if shared {
-            if let Some(map) = map::Map::new(&file, size).map_err(|e| Fail::file(e, path))? {
-                return Ok(Out::Map(map));
+            if reserves(&file) {
+                let map = reserve(&file, 0, size).and_then(|()| Mapped::new(&file, 0, size));
+                match map.map_err(|e| Fail::file(e, path)) {
+                    Ok(map) => return Ok(Out::Map(map)),
+                    Err(full) if full.fatal() => return Err(full),
+                    Err(_) => {}
+                }
             }
             return Ok(Out::File(Mutex::new(file)));
         }
@@ -84,7 +91,8 @@ impl Write for At<'_> {
             #[cfg(target_os = "linux")]
             Out::Map(map) => {
                 past_front(self.front, self.pos, data, |at, rest| {
-                    map.copy(at, rest);
+                    // SAFETY: past_front gives these bytes to this writer alone, under the lock of the front
+                    unsafe { map.slice(at, rest.len()) }.copy_from_slice(rest);
                     Ok(())
                 })?;
                 self.pos += data.len() as u64;
@@ -133,71 +141,6 @@ impl Write for At<'_> {
 impl Drop for At<'_> {
     fn drop(&mut self) {
         let _ = self.flush();
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) mod map {
-    use std::io;
-    use std::os::fd::AsRawFd;
-
-    /// A shared writable map of a whole file whose blocks are allocated.
-    pub struct Map {
-        ptr: *mut u8,
-        len: usize,
-    }
-
-    // each byte is copied once, under the lock of the front of its part, within the end of its part
-    unsafe impl Send for Map {}
-    unsafe impl Sync for Map {}
-
-    impl Map {
-        /// None when the file system cannot allocate the blocks or map the file; the error of a full disk.
-        pub fn new(file: &std::fs::File, size: u64) -> io::Result<Option<Self>> {
-            let (Ok(len), Ok(end)) = (usize::try_from(size), libc::off_t::try_from(size)) else { return Ok(None) };
-            if len == 0 || !reserves(file) {
-                return Ok(None);
-            }
-            // SAFETY: an open file descriptor; fallocate reads no memory
-            if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, end) } != 0 {
-                let e = io::Error::last_os_error();
-                return if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { Err(e) } else { Ok(None) };
-            }
-            let prot = libc::PROT_READ | libc::PROT_WRITE;
-            // SAFETY: a new shared map of len bytes of a file open for reading and writing; it outlives the file handle
-            let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, file.as_raw_fd(), 0) };
-            Ok((ptr != libc::MAP_FAILED).then(|| Map { ptr: ptr.cast(), len }))
-        }
-
-        pub fn copy(&self, pos: u64, buf: &[u8]) {
-            let pos = usize::try_from(pos).expect("checked against the part end");
-            assert!(pos.checked_add(buf.len()).is_some_and(|end| end <= self.len));
-            // SAFETY: in bounds, and past_front gives these bytes to this writer alone
-            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), self.ptr.add(pos), buf.len()) };
-        }
-    }
-
-    /// Whether fallocate reserves the blocks, so a write into the map cannot fail for space: ext4 and XFS. A
-    /// copy-on-write file system (btrfs, ZFS) allocates at write time, where a full disk would be a SIGBUS. tmpfs
-    /// reserves too, but zeroing every page first makes the map slower there than the gated write.
-    pub(crate) fn reserves(file: &std::fs::File) -> bool {
-        const EXT4: i64 = 0xEF53;
-        const XFS: i64 = 0x5846_5342;
-        // SAFETY: an open file descriptor and a zeroed statfs that the call fills
-        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
-            return false;
-        }
-        #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
-        let kind = i64::from(st.f_type);
-        matches!(kind, EXT4 | XFS)
-    }
-
-    impl Drop for Map {
-        fn drop(&mut self) {
-            // SAFETY: the map that new() made, used by nobody once its owner drops
-            unsafe { libc::munmap(self.ptr.cast(), self.len) };
-        }
     }
 }
 
@@ -399,5 +342,16 @@ mod tests {
             drop(out);
             assert_eq!(fs::read(&path).unwrap(), b"abcdefghij");
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_full_disk_fails_a_shared_file_before_its_first_byte() {
+        let name = "part_file::tests::a_full_disk_fails_a_shared_file_before_its_first_byte";
+        let Some(dir) = crate::job::tests::small_disk(name, 0) else { return };
+        crate::mapped::ANY_FS.store(true, Ordering::SeqCst);
+        assert!(matches!(Out::create(&dir.join("fits"), 512 << 10, true), Ok(Out::Map(_))));
+        let full = Out::create(&dir.join("full"), 4 << 20, true).err().unwrap();
+        assert_eq!((full.kind, full.errno), ("disk", Some(libc::ENOSPC)));
     }
 }

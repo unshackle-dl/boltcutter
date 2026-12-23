@@ -4,7 +4,7 @@
 //! end with a done event that names it. The clients, and so their connection pools, stay for the next job. End of
 //! stdin, or a stdout write that fails, cancels the running job and ends the process, so the helper never outlives its
 //! parent. batch.rs runs a segment batch, fetch.rs downloads one file and parts.rs the ranged parts of one file; job.rs
-//! holds what the modules share and part_file.rs the pre-sized file of the parts.
+//! holds what the modules share, part_file.rs the pre-sized file of the parts and mapped.rs the mappings of files.
 
 mod batch;
 mod cenc;
@@ -12,6 +12,7 @@ mod decrypt;
 mod dns;
 mod fetch;
 mod job;
+mod mapped;
 mod merge;
 mod part_file;
 mod parts;

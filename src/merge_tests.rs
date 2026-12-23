@@ -1,14 +1,13 @@
 use super::*;
 use crate::cenc::tests::{bx, cuts, decrypted, piff_fragments, whole_file};
-use crate::job::tests::scratch;
+use crate::job::tests::{scratch, small_disk};
+use crate::mapped::ANY_FS;
 
 /// The budget is one per process, so the tests that set it run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// The writer gives its segments to copy threads after its first append, on a file system that reserves blocks.
 pub static AT_ONCE: AtomicBool = AtomicBool::new(false);
-/// Any file system reserves blocks.
-pub static ANY_FS: AtomicBool = AtomicBool::new(false);
 /// The outputs whose writer started copy threads, and the merged events of each output.
 pub static COPIED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 pub static MERGED: Mutex<Vec<(PathBuf, usize, u64)>> = Mutex::new(Vec::new());
@@ -438,7 +437,7 @@ fn run_merge(dir: &Path, m: Merge, bodies: &[(Vec<u8>, Way)], copies: bool) -> (
 
 /// Whether the scratch folder is on a file system whose blocks a map can reserve; the copy threads need one.
 fn maps(dir: &Path) -> bool {
-    let reserves = File::open(dir).is_ok_and(|dir| window::reserves(&dir));
+    let reserves = File::open(dir).is_ok_and(|dir| mapped::reserves(&dir));
     if !reserves {
         eprintln!("skipped: {} cannot reserve blocks", dir.display());
     }
@@ -650,34 +649,11 @@ fn a_failed_copy_holds_the_cursor_and_leaves_each_copied_segment_past_it_for_the
     }
 }
 
-/// The merge of a full disk: the parent runs it in a small tmpfs of its own, which only a user namespace can mount.
 #[test]
 fn a_full_disk_fails_the_merge_with_the_error_of_a_write_and_no_sigbus() {
-    if let Ok(full) = std::env::var("BOLTCUTTER_FULL_DIR") {
-        return full_disk(Path::new(&full));
-    }
-    let dir = scratch("merge-full");
-    let free = std::process::Command::new("unshare").args(["-rm", "true"]).status();
-    if !free.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: no user namespace to mount a small file system");
-        return;
-    }
-    let exe = std::env::current_exe().unwrap();
     let name = "merge::tests::a_full_disk_fails_the_merge_with_the_error_of_a_write_and_no_sigbus";
-    let child = std::process::Command::new("unshare")
-        .args(["-rm", "sh", "-c", r#"mount -t tmpfs -o size=1m none "$0" && exec "$@""#])
-        .arg(&*dir)
-        .arg(exe)
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env("BOLTCUTTER_FULL_DIR", &*dir)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&child.stdout);
-    assert!(child.status.success(), "{:?}\n{stdout}\n{}", child.status, String::from_utf8_lossy(&child.stderr));
-    assert_eq!(stdout.matches(r#""kind":"disk""#).count(), 2, "{stdout}");
-}
-
-fn full_disk(dir: &Path) {
+    let Some(dir) = small_disk(name, 2) else { return };
+    let dir = &*dir;
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     for copies in [false, true] {
         let rt = runtime();

@@ -22,7 +22,7 @@ zstd = "0.13"
 url = "2"
 
 [target.'cfg(unix)'.dependencies]
-# mmap, munmap and fstatvfs for the output of decrypt, fallocate and mmap for the ranged parts; tokio links it already
+# the file mappings, the free space for decrypt and the thread CPU time for the merge; tokio links it already
 libc = "0.2"
 
 [profile.release]

@@ -13,6 +13,7 @@
 use crate::cenc::{children, fourcc, hex, refuse, Aes, Init, Keys, Refusal, PIFF_SENC};
 use crate::decrypt::{emit_refused, key16, moofs, unhex, HEAD_MAX};
 use crate::job::{dev_path, emit, fatal, report, Fail, Segment};
+use crate::mapped::{self, Mapped};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -655,12 +656,9 @@ impl Copies {
     /// None when the file system of the output cannot reserve blocks for a map, as on a network share, exFAT, a
     /// Windows drive in WSL or an ext3 volume: the writer stays alone. length bytes of the output are written.
     fn start(work: &Arc<Work>, out: &Arc<File>, tx: &mpsc::Sender<Msg>, length: u64) -> Option<Copies> {
-        let reserves = window::reserves(out);
-        #[cfg(test)]
-        let reserves = reserves || tests::ANY_FS.load(Ordering::Relaxed);
         // the last written byte tries a reservation and a map, which change nothing
         let at = length.checked_sub(1)?;
-        if !reserves || window::reserve(out, at, 1).is_err() || window::Window::new(out, at, 1).is_err() {
+        if !mapped::reserves(out) || mapped::reserve(out, at, 1).is_err() || Mapped::new(out, at, 1).is_err() {
             return None;
         }
         let runtime = tokio::runtime::Handle::try_current().ok()?;
@@ -703,7 +701,7 @@ impl Copies {
     /// Copies segment i into the len bytes at at, whose blocks are reserved.
     fn copy(&self, i: usize, piece: Piece, src: Src, at: u64, len: u64) {
         self.spawn(i, piece, move |work, out, piece| {
-            let mut map = window::Window::new(out, at, len).map_err(|e| Stop::Failed(Fail::file(e, &work.output)))?;
+            let mut map = Mapped::new(out, at, len).map_err(|e| Stop::Failed(Fail::file(e, &work.output)))?;
             work.copy(i, piece, src, map.bytes())?;
             Ok(None)
         });
@@ -734,7 +732,7 @@ impl Copies {
         };
         if len == 0 {
             q.placed.insert(i, (0, Some(piece)));
-        } else if let Err(e) = window::reserve(&self.out, end, len) {
+        } else if let Err(e) = mapped::reserve(&self.out, end, len) {
             // a full disk fails here, where a copy into an unreserved map would be a SIGBUS
             q.ready.insert(i, piece);
             self.work.fail(i, Stop::Failed(Fail::file(e, &self.work.output)));
@@ -940,7 +938,7 @@ impl Writer {
     /// Appends segment next itself, and starts the copy threads when the writer falls behind; false when it failed.
     fn append(&mut self, piece: Piece) -> bool {
         let (since, spent, from, first) =
-            *self.streak.get_or_insert_with(|| (Instant::now(), window::cpu(), self.length, self.next));
+            *self.streak.get_or_insert_with(|| (Instant::now(), cpu(), self.length, self.next));
         match self.work.append(self.next, piece, &self.out) {
             Ok(bytes) => self.length += bytes,
             Err(stop) => {
@@ -952,7 +950,7 @@ impl Writer {
         (self.done, self.end) = (self.next, self.length);
         let wall = since.elapsed();
         let mean = (self.length - from) / (self.next - first) as u64;
-        if falls_behind(wall, window::cpu().saturating_sub(spent), mean) {
+        if falls_behind(wall, cpu().saturating_sub(spent), mean) {
             self.copies = Copies::start(&self.work, &self.out, &self.tx, self.length);
             self.streak = None;
         } else if wall >= BEHIND {
@@ -1004,110 +1002,19 @@ impl Writer {
     }
 }
 
-/// The maps of segment ranges: shared writable maps of an output whose blocks are reserved first.
-#[cfg(target_os = "linux")]
-mod window {
-    use std::fs::File;
-    use std::io;
-    use std::os::fd::AsRawFd;
-    use std::time::Duration;
-
-    pub(crate) use crate::part_file::map::reserves;
-
-    pub struct Window {
-        ptr: *mut u8,
-        len: usize,
-        skip: usize,
-    }
-
-    // a copy thread owns its window, a range no other window has
-    unsafe impl Send for Window {}
-
-    impl Window {
-        /// A map of the len bytes of file at at, which must be reserved.
-        pub fn new(file: &File, at: u64, len: u64) -> io::Result<Window> {
-            // SAFETY: sysconf reads no memory
-            let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-            let skip = at % page;
-            let (Ok(size), Ok(start)) = (usize::try_from(len + skip), libc::off_t::try_from(at - skip)) else {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            };
-            let prot = libc::PROT_READ | libc::PROT_WRITE;
-            // SAFETY: a new shared map of an open file, which Drop unmaps
-            let ptr =
-                unsafe { libc::mmap(std::ptr::null_mut(), size, prot, libc::MAP_SHARED, file.as_raw_fd(), start) };
-            if ptr == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Window { ptr: ptr.cast(), len: size, skip: skip as usize })
-        }
-
-        pub fn bytes(&mut self) -> &mut [u8] {
-            // SAFETY: the map is len bytes and lives as long as the borrow
-            unsafe { std::slice::from_raw_parts_mut(self.ptr.add(self.skip), self.len - self.skip) }
-        }
-    }
-
-    impl Drop for Window {
-        fn drop(&mut self) {
-            // SAFETY: the map that new made, unmapped once
-            unsafe { libc::munmap(self.ptr.cast(), self.len) };
-        }
-    }
-
-    /// Allocates the blocks of len bytes at at, and the file grows to hold them.
-    pub fn reserve(file: &File, at: u64, len: u64) -> io::Result<()> {
-        let (Ok(at), Ok(len)) = (libc::off_t::try_from(at), libc::off_t::try_from(len)) else {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        };
-        // SAFETY: an open file descriptor; fallocate reads no memory
-        if unsafe { libc::fallocate(file.as_raw_fd(), 0, at, len) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    /// The CPU time of this thread.
-    pub fn cpu() -> Duration {
-        // SAFETY: a zeroed timespec that the call fills
+/// The CPU time of this thread. Zero on other systems than Linux, so the writer there never falls behind.
+fn cpu() -> Duration {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: timespec is plain data that clock_gettime fills
         let mut t: libc::timespec = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid clock and timespec
+        // SAFETY: a valid clock and a timespec to fill
         unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
         #[allow(clippy::useless_conversion)]
         Duration::new(u64::try_from(t.tv_sec).unwrap_or(0), u32::try_from(t.tv_nsec).unwrap_or(0))
     }
-}
-
-/// Only Linux has the maps here, so elsewhere the writer stays alone.
-#[cfg(not(target_os = "linux"))]
-mod window {
-    use std::fs::File;
-    use std::io;
-    use std::time::Duration;
-
-    pub struct Window(std::convert::Infallible);
-
-    impl Window {
-        pub fn new(_: &File, _: u64, _: u64) -> io::Result<Window> {
-            Err(io::ErrorKind::Unsupported.into())
-        }
-
-        pub fn bytes(&mut self) -> &mut [u8] {
-            match self.0 {}
-        }
-    }
-
-    pub fn reserves(_: &File) -> bool {
-        false
-    }
-
-    pub fn reserve(_: &File, _: u64, _: u64) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    pub fn cpu() -> Duration {
-        Duration::ZERO
-    }
+    #[cfg(not(target_os = "linux"))]
+    Duration::ZERO
 }
 
 #[cfg(test)]

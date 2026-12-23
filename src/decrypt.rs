@@ -6,6 +6,8 @@
 
 use crate::cenc::{header, refuse, Init, Keys, Refusal};
 use crate::job::{emit, end, fatal, Fail, ENDED};
+#[cfg(unix)]
+use crate::mapped::Mapped;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -272,7 +274,7 @@ enum Step {
 struct Output {
     file: File,
     #[cfg(unix)]
-    map: Option<Mapping>,
+    map: Option<Mapped>,
     writer: Mutex<()>,
 }
 
@@ -287,7 +289,8 @@ impl Output {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
             file.set_len(len)?;
-            let map = Mapping::new(&file, len);
+            // the workers write a file that the filesystem cannot map
+            let map = Mapped::new(&file, 0, len).ok();
             Ok(Output { file, map, writer: Mutex::new(()) })
         }
         #[cfg(not(unix))]
@@ -327,49 +330,6 @@ fn free_space(file: &File) -> Option<u64> {
     // SAFETY: a valid descriptor and a statvfs to fill
     (unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stat) } == 0)
         .then(|| u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
-}
-
-/// A shared writable mapping of a whole file.
-#[cfg(unix)]
-struct Mapping {
-    ptr: *mut u8,
-    len: usize,
-}
-
-// SAFETY: the workers write disjoint ranges of the mapping
-#[cfg(unix)]
-unsafe impl Sync for Mapping {}
-
-#[cfg(unix)]
-impl Mapping {
-    /// None when the filesystem cannot map the file: the workers then write it.
-    fn new(file: &File, len: u64) -> Option<Mapping> {
-        use std::os::fd::AsRawFd;
-        let len = usize::try_from(len).ok().filter(|&n| n > 0)?;
-        let (rw, shared) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED);
-        // SAFETY: a new mapping of len bytes of an open file, which Drop unmaps
-        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, rw, shared, file.as_raw_fd(), 0) };
-        (ptr != libc::MAP_FAILED).then_some(Mapping { ptr: ptr.cast(), len })
-    }
-
-    /// The size bytes at pos, which the caller alone may use.
-    ///
-    /// # Safety
-    /// No two live slices overlap.
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn slice(&self, pos: u64, size: usize) -> &mut [u8] {
-        let pos = pos as usize;
-        assert!(pos.checked_add(size).is_some_and(|end| end <= self.len));
-        std::slice::from_raw_parts_mut(self.ptr.add(pos), size)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: the mapping that new made, unmapped once
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
-    }
 }
 
 #[cfg(test)]

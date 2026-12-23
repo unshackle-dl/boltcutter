@@ -249,6 +249,32 @@ pub(crate) mod tests {
         Scratch(dir)
     }
 
+    /// Runs the test of this name again in a tmpfs of 1 MiB, which only a user namespace can mount, and counts the
+    /// disk errors among its events. The folder of the tmpfs in that run, None in the first one.
+    pub fn small_disk(name: &str, errors: usize) -> Option<PathBuf> {
+        if let Some(full) = std::env::var_os("BOLTCUTTER_FULL_DIR") {
+            return Some(full.into());
+        }
+        let free = std::process::Command::new("unshare").args(["-rm", "true"]).status();
+        if !free.is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no user namespace to mount a small file system");
+            return None;
+        }
+        let dir = scratch(&name.replace("::", "-"));
+        let child = std::process::Command::new("unshare")
+            .args(["-rm", "sh", "-c", r#"mount -t tmpfs -o size=1m none "$0" && exec "$@""#])
+            .arg(&*dir)
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("BOLTCUTTER_FULL_DIR", &*dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{:?}\n{stdout}\n{}", child.status, String::from_utf8_lossy(&child.stderr));
+        assert_eq!(stdout.matches(r#""kind":"disk""#).count(), errors, "{stdout}");
+        None
+    }
+
     /// The bytes of a test file of size bytes.
     pub(crate) fn body(size: usize) -> Arc<Vec<u8>> {
         Arc::new((0..size).map(|i| (i % 251) as u8).collect())
