@@ -18,7 +18,7 @@ mod parts;
 mod ranges;
 
 use fetch::{download, probe, reason, retry_after_secs, Client, Ctx, Grants, Heads, Route, Stop};
-use job::{dev_path, emit, end, fatal, report, Fail, Flag, Segment, Tuning, ENDED};
+use job::{dev_path, emit, end, fatal, report, Fail, Flag, Segment, Tuning, ENDED, ON_END};
 use part_file::Parts;
 use parts::{split_ranges, PartFail};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,15 @@ use std::time::{Duration, Instant};
 
 /// The running job and its id, which a grant line names.
 static CURRENT: Mutex<Option<(u64, Arc<Ctx>)>> = Mutex::new(None);
+
+/// Sets ENDED and cancels the running job under the lock that run_job takes to name its job, so no job misses both.
+fn end_running() {
+    let current = CURRENT.lock().unwrap();
+    ENDED.store(true, Ordering::SeqCst);
+    if let Some((_, ctx)) = current.as_ref() {
+        ctx.cancel.set();
+    }
+}
 
 /// An SSLCiphers adapter, sent as an array: its cipher list, the security level of its context, and the PEM chain and
 /// PKCS#8 key of the client certificate loaded into it.
@@ -556,6 +565,7 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
 
 #[tokio::main]
 async fn main() {
+    let _ = ON_END.set(end_running);
     const USAGE: &str =
         "usage: boltcutter [--protocol | --version | -V | --help | -h | decrypt], with JSON job lines (or one decrypt line) on stdin";
     let args: Vec<String> = std::env::args().skip(1).collect();

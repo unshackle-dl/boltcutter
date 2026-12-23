@@ -1,22 +1,24 @@
 //! What the modules share: the event writer and the end of the process, the tuning and segments of a job, a failed try
 //! and its error event, and a few small helpers.
 
-use crate::CURRENT;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 /// Set when stdin ends or a write to stdout fails: the parent is done with this process, which ends after its job.
 pub static ENDED: AtomicBool = AtomicBool::new(false);
 
+/// What end() runs, set once by main.rs, which holds the running job.
+pub static ON_END: OnceLock<fn()> = OnceLock::new();
+
 /// The parent is done with this process: cancel the running job.
 pub fn end() {
-    let current = CURRENT.lock().unwrap();
-    ENDED.store(true, Ordering::SeqCst);
-    if let Some((_, ctx)) = current.as_ref() {
-        ctx.cancel.set();
+    match ON_END.get() {
+        Some(end_running) => end_running(),
+        None => ENDED.store(true, Ordering::SeqCst),
     }
 }
 
