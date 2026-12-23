@@ -1,0 +1,122 @@
+//! The built binary as unshackle runs it: job lines on stdin, event lines on stdout.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+/// The requests an origin got: the number of the connection and the path of each.
+type Seen = Arc<Mutex<Vec<(usize, String)>>>;
+
+/// The body of each path, None for a 404.
+fn body(path: &str) -> Option<&'static str> {
+    match path {
+        "/0" => Some("first"),
+        "/1" => Some("second one"),
+        "/whole" => Some("a whole file"),
+        _ => None,
+    }
+}
+
+fn serve(mut stream: TcpStream, connection: usize, seen: &Seen) {
+    let mut path = String::new();
+    for line in BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok) {
+        if let Some(rest) = line.strip_prefix("GET ") {
+            path = rest.split(' ').next().unwrap().to_owned();
+        }
+        if !line.is_empty() {
+            continue;
+        }
+        seen.lock().unwrap().push((connection, path.clone()));
+        let (status, body) = body(&path).map_or(("404 Not Found", ""), |b| ("200 OK", b));
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        if stream.write_all(reply.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+/// A loopback HTTP/1.1 origin that keeps its connections open.
+fn origin() -> (u16, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Seen::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for (connection, stream) in listener.incoming().enumerate() {
+            let (stream, log) = (stream.unwrap(), log.clone());
+            std::thread::spawn(move || serve(stream, connection, &log));
+        }
+    });
+    (port, seen)
+}
+
+fn tuning() -> Value {
+    json!({
+        "max_attempts": 5, "outage_attempts": 9, "retry_wait": 0, "max_backoff": 60, "max_resumes": 50,
+        "min_resume_progress": 1048576, "request_chunk_size": 4194304, "min_request_chunk": 262144,
+        "connect_timeout": 10, "read_timeout": 30, "progress_window": 60, "range_parallel_min_size": 67108864,
+        "range_parallel_min_part_size": 4194304, "range_parallel_part_size": 16777216, "probe_drain_limit": 4096,
+        "hedge_factor": 3, "hedge_min_wait": 5, "hedge_stall_wait": 1, "submission_window": 2, "adaptive_tick": 0.5,
+        "adaptive_min": 2, "adaptive_error_burst": 3, "adaptive_gain": 0.05, "adaptive_wait": 8,
+        "tail_boost_max_per_cycle": 4, "tail_boost_min_segment_size": 8388608, "tail_boost_part_size": 4194304,
+        "fan_bytes": 1048576, "fan_max_h2": 16, "fan_max_h1": 4, "shared_writer_min_runners": 8
+    })
+}
+
+/// A segmented batch, a single URL and a refused one go through one process, one after another. Each job gives its
+/// events and then its done event, and the second job takes a connection of the first from the clients it left.
+#[test]
+fn jobs_in_events_out_and_the_next_job_keeps_the_connections() {
+    let (port, seen) = origin();
+    let dir = std::env::temp_dir().join(format!("boltcutter-jobs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_boltcutter"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the built binary starts");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut events = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .filter(|event| event["ev"] != "rate");
+    let mut run = |id: u64, segmented: bool, paths: &[&str]| {
+        let segments: Vec<Value> = (paths.iter().enumerate())
+            .map(|(i, p)| json!({"index": i, "url": format!("http://127.0.0.1:{port}/{p}"), "path": dir.join(p)}))
+            .collect();
+        let job = json!({"workers": 1, "segmented": segmented, "tuning": tuning(), "segments": segments});
+        writeln!(stdin, "{}", json!({"id": id, "job": job})).unwrap();
+        let mut got = Vec::new();
+        while got.last().is_none_or(|event: &Value| event["ev"] != "done") {
+            got.push(events.next().expect("the process ended before its job"));
+        }
+        got
+    };
+
+    let file = |index: usize, written: usize| json!({"ev": "file", "index": index, "written": written});
+    let done = |job: u64, ok: bool| json!({"ev": "done", "job": job, "ok": ok});
+    assert_eq!(run(7, true, &["0", "1"]), [file(0, 5), file(1, 10), done(7, true)]);
+    let whole = [json!({"ev": "total", "n": 12}), json!({"ev": "advance", "n": 12}), file(0, 12), done(8, true)];
+    assert_eq!(run(8, false, &["whole"]), whole);
+    let refused = run(9, false, &["missing"]);
+    let kinds: Vec<&str> = refused.iter().map(|event| event["ev"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["retry", "retry", "retry", "retry", "error", "done"]);
+    assert_eq!((&refused[4]["status"], &refused[5]), (&json!(404), &done(9, false)));
+
+    for path in ["0", "1", "whole"] {
+        assert_eq!(std::fs::read_to_string(dir.join(path)).unwrap(), body(&format!("/{path}")).unwrap());
+    }
+    assert!(!dir.join("missing").exists());
+    let seen = seen.lock().unwrap().clone();
+    let paths: Vec<&str> = seen.iter().map(|(_, path)| path.as_str()).collect();
+    assert_eq!(paths[..4], ["/0", "/1", "/whole", "/missing"]);
+    assert!(seen[..2].iter().any(|(connection, _)| *connection == seen[2].0), "no kept connection: {seen:?}");
+
+    // the end of stdin ends the process
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
