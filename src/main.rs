@@ -17,7 +17,9 @@ mod part_file;
 mod parts;
 mod ranges;
 
-use fetch::{download, probe, reason, retry_after_secs, Client, Ctx, Grants, Heads, Route, Stop};
+use fetch::{
+    download, probe, reason, rename, resume, retry_after_secs, Client, Ctx, Grants, Heads, Partial, Route, Stop,
+};
 use job::{dev_path, emit, end, fatal, report, Fail, Flag, Segment, Tuning, ENDED, ON_END};
 use part_file::Parts;
 use parts::{split_ranges, PartFail};
@@ -210,21 +212,26 @@ fn ten() -> usize {
 }
 
 /// Pre-size the save path beside an empty .!dev control file, then download the parts into their offsets, one client
-/// each. True when every part arrived, false on a cancel. The error is the first part failure, with the bytes before
-/// the first part that is not complete.
-async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u64) -> Result<bool, (Fail, u64)> {
+/// each. True when every part arrived, false on a cancel. The error is the first part failure, with what the parts leave
+/// to a sequential download.
+async fn ranged(
+    ctx: Arc<Ctx>,
+    clients: Vec<Client>,
+    seg: Arc<Segment>,
+    size: u64,
+) -> Result<bool, (Fail, Option<Box<Partial>>)> {
     let t = &ctx.tuning;
     let save = &seg.path;
     if let Some(parent) = save.parent() {
-        fs::create_dir_all(parent).map_err(|e| (Fail::file(e, parent), 0))?;
+        fs::create_dir_all(parent).map_err(|e| (Fail::file(e, parent), None))?;
     }
     let control = dev_path(save);
-    fs::write(&control, b"").map_err(|e| (Fail::file(e, &control), 0))?;
+    fs::write(&control, b"").map_err(|e| (Fail::file(e, &control), None))?;
     let target =
         t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(clients.len() as u64)));
     let ranges = split_ranges(size, None, target);
     let runners = clients.len().min(ranges.len());
-    let parts = Parts::create(save.clone(), size, ranges, runners, t).map_err(|fail| (fail, 0))?;
+    let parts = Parts::create(save.clone(), size, ranges, runners, t).map_err(|fail| (fail, None))?;
     let parts = Arc::new(parts);
     emit(serde_json::json!({"ev": "total", "n": size}));
     let tasks: Vec<_> = clients
@@ -248,13 +255,15 @@ async fn ranged(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Arc<Segment>, size: u6
             }
         }
     }
-    first.map_or(Ok(!ctx.cancel.is_set()), |fail| Err((fail, parts.whole())))
+    let Some(fail) = first else { return Ok(!ctx.cancel.is_set()) };
+    let partial = Partial { bytes: parts.whole(), total: size, etag: parts.etag.get().cloned().flatten() };
+    Err((fail, Some(Box::new(partial))))
 }
 
-/// Makes the first n bytes of a ranged download the .!dev partial that a sequential download resumes.
-fn keep(save: &std::path::Path, n: u64) -> std::io::Result<()> {
-    fs::OpenOptions::new().write(true).open(save)?.set_len(n)?;
-    fs::rename(save, dev_path(save))
+/// Makes the first n bytes of a ranged download the .!dev partial that a sequential download resumes; true when it did.
+async fn keep(save: &std::path::Path, n: u64) -> bool {
+    let cut = fs::OpenOptions::new().write(true).open(save).and_then(|file| file.set_len(n));
+    cut.is_ok() && rename(save, &dev_path(save)).await.is_ok()
 }
 
 /// The CA bundle, the client certificate of the job and that of each SSLCiphers adapter, read once for every client.
@@ -401,11 +410,16 @@ const PROTOCOL: u32 = 9;
 /// sequential one, from the first gap.
 async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bool) -> bool {
     let seg = Arc::new(seg);
+    let mut left = None;
     if ranged_ok {
-        if let Some(size) = probe(&clients[0], &clients[1 % clients.len()], &ctx, &seg)
-            .await
-            .filter(|&n| n >= ctx.tuning.range_parallel_min_size)
-        {
+        let probed = match probe(&clients[0], &clients[1 % clients.len()], &ctx, &seg).await {
+            Ok(size) => size,
+            Err(fail) => {
+                report(seg.index, &fail);
+                return false;
+            }
+        };
+        if let Some(size) = probed.filter(|&n| n >= ctx.tuning.range_parallel_min_size) {
             match ranged(ctx.clone(), clients.clone(), seg.clone(), size).await {
                 // a cancel leaves the hole-filled file beside its control file, which the next run starts over
                 Ok(done) => {
@@ -415,11 +429,18 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
                     }
                     return done || ctx.cancel.is_set();
                 }
-                Err((fail, whole)) => {
-                    let resumes = whole > 0 && !fail.permanent() && !ctx.cancel.is_set();
-                    if !resumes || keep(&seg.path, whole).is_err() {
+                Err((fail, partial)) => {
+                    if let Some(p) = partial.filter(|p| p.bytes > 0 && !fail.permanent() && !ctx.cancel.is_set()) {
+                        if keep(&seg.path, p.bytes).await {
+                            left = Some(p);
+                        }
+                    }
+                    if left.is_none() {
                         let _ = fs::remove_file(&seg.path);
-                        let _ = fs::remove_file(dev_path(&seg.path));
+                        // a file with no .!dev beside it counts as complete, so one that stays keeps its .!dev
+                        if !seg.path.exists() {
+                            let _ = fs::remove_file(dev_path(&seg.path));
+                        }
                     }
                     if ctx.cancel.is_set() {
                         return true;
@@ -428,7 +449,7 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
                         "ev": "ranged_failed", "kind": fail.kind, "status": fail.status, "message": fail.message,
                         "head": fail.head,
                     }));
-                    if fail.permanent() {
+                    if fail.permanent() || fail.fatal() {
                         report(seg.index, &fail);
                         return false;
                     }
@@ -436,7 +457,11 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
             }
         }
     }
-    match download(&clients[0], &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel), None).await {
+    let got = match left {
+        Some(left) => resume(&clients[0], &ctx, &seg, *left).await,
+        None => download(&clients[0], &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel), None).await,
+    };
+    match got {
         Ok(Some(n)) => {
             emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
             true
@@ -655,6 +680,7 @@ async fn main() {
 mod tests {
     use super::*;
     use crate::job::tests::{body, scratch, TUNING};
+    use crate::parts::tests::{origin, version, Serve};
     use std::io::Write;
 
     fn job(extra: &str) -> Job {
@@ -703,11 +729,139 @@ mod tests {
         assert!(!dev_path(&path).exists());
     }
 
+    /// The state of a job of one URL that splits a file into parts of 10 bytes.
+    fn in_tens() -> Ctx {
+        let mut ctx = Ctx { segmented: false, ..fetch::tests::ctx() };
+        (ctx.tuning.max_attempts, ctx.tuning.retry_wait) = (2, 0.0);
+        (ctx.tuning.range_parallel_min_size, ctx.tuning.range_parallel_min_part_size) = (1, 10);
+        ctx.tuning.range_parallel_part_size = 10;
+        ctx
+    }
+
+    /// Runs single() with one client on a file of 40 bytes, from an origin that answers by plan. Gives whether it went
+    /// well, the file and the range start of each request.
+    async fn forty(
+        ctx: Ctx,
+        ranged: bool,
+        plan: impl Fn(Option<u64>, usize) -> Serve + Send + Sync + 'static,
+    ) -> (bool, Option<Vec<u8>>, Vec<Option<u64>>) {
+        let (port, starts) = origin(body(40), plan);
+        let dir = scratch(&format!("forty-{port}"));
+        let path = dir.join("file");
+        let url = format!("http://127.0.0.1:{port}/file");
+        let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
+        let ok = single(Arc::new(ctx), vec![fetch::tests::client()], seg, ranged).await;
+        let starts = starts.lock().unwrap().clone();
+        (ok, fs::read(&path).ok(), starts)
+    }
+
+    /// The first answer is cut after 20 bytes and the next ones come from the same or another version of the file: a
+    /// resume joins only the bytes of one version.
+    #[tokio::test]
+    async fn a_resume_that_gets_another_version_of_the_file_starts_over() {
+        for (next, requests) in [
+            (Serve::Fast, vec![None, Some(20)]),
+            (Serve::Longer, vec![None, Some(20), None]),
+            (Serve::Changed, vec![None, Some(20), None]),
+        ] {
+            let mut ctx = in_tens();
+            ctx.tuning.max_attempts = 3;
+            let plan = move |start: Option<u64>, nth| if (start, nth) == (None, 0) { Serve::Cut(20) } else { next };
+            let (ok, file, starts) = forty(ctx, false, plan).await;
+            assert!(ok, "{next:?}: {starts:?}");
+            assert!(file.unwrap() == *version(&body(40), next), "{next:?}: wrong bytes");
+            assert_eq!(starts, requests, "{next:?}");
+        }
+    }
+
+    /// Two servers of one host give the same file their own ETag, and each whole answer is cut: one restart, then the
+    /// resume goes on.
+    #[tokio::test]
+    async fn a_file_with_two_etags_starts_over_only_once() {
+        let mut ctx = in_tens();
+        ctx.tuning.max_attempts = 4;
+        let plan = |start: Option<u64>, _| if start.is_none() { Serve::Cut(20) } else { Serve::Retagged };
+        let (ok, file, starts) = forty(ctx, false, plan).await;
+        assert!(ok && file.unwrap() == *body(40), "{starts:?}");
+        assert_eq!(starts, [None, Some(20), None, Some(20)]);
+    }
+
+    /// A server that goes from one version to the other on each request ends in a failure within the retry budget,
+    /// also when each try gets enough bytes to earn new attempts.
+    #[tokio::test]
+    async fn a_file_that_changes_on_each_request_fails_within_the_retry_budget() {
+        for (min_progress, requests) in [(u64::MAX, 5), (1, 8)] {
+            let mut ctx = in_tens();
+            (ctx.tuning.max_attempts, ctx.tuning.max_resumes) = (5, 2);
+            ctx.tuning.min_resume_progress = min_progress;
+            let plan = |start: Option<u64>, _| if start.is_none() { Serve::Cut(20) } else { Serve::Longer };
+            let (ok, file, starts) = forty(ctx, false, plan).await;
+            assert!(!ok && file.is_none(), "{starts:?}");
+            assert_eq!(starts.len(), requests, "{starts:?}");
+        }
+    }
+
+    /// The file changes on the server after its first two parts: the sequential download that follows them starts over
+    /// and joins no bytes of the two versions.
+    #[tokio::test]
+    async fn a_file_that_changed_during_its_parts_downloads_again_whole() {
+        for (failure, next) in [(Serve::Longer, Serve::Longer), (Serve::Refuse(500), Serve::Changed)] {
+            let plan = move |start: Option<u64>, nth| match start {
+                Some(20) if nth < 2 => failure,
+                Some(start) if start < 20 => Serve::Fast,
+                _ => next,
+            };
+            let (ok, file, starts) = forty(in_tens(), true, plan).await;
+            assert!(ok, "{next:?}: {starts:?}");
+            assert!(file.unwrap() == *version(&body(40), next), "{next:?}: wrong bytes");
+            assert_eq!(starts, [Some(0), Some(0), Some(10), Some(20), Some(20), Some(20), None], "{next:?}");
+        }
+    }
+
+    /// A part cut after 5 of its bytes leaves them to the sequential download too, through each kind of writer.
+    #[tokio::test]
+    async fn a_part_cut_short_leaves_its_bytes_to_the_sequential_download() {
+        for shared in [1, usize::MAX] {
+            let mut ctx = in_tens();
+            ctx.tuning.shared_writer_min_runners = shared;
+            let plan = |start: Option<u64>, nth| match start {
+                Some(10) => Serve::Cut(5),
+                Some(15) if nth == 0 => Serve::Refuse(500),
+                _ => Serve::Fast,
+            };
+            let (ok, file, starts) = forty(ctx, true, plan).await;
+            assert!(ok && file.unwrap() == *body(40), "{starts:?}");
+            assert_eq!(starts, [Some(0), Some(0), Some(10), Some(15), Some(15)]);
+        }
+    }
+
+    /// A failure that a retry would repeat ends the file: no sequential download follows the parts, and the partial
+    /// stays for the next run. The same holds for the request that asks for the size.
+    #[tokio::test]
+    async fn a_fatal_failure_of_the_size_request_or_a_part_starts_no_sequential_download() {
+        for (verdicts, partial) in [(vec!["stop"], None), (vec!["go", "go", "stop"], Some(body(40)[..10].to_vec()))] {
+            let ctx = Arc::new(Ctx { heads: Some(Heads::default()), ..in_tens() });
+            let (port, starts) = origin(body(40), |_, _| Serve::Fast);
+            let dir = scratch("fatal");
+            let path = dir.join("file");
+            let url = format!("http://127.0.0.1:{port}/file");
+            let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
+            let done = tokio::spawn(single(ctx.clone(), vec![fetch::tests::client()], seg, true));
+            for verdict in &verdicts {
+                fetch::tests::answer(&ctx, verdict).await;
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(5), done).await;
+            assert!(!ended.expect("another request waits for its verdict").unwrap());
+            assert_eq!(starts.lock().unwrap().len(), verdicts.len());
+            assert!(!path.exists());
+            assert_eq!(fs::read(dev_path(&path)).ok(), partial);
+        }
+    }
+
     /// One part of a single URL falls to a crawl after 256 KiB: an idle runner races the rest of it on another
     /// connection, and no byte counts twice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_crawling_part_of_one_url_is_raced_on_another_connection() {
-        use parts::tests::{origin, Serve};
         let (size, part) = (4usize << 20, 1u64 << 20);
         let data = body(size);
         let (port, starts) = origin(data.clone(), move |start, nth| {
@@ -743,7 +897,6 @@ mod tests {
     /// HEDGE_MIN_WAIT on another connection, and the parts follow. A server slow to answer gets no second one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_size_request_with_no_answer_gets_a_second_one() {
-        use parts::tests::{origin, Serve};
         for (hung, late) in [(true, false), (false, true)] {
             let (size, part) = (4usize << 20, 1u64 << 20);
             let data = body(size);

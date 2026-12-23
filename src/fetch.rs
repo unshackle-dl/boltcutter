@@ -787,7 +787,8 @@ fn start(ctx: &Ctx, save: &Path, tmp: &Path) -> Result<Start, Fail> {
         if !tmp.exists() {
             return Ok(Start::Done(file_len(save)));
         }
-        let _ = fs::remove_file(tmp);
+        // emptied, not removed: a save that cannot be removed would count as complete with no partial beside it
+        let _ = fs::write(tmp, b"");
         let _ = fs::remove_file(save);
         return Ok(Start::At(0));
     }
@@ -810,7 +811,12 @@ struct Transfer<'a> {
     item_range: bool,
     budget: Budget,
     started: Instant,
+    /// The complete length and the ETag of the file that the bytes on disk came from, which a resume must match.
     known_total: Option<u64>,
+    etag: Option<String>,
+    /// A resume started over at another ETag. The servers of one host can give the same file different ETags, so from
+    /// then on only the length must match.
+    retagged: bool,
     /// The total and advance events of a whole file went out.
     seeded: bool,
     /// The bytes of this try, or of the whole part for a part.
@@ -820,7 +826,34 @@ struct Transfer<'a> {
     secured: u64,
 }
 
-impl Transfer<'_> {
+impl<'a> Transfer<'a> {
+    /// A whole file from its first byte.
+    fn new(client: &'a Client, ctx: &'a Ctx, seg: &'a Segment, save: &'a Path, stop: Stop<'a>) -> Self {
+        let headers = request_headers(ctx, seg);
+        Transfer {
+            client,
+            ctx,
+            seg,
+            save,
+            tmp: dev_path(save),
+            part: None,
+            piece: None,
+            stop,
+            finish: None,
+            item_range: header(&headers, "range").is_some(),
+            headers,
+            budget: Budget::new(),
+            started: Instant::now(),
+            known_total: None,
+            etag: None,
+            retagged: false,
+            seeded: false,
+            written: 0,
+            resume_offset: 0,
+            secured: 0,
+        }
+    }
+
     fn mode(&self) -> Mode {
         match self.part {
             Some((offset, end)) => Mode::Part(offset, end),
@@ -899,18 +932,21 @@ impl Transfer<'_> {
             head.encoded(),
             self.known_total,
         );
-        self.known_total = ans.total;
+        let changed = matches!((&self.etag, &head.etag), (Some(known), Some(got)) if known != got);
         match ans.verdict {
+            Verdict::Append | Verdict::Finished if changed && !self.retagged => {
+                let fail = self.restart(format!("resume from byte {resume_start} got another ETag"));
+                self.retagged = self.etag.is_none();
+                return Err(fail);
+            }
             Verdict::Finished => {
                 drop(resp);
                 return self.finished().await;
             }
-            Verdict::Restart => {
-                let _ = fs::remove_file(&self.tmp);
-                return Err(Fail::io(ans.reason));
-            }
+            Verdict::Restart => return Err(self.restart(ans.reason)),
             _ => {}
         }
+        self.known_total = ans.total;
         if status >= 400 {
             return Err(head.failure());
         }
@@ -924,6 +960,9 @@ impl Transfer<'_> {
         let resumed = ans.verdict == Verdict::Append;
         if self.part.is_none() && !resumed {
             self.resume_offset = 0;
+        }
+        if !resumed || self.etag.is_none() {
+            self.etag.clone_from(&head.etag);
         }
         self.secured = self.kept();
         self.seed(resumed, ans.length);
@@ -955,6 +994,17 @@ impl Transfer<'_> {
             return Err(fail);
         }
         self.settle(&head, ans.length, chunk_end, resume_start).await
+    }
+
+    /// Empties the partial, so that the next try gets the whole file. A partial that keeps its bytes keeps its length
+    /// and ETag too, so that no later resume adds the bytes of another file to it.
+    fn restart(&mut self, reason: String) -> Fail {
+        self.seeded = false;
+        // a program that only refuses the removal of the file still lets it be emptied
+        if fs::write(&self.tmp, b"").is_ok() {
+            (self.known_total, self.etag) = (None, None);
+        }
+        Fail::io(reason)
     }
 
     /// The body of a merged segment into memory, which goes to the merge once its claim is won. A body cut short goes
@@ -1168,6 +1218,21 @@ impl Transfer<'_> {
     }
 }
 
+/// What the ranged parts of a file leave to a sequential download: the bytes from its start in its .!dev partial, and
+/// the complete length and ETag of the file they came from.
+pub struct Partial {
+    pub bytes: u64,
+    pub total: u64,
+    pub etag: Option<String>,
+}
+
+/// download() of a whole file from the partial that its ranged parts left.
+pub async fn resume(client: &Client, ctx: &Ctx, seg: &Segment, left: Partial) -> Result<Option<u64>, Fail> {
+    let mut transfer = Transfer::new(client, ctx, seg, &seg.path, Stop::new(&ctx.cancel));
+    (transfer.resume_offset, transfer.known_total, transfer.etag) = (left.bytes, Some(left.total), left.etag);
+    run(transfer).await
+}
+
 /// download(): the file at save, or with piece the bytes of a ranged part written at their offset in the pre-sized
 /// save path, with only advance events; a racer gives up at its first failure. Some(bytes) once it is complete, None when stop
 /// ends it first. With finish, the complete file goes to finish.to instead of save, and only after its claim is won.
@@ -1180,11 +1245,10 @@ pub async fn download(
     stop: Stop<'_>,
     finish: Option<Finish<'_>>,
 ) -> Result<Option<u64>, Fail> {
-    let part = piece.map(|p| p.range());
-    let tmp = dev_path(save);
-    let resume_offset = match part {
-        Some(_) => 0,
-        None => match start(ctx, save, &tmp)? {
+    let mut transfer = Transfer::new(client, ctx, seg, save, stop);
+    (transfer.part, transfer.piece, transfer.finish) = (piece.map(|p| p.range()), piece, finish);
+    if piece.is_none() {
+        transfer.resume_offset = match start(ctx, save, &transfer.tmp)? {
             Start::Done(n) if finish.is_none() => return Ok(Some(n)),
             Start::Done(n) => {
                 return match complete(finish, save, save, n).await? {
@@ -1194,29 +1258,14 @@ pub async fn download(
                 }
             }
             Start::At(n) => n,
-        },
-    };
-    let headers = request_headers(ctx, seg);
-    let mut transfer = Transfer {
-        client,
-        ctx,
-        seg,
-        save,
-        tmp,
-        part,
-        piece,
-        stop,
-        finish,
-        item_range: header(&headers, "range").is_some(),
-        headers,
-        budget: Budget::new(),
-        started: Instant::now(),
-        known_total: None,
-        seeded: false,
-        written: 0,
-        resume_offset,
-        secured: 0,
-    };
+        };
+    }
+    run(transfer).await
+}
+
+/// The tries of one download().
+async fn run(mut transfer: Transfer<'_>) -> Result<Option<u64>, Fail> {
+    let (stop, piece) = (transfer.stop, transfer.piece);
     loop {
         if stop.now() {
             return Ok(None);
@@ -1243,8 +1292,8 @@ pub async fn download(
 
 /// The complete length when bytes=0-0 gets a 206 with a numeric Content-Range total and no content
 /// coding. A small body is drained within the read timeout, so the connection can go back to the pool. A stop ends
-/// the probe with None.
-pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) -> Option<u64> {
+/// the probe with None, and only a fatal failure is an error.
+pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) -> Result<Option<u64>, Fail> {
     let mut hdrs = request_headers(ctx, seg);
     set_header(&mut hdrs, "Range", "bytes=0-0".into());
     let stop = Stop::new(&ctx.cancel);
@@ -1261,8 +1310,12 @@ pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) ->
                     r = &mut second => if r.is_ok() { r } else { first.await },
                 }
             }
-        }
-        .ok()?;
+        };
+        let resp = match resp {
+            Ok(resp) => resp,
+            Err(fail) if fail.fatal() => return Err(fail),
+            Err(_) => return Ok(None),
+        };
         let head = Head::read(&resp);
         let partial = head.status.as_u16() == 206;
         let usable = partial && !head.encoded();
@@ -1275,11 +1328,11 @@ pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) ->
         if partial && declared > 0 && declared <= ctx.tuning.probe_drain_limit {
             let _ = tokio::time::timeout(Duration::from_secs_f64(ctx.tuning.read_timeout), resp.bytes()).await;
         }
-        total
+        Ok(total)
     };
     tokio::select! {
         total = probed => total,
-        () = stop.wait() => None,
+        () = stop.wait() => Ok(None),
     }
 }
 
@@ -1644,7 +1697,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn answer(ctx: &Ctx, verdict: &str) {
+    pub(crate) async fn answer(ctx: &Ctx, verdict: &str) {
         let n = waiting(ctx).await;
         ctx.heads.as_ref().unwrap().answer(n, verdict.to_owned(), None);
     }
@@ -1922,6 +1975,19 @@ pub(crate) mod tests {
         assert!(Stop::new(&cancel).nap(30.0).await);
         assert!(started.elapsed() < Duration::from_secs(5));
     }
+    /// The .!dev beside a save goes on marking it as unfinished, also when the save cannot be removed.
+    #[test]
+    fn a_save_beside_its_partial_starts_over_and_keeps_an_empty_partial() {
+        let dir = scratch("both");
+        let (save, tmp) = (dir.join("file"), dev_path(&dir.join("file")));
+        fs::write(&save, b"save").unwrap();
+        fs::write(&tmp, b"partial").unwrap();
+        assert!(matches!(start(&ctx(), &save, &tmp), Ok(Start::At(0))));
+        assert!(!save.exists());
+        assert_eq!(file_len(&tmp), 0);
+        assert!(tmp.exists());
+    }
+
     /// A loopback origin that answers each request with a 206 of bytes 0-0 out of 100 and a Content-Length of 1, and
     /// then sends no body. Gives the port and the count of heads sent.
     fn stalled_probe() -> (u16, Arc<AtomicU32>) {
@@ -1966,7 +2032,7 @@ pub(crate) mod tests {
         let mut ctx = ctx();
         ctx.tuning.read_timeout = 0.4;
         let got = tokio::time::timeout(Duration::from_secs(10), probe(&client, &client, &ctx, &seg)).await;
-        assert_eq!(got.expect("the probe waits for a body that never comes"), Some(100));
+        assert_eq!(got.expect("the probe waits for a body that never comes").ok(), Some(Some(100)));
         ctx.tuning.read_timeout = 600.0;
         let ctx = Arc::new(ctx);
         let task_ctx = ctx.clone();
@@ -2015,7 +2081,7 @@ pub(crate) mod tests {
         reach(&closed, 1).await;
         ctx.cancel.set();
         let got = tokio::time::timeout(Duration::from_secs(10), probed).await;
-        assert_eq!(got.expect("the cancel does not end the probe").unwrap(), None);
+        assert_eq!(got.expect("the cancel does not end the probe").unwrap().ok(), Some(None));
     }
 
     /// A loopback HTTPS origin whose self-signed certificate has a 2048-bit RSA key, too weak for security level 3. It

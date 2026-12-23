@@ -240,7 +240,7 @@ pub struct Parts {
     /// The bytes per second of each complete part.
     pub speeds: Mutex<Vec<f64>>,
     /// The ETag of the first answer, which the answer to a racer must match.
-    etag: OnceLock<Option<String>>,
+    pub etag: OnceLock<Option<String>>,
     /// A race failed, so no other race starts against this host.
     pub refused: AtomicBool,
     /// The runners that look for a part to race.

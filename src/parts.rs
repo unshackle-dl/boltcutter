@@ -24,10 +24,11 @@ impl Parts {
         self.parts.len()
     }
 
-    /// The bytes before the first part that is not complete.
+    /// The bytes from the start of the file with no gap: the complete parts and the front of the first open one.
+    /// Only once every runner ended: until then a front still grows.
     pub fn whole(&self) -> u64 {
         let gap = self.parts.iter().find(|p| !p.done.is_set());
-        gap.map_or(self.size, |p| p.range.0)
+        gap.map_or(self.size, |p| *lock(&p.front))
     }
 
     /// Downloads the next part not taken yet until none is left, then, with wait, races slow parts while one is open; a
@@ -229,14 +230,27 @@ pub(crate) mod tests {
         /// The first bytes at once, then 4 KiB each 100 ms.
         Crawl(u64),
         Refuse(u16),
-        /// Another ETag.
+        /// Another version of the file of the same length, with another ETag.
         Changed,
-        /// Another complete length.
+        /// The same file with another ETag.
+        Retagged,
+        /// Another version of the file, one byte longer, with the same ETag.
         Longer,
+        /// The first bytes, then the end of the connection.
+        Cut(u64),
         /// No answer at all on a connection it accepts.
         Hang,
         /// The head after 1.5 s, then the body at once.
         Late,
+    }
+
+    /// The file that an origin of body answers from.
+    pub(crate) fn version(body: &Arc<Vec<u8>>, answer: Serve) -> Arc<Vec<u8>> {
+        match answer {
+            Serve::Changed => Arc::new(body.iter().map(|b| !b).collect()),
+            Serve::Longer => Arc::new(body.iter().map(|b| !b).chain([0]).collect()),
+            _ => body.clone(),
+        }
     }
 
     /// Serves the first request for the part from start to end once a racer asks for it, with a 503, and each racer
@@ -288,19 +302,16 @@ pub(crate) mod tests {
                         seen.push(start);
                         seen.iter().filter(|&&s| s == start).count() - 1
                     };
+                    let answer = plan(start, nth);
+                    let body = version(&body, answer);
                     let size = body.len() as u64;
                     let (from, to) = range.map_or((0, size - 1), |(a, b)| (a, b.unwrap_or(size - 1).min(size - 1)));
-                    let answer = plan(start, nth);
                     match answer {
                         Serve::Hang => return std::thread::sleep(Duration::from_secs(60)),
                         Serve::Late => std::thread::sleep(Duration::from_millis(1500)),
                         _ => {}
                     }
-                    let (etag, total) = match answer {
-                        Serve::Changed => ("\"v2\"", size),
-                        Serve::Longer => ("\"v1\"", size + 1),
-                        _ => ("\"v1\"", size),
-                    };
+                    let etag = if matches!(answer, Serve::Changed | Serve::Retagged) { "\"v2\"" } else { "\"v1\"" };
                     let head = match answer {
                         Serve::Refuse(code) => format!(
                             "HTTP/1.1 {code} X\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -309,7 +320,7 @@ pub(crate) mod tests {
                             "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
                         ),
                         _ => format!(
-                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Range: bytes {from}-{to}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Range: bytes {from}-{to}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             to - from + 1
                         ),
                     };
@@ -318,10 +329,10 @@ pub(crate) mod tests {
                     }
                     let data = &body[from as usize..=to as usize];
                     let fast = match answer {
-                        Serve::Crawl(after) => (after as usize).min(data.len()),
+                        Serve::Crawl(after) | Serve::Cut(after) => (after as usize).min(data.len()),
                         _ => data.len(),
                     };
-                    if stream.write_all(&data[..fast]).is_err() {
+                    if stream.write_all(&data[..fast]).is_err() || matches!(answer, Serve::Cut(_)) {
                         return;
                     }
                     for piece in data[fast..].chunks(4096) {

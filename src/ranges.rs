@@ -120,7 +120,7 @@ fn part_answer(
     answer(Verdict::Write, total, length)
 }
 
-fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: bool, mut total: Option<u64>) -> Answer {
+fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: bool, total: Option<u64>) -> Answer {
     let start = request_range(value).map_or(0, |r| r.0);
     if start > 0 && status == 416 {
         let complete = unsatisfied_length(header);
@@ -139,9 +139,6 @@ fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: b
     if start > 0 && status == 206 {
         if let Some((s, _, t)) = cr {
             if s == start {
-                if t.is_some() {
-                    total = t;
-                }
                 if encoded {
                     return refuse(
                         Verdict::Restart,
@@ -150,18 +147,27 @@ fn resume_answer(value: &str, status: u16, header: &str, length: u64, encoded: b
                         format!("resume from byte {start} came back content-encoded"),
                     );
                 }
-                return answer(Verdict::Append, total, length);
+                return match (t, total) {
+                    (Some(t), Some(known)) if t != known => refuse(
+                        Verdict::Restart,
+                        None,
+                        length,
+                        format!("resume from byte {start} got a file of {t} bytes, not {known}"),
+                    ),
+                    _ => answer(Verdict::Append, t.or(total), length),
+                };
             }
         }
-        let whole = matches!(cr, Some((0, e, Some(t))) if t > 0 && e == t - 1);
-        if !whole {
-            return refuse(
+        return match cr {
+            // the whole file, whose length a later resume must match
+            Some((0, e, Some(t))) if t > 0 && e == t - 1 => answer(Verdict::Write, Some(t), length),
+            _ => refuse(
                 Verdict::Restart,
                 None,
                 length,
                 format!("resume from byte {start} got Content-Range {}", fmt_cr(cr)),
-            );
-        }
+            ),
+        };
     }
     if status == 200 {
         return answer(Verdict::Write, if length > 0 { Some(length) } else { None }, length);
@@ -325,11 +331,13 @@ mod tests {
             (Resume, Some("bytes=40-"), 416, Some("bytes */100"), 0, false, None, Restart, None, 0, "resume from byte 40 got a 416, complete length 100"),
             (Resume, Some("bytes=40-"), 416, None, 0, false, None, Restart, None, 0, "resume from byte 40 got a 416, complete length None"),
             (Resume, Some("bytes=40-"), 206, Some("bytes 40-99/100"), 60, false, None, Append, Some(100), 60, ""),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 40-99/100"), 60, false, Some(100), Append, Some(100), 60, ""),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 40-119/120"), 80, false, Some(100), Restart, None, 80, "resume from byte 40 got a file of 120 bytes, not 100"),
             (Resume, Some("bytes=40-"), 206, Some("BYTES 40-99/*"), 0, false, Some(100), Append, Some(100), 0, ""),
             (Resume, Some("bytes=40-59"), 206, Some("bytes 40-59/100"), 0, false, None, Append, Some(100), 0, ""),
             (Resume, Some("bytes=40-"), 206, Some("bytes 40-99/100"), 0, true, None, Restart, None, 0, "resume from byte 40 came back content-encoded"),
             (Resume, Some("bytes=40-"), 206, Some("bytes 0-99/100"), 0, false, None, Write, Some(100), 0, ""),
-            (Resume, Some("bytes=40-"), 206, Some("bytes 0-99/100"), 0, false, Some(120), Write, Some(120), 0, ""),
+            (Resume, Some("bytes=40-"), 206, Some("bytes 0-99/100"), 0, false, Some(120), Write, Some(100), 0, ""),
             (Resume, Some("bytes=40-"), 206, Some("bytes 0-49/100"), 0, false, None, Restart, None, 0, "resume from byte 40 got Content-Range (0, 49, 100)"),
             (Resume, Some("bytes=40-"), 206, Some("bytes 30-99/100"), 0, false, None, Restart, None, 0, "resume from byte 40 got Content-Range (30, 99, 100)"),
             (Resume, Some("bytes=40-"), 206, Some("bytes 0-99/*"), 0, false, None, Restart, None, 0, "resume from byte 40 got Content-Range (0, 99, None)"),
