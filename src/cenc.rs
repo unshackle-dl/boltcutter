@@ -492,6 +492,30 @@ impl Init {
     ) -> Result<(u64, u64), Refusal> {
         let m = frag.moof;
         let boxes = children(m, traf.body, traf.end)?;
+        let head = self.tfhd(frag, &boxes, prev_end)?;
+        let (runs, total) = truns(m, &boxes, head.default_size)?;
+        frag.left =
+            frag.left.checked_sub(total).ok_or_else(|| bad(format!("a moof of more than {MAX_SAMPLES} samples")))?;
+        let found = AuxBoxes::read(m, &boxes, free)?;
+        let Some(entry) = head.entry else {
+            // a clear sample entry: its samples pass through, but they still place the data of the next traf
+            let end = walk(m, &runs, head.base, |_, _| Ok(()))?;
+            kids.push(Vec::new());
+            return Ok((0, end));
+        };
+        let mut samples = Samples::new(frag, &head, entry, found, total)?;
+        let mut decrypted = 0;
+        let end = walk(m, &runs, head.base, |start, end| {
+            decrypted += samples.sample(self, frag, start, end)?;
+            Ok(())
+        })?;
+        kids.push(samples.finish()?);
+        Ok((decrypted, end))
+    }
+
+    /// Reads the tfhd among the boxes of a traf; prev_end is where the data of the traf before it ended.
+    fn tfhd(&self, frag: &Frag, boxes: &[Bx], prev_end: Option<u64>) -> Result<Tfhd<'_>, Refusal> {
+        let m = frag.moof;
         let tfhd = boxes.iter().find(|b| b.is(b"tfhd")).ok_or_else(|| bad("a traf with no tfhd"))?;
         let tf = flags(m, tfhd.body)?;
         let id = u32_at(m, tfhd.body + 4)?;
@@ -525,29 +549,72 @@ impl Init {
             .checked_sub(1)
             .and_then(|i| track.entries.get(i))
             .ok_or_else(|| bad(format!("a tfhd names sample entry {sdi} of {}", track.entries.len())))?;
-        let mut runs = Vec::new();
-        let mut total = 0u64;
-        for trun in boxes.iter().filter(|b| b.is(b"trun")) {
-            let run = Run::read(m, trun, default_size)?;
-            total += u64::from(run.count);
-            runs.push(run);
+        Ok(Tfhd { id, track, base, entry, default_size })
+    }
+}
+
+/// What the tfhd of a traf gives: its track, where its data starts, its sample entry and its default sample size.
+struct Tfhd<'t> {
+    id: u32,
+    track: &'t Track,
+    base: u64,
+    entry: Option<Entry>,
+    default_size: u32,
+}
+
+/// The truns of a traf, whose samples with no size of their own have default_size, and their sample count.
+fn truns(m: &[u8], boxes: &[Bx], default_size: u32) -> Result<(Vec<Run>, u64), Refusal> {
+    let mut runs = Vec::new();
+    let mut total = 0u64;
+    for trun in boxes.iter().filter(|b| b.is(b"trun")) {
+        let run = Run::read(m, trun, default_size)?;
+        total += u64::from(run.count);
+        runs.push(run);
+    }
+    Ok((runs, total))
+}
+
+/// Gives f where each sample of runs, whose data starts at base, starts and ends in the file, in order; the end of
+/// their data.
+fn walk(m: &[u8], runs: &[Run], base: u64, mut f: impl FnMut(u64, u64) -> Result<(), Refusal>) -> Result<u64, Refusal> {
+    let mut end = base;
+    for (i, run) in runs.iter().enumerate() {
+        end = run.start(base, end, i)?;
+        for s in 0..run.count {
+            let size = u64::from(run.size(m, s)?);
+            let start = end;
+            end = start.checked_add(size).ok_or_else(|| bad("a sample ends past 2^64"))?;
+            f(start, end)?;
         }
-        frag.left =
-            frag.left.checked_sub(total).ok_or_else(|| bad(format!("a moof of more than {MAX_SAMPLES} samples")))?;
-        let mut local = Vec::new();
-        let mut sbgp = None;
-        let (mut senc, mut saiz, mut saio) = (None, None, None);
-        for bx in &boxes {
+    }
+    Ok(end)
+}
+
+/// The boxes of a traf that its decryption reads, each of which becomes a free box: the seig groups of the moof, and
+/// its senc (true for a PIFF senc) or the saiz and saio of its auxiliary data.
+struct AuxBoxes {
+    local: Vec<Prot>,
+    sbgp: Option<Groups>,
+    senc: Option<(Bx, bool)>,
+    saiz: Option<Bx>,
+    saio: Option<Bx>,
+}
+
+impl AuxBoxes {
+    /// Finds them among the boxes of a traf; free gets the start of each.
+    fn read(m: &[u8], boxes: &[Bx], free: &mut Vec<usize>) -> Result<AuxBoxes, Refusal> {
+        let mut found = AuxBoxes { local: Vec::new(), sbgp: None, senc: None, saiz: None, saio: None };
+        for bx in boxes {
             match &bx.kind {
                 b"sgpd" | b"sbgp" if is_seig_group(m, bx) => {
                     if bx.is(b"sgpd") {
-                        local = seig_entries(m, bx)?;
+                        found.local = seig_entries(m, bx)?;
                     } else {
-                        sbgp = Some(Groups::read(m, bx)?);
+                        found.sbgp = Some(Groups::read(m, bx)?);
                     }
                 }
-                b"senc" => senc = Some((*bx, false)),
-                b"uuid" if bx.is_uuid(&PIFF_SENC) => senc = senc.or(Some((*bx, true))),
+                b"senc" => found.senc = Some((*bx, false)),
+                b"uuid" if bx.is_uuid(&PIFF_SENC) => found.senc = found.senc.or(Some((*bx, true))),
                 b"saiz" | b"saio" => {
                     let typed = flags(m, bx.body)? & 1 != 0;
                     if typed && !matches!(&bytes::<4>(m, bx.body + 4)?, b"cenc" | b"cens" | b"cbc1" | b"cbcs" | b"piff")
@@ -555,128 +622,159 @@ impl Init {
                         continue;
                     }
                     if bx.is(b"saiz") {
-                        saiz = Some(*bx);
+                        found.saiz = Some(*bx);
                     } else {
-                        saio = Some(*bx);
+                        found.saio = Some(*bx);
                     }
                 }
                 _ => continue,
             }
             free.push(bx.start);
         }
+        Ok(found)
+    }
+}
 
-        let Some(entry) = entry else {
-            // a clear sample entry: its samples pass through, but they still place the data of the next traf
-            let mut end = base;
-            for (i, run) in runs.iter().enumerate() {
-                end = run.start(base, end, i)?;
-                for s in 0..run.count {
-                    end = end.checked_add(u64::from(run.size(m, s)?)).ok_or_else(|| bad("a sample ends past 2^64"))?;
-                }
-            }
-            kids.push(Vec::new());
-            return Ok((0, end));
+/// The default encryption of the samples of a traf, which the fields of a PIFF senc can override, and their
+/// auxiliary data, from a senc box.
+fn senc<'a>(m: &'a [u8], bx: &Bx, piff: bool, entry: &Entry, total: u64) -> Result<(Prot, Aux<'a>), Refusal> {
+    let mut default = entry.prot;
+    let f = flags(m, bx.body)?;
+    let mut at = bx.body + 4;
+    if piff && f & 1 != 0 {
+        default = piff_prot(m, at, entry)?;
+        at += 20;
+    }
+    let count = u64::from(u32_at(m, at)?);
+    if count != 0 && count != total {
+        return Err(bad(format!("a senc of {count} samples in a traf of {total}")));
+    }
+    if count == 0 {
+        return Ok((default, Aux::None));
+    }
+    let b = m.get(at + 4..bx.end).ok_or_else(|| bad("a senc box shorter than its fields"))?;
+    Ok((default, Aux::Senc { b: Cow::Borrowed(b), subsamples: f & 2 != 0 }))
+}
+
+/// The encryption that the override fields of a PIFF senc, at at, give the samples of a traf with sample entry entry.
+fn piff_prot(m: &[u8], at: usize, entry: &Entry) -> Result<Prot, Refusal> {
+    let algorithm = u32_at(m, at)? >> 8;
+    if !matches!((algorithm, entry.scheme), (0, _) | (1, Scheme::Cenc) | (2, Scheme::Cbc1)) {
+        return Err(refuse("scheme", format!("a PIFF senc with algorithm {algorithm} in a {:?} track", entry.scheme)));
+    }
+    let mut prot = entry.prot;
+    prot.protected = algorithm != 0;
+    prot.iv_size = u8_at(m, at + 3)?;
+    prot.kid = bytes(m, at + 4)?;
+    prot.const_iv = None;
+    if prot.protected && prot.iv_size != 8 && prot.iv_size != 16 {
+        return Err(bad(format!("a PIFF senc with an IV of {} bytes", prot.iv_size)));
+    }
+    Ok(prot)
+}
+
+/// The samples of one traf with an encrypted sample entry, read in order: how each is encrypted, its auxiliary data,
+/// and the KIDs that encrypt them.
+struct Samples<'a, 't> {
+    id: u32,
+    track: &'t Track,
+    scheme: Scheme,
+    default: Prot,
+    local: Vec<Prot>,
+    groups: Groups,
+    aux: Aux<'a>,
+    aux_pos: usize,
+    index: u64,
+    used: Vec<Kid>,
+}
+
+impl<'a, 't> Samples<'a, 't> {
+    fn new(
+        frag: &Frag<'a>,
+        head: &Tfhd<'t>,
+        entry: Entry,
+        found: AuxBoxes,
+        total: u64,
+    ) -> Result<Samples<'a, 't>, Refusal> {
+        let (default, aux) = match (found.senc, found.saiz, found.saio) {
+            (Some((bx, piff)), _, _) => senc(frag.moof, &bx, piff, &entry, total)?,
+            (None, Some(saiz), Some(saio)) => (entry.prot, Aux::read(frag, &saiz, &saio, head.base, total)?),
+            _ => (entry.prot, Aux::None),
         };
+        Ok(Samples {
+            id: head.id,
+            track: head.track,
+            scheme: entry.scheme,
+            default,
+            local: found.local,
+            groups: found.sbgp.unwrap_or_default(),
+            aux,
+            aux_pos: 0,
+            index: 0,
+            used: Vec::new(),
+        })
+    }
 
-        let mut default = entry.prot;
-        let mut aux = Aux::None;
-        if let Some((bx, piff)) = senc {
-            let f = flags(m, bx.body)?;
-            let mut at = bx.body + 4;
-            if piff && f & 1 != 0 {
-                let algorithm = u32_at(m, at)? >> 8;
-                if !matches!((algorithm, entry.scheme), (0, _) | (1, Scheme::Cenc) | (2, Scheme::Cbc1)) {
-                    return Err(refuse(
-                        "scheme",
-                        format!("a PIFF senc with algorithm {algorithm} in a {:?} track", entry.scheme),
-                    ));
-                }
-                default.protected = algorithm != 0;
-                default.iv_size = u8_at(m, at + 3)?;
-                default.kid = bytes(m, at + 4)?;
-                default.const_iv = None;
-                if default.protected && default.iv_size != 8 && default.iv_size != 16 {
-                    return Err(bad(format!("a PIFF senc with an IV of {} bytes", default.iv_size)));
-                }
-                at += 20;
-            }
-            let count = u64::from(u32_at(m, at)?);
-            if count != 0 && count != total {
-                return Err(bad(format!("a senc of {count} samples in a traf of {total}")));
-            }
-            if count != 0 {
-                let b = m.get(at + 4..bx.end).ok_or_else(|| bad("a senc box shorter than its fields"))?;
-                aux = Aux::Senc { b: Cow::Borrowed(b), subsamples: f & 2 != 0 };
-            }
-        } else if let (Some(saiz), Some(saio)) = (saiz, saio) {
-            aux = Aux::read(frag, &saiz, &saio, base, total)?;
+    /// Reads the next sample, from file offset start to end, and decrypts it when it is protected; 1 then, else 0.
+    fn sample(&mut self, init: &Init, frag: &mut Frag, start: u64, end: u64) -> Result<u64, Refusal> {
+        let prot = self.prot(frag.moof)?;
+        let (iv, subsamples) = self.aux.sample(&mut self.aux_pos, prot.iv_size, self.index)?;
+        self.index += 1;
+        if !prot.protected {
+            return Ok(0);
         }
+        if !self.used.contains(&prot.kid) {
+            self.used.push(prot.kid);
+        }
+        let (id, size) = (self.id, end - start);
+        if start < frag.data_pos || end > frag.data_pos + frag.data_len {
+            return Err(bad(format!("a sample at byte {start} lies outside its fragment")));
+        }
+        let aes = init
+            .key_of(&prot.kid, id)
+            .ok_or_else(|| refuse("no_key", format!("no content key for KID {} of track {id}", hex(&prot.kid))))?;
+        let iv = sample_iv(&prot, iv, id)?;
+        if let Some(subs) = subsamples {
+            let sum: u64 = pairs(subs).map(|(clear, protected)| (clear + protected) as u64).sum();
+            if sum != size {
+                return Err(bad(format!("the subsamples of a {size}-byte sample of track {id} add up to {sum}")));
+            }
+        }
+        if let Some(data) = frag.data.as_deref_mut() {
+            let from = (start - frag.data_pos) as usize;
+            aes.sample(self.scheme, &prot, iv, subsamples, &mut data[from..from + size as usize]);
+        }
+        Ok(1)
+    }
 
-        let mut groups = sbgp.unwrap_or_default();
-        let mut aux_pos = 0usize;
-        let mut end = base;
-        let mut decrypted = 0;
-        let mut index = 0u64;
-        let mut used: Vec<Kid> = Vec::new();
-        for (i, run) in runs.iter().enumerate() {
-            end = run.start(base, end, i)?;
-            for s in 0..run.count {
-                let size = u64::from(run.size(m, s)?);
-                let start = end;
-                end = start.checked_add(size).ok_or_else(|| bad("a sample ends past 2^64"))?;
-                let group = groups.next(m)?;
-                let prot = match group {
-                    0 => default,
-                    g if g > 0x10000 => {
-                        *local.get(g - 0x10001).ok_or_else(|| bad(format!("an sbgp names fragment seig group {g}")))?
-                    }
-                    g => *track.groups.get(g - 1).ok_or_else(|| bad(format!("an sbgp names seig group {g}")))?,
-                };
-                let (iv, subsamples) = aux.sample(&mut aux_pos, prot.iv_size, index)?;
-                index += 1;
-                if !prot.protected {
-                    continue;
-                }
-                if !used.contains(&prot.kid) {
-                    used.push(prot.kid);
-                }
-                if start < frag.data_pos || end > frag.data_pos + frag.data_len {
-                    return Err(bad(format!("a sample at byte {start} lies outside its fragment")));
-                }
-                let aes = self.key_of(&prot.kid, id).ok_or_else(|| {
-                    refuse("no_key", format!("no content key for KID {} of track {id}", hex(&prot.kid)))
-                })?;
-                let iv = match prot.const_iv {
-                    Some(iv) => iv,
-                    None if iv.len() == usize::from(prot.iv_size) && !iv.is_empty() => {
-                        let mut full = [0u8; 16];
-                        full[..iv.len()].copy_from_slice(iv);
-                        full
-                    }
-                    None => return Err(bad(format!("no IV for a sample of track {id}"))),
-                };
-                if let Some(subs) = subsamples {
-                    let sum: u64 = pairs(subs).map(|(clear, protected)| (clear + protected) as u64).sum();
-                    if sum != size {
-                        return Err(bad(format!(
-                            "the subsamples of a {size}-byte sample of track {id} add up to {sum}"
-                        )));
-                    }
-                }
-                if let Some(data) = frag.data.as_deref_mut() {
-                    let from = (start - frag.data_pos) as usize;
-                    aes.sample(entry.scheme, &prot, iv, subsamples, &mut data[from..from + size as usize]);
-                }
-                decrypted += 1;
+    /// The encryption of the next sample: that of its seig group, else the default.
+    fn prot(&mut self, m: &[u8]) -> Result<Prot, Refusal> {
+        Ok(match self.groups.next(m)? {
+            0 => self.default,
+            g if g > 0x10000 => {
+                *self.local.get(g - 0x10001).ok_or_else(|| bad(format!("an sbgp names fragment seig group {g}")))?
             }
+            g => *self.track.groups.get(g - 1).ok_or_else(|| bad(format!("an sbgp names seig group {g}")))?,
+        })
+    }
+
+    /// The KIDs that encrypt the samples, once the samples have read the whole senc.
+    fn finish(self) -> Result<Vec<Kid>, Refusal> {
+        self.aux.read_all(self.aux_pos)?;
+        Ok(self.used)
+    }
+}
+
+/// The IV of a sample: the constant IV of its encryption, else its own IV of iv_size bytes.
+fn sample_iv(prot: &Prot, iv: &[u8], id: u32) -> Result<[u8; 16], Refusal> {
+    match prot.const_iv {
+        Some(iv) => Ok(iv),
+        None if iv.len() == usize::from(prot.iv_size) && !iv.is_empty() => {
+            let mut full = [0u8; 16];
+            full[..iv.len()].copy_from_slice(iv);
+            Ok(full)
         }
-        if let Aux::Senc { b, .. } = &aux {
-            if aux_pos != b.len() {
-                return Err(bad(format!("a senc of {} bytes, of which its samples read {aux_pos}", b.len())));
-            }
-        }
-        kids.push(used);
-        Ok((decrypted, end))
+        None => Err(bad(format!("no IV for a sample of track {id}"))),
     }
 }
 
@@ -811,6 +909,16 @@ impl<'a> Aux<'a> {
             return Err(bad(format!("the auxiliary data at byte {pos} lies outside its fragment")));
         };
         Ok(Aux::Sized { b, default, sizes })
+    }
+
+    /// Checks that the samples, which read the auxiliary data up to pos, read the whole of a senc.
+    fn read_all(&self, pos: usize) -> Result<(), Refusal> {
+        if let Aux::Senc { b, .. } = self {
+            if pos != b.len() {
+                return Err(bad(format!("a senc of {} bytes, of which its samples read {pos}", b.len())));
+            }
+        }
+        Ok(())
     }
 
     /// The IV and the subsample pairs of sample index; pos is where its data starts in the auxiliary data.

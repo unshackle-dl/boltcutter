@@ -752,3 +752,474 @@ pub(crate) fn decrypted(file: &[u8], keys: &Keys) -> Vec<u8> {
     whole[..first].copy_from_slice(&head);
     whole
 }
+
+/// The fragment with extra boxes at the end of its one traf; its trun data offset from the moof moves with them.
+fn grown(frag: &[u8], extra: &[u8]) -> Vec<u8> {
+    let at = find_box(frag, b"traf");
+    let end = at + u32_at(frag, at).unwrap() as usize;
+    let mut out = [&frag[..end], extra, &frag[end..]].concat();
+    let trun = find_box(&out, b"trun");
+    for field in [0, at, trun + 16] {
+        let n = u32_at(&out, field).unwrap() + extra.len() as u32;
+        out[field..field + 4].copy_from_slice(&n.to_be_bytes());
+    }
+    out
+}
+
+/// A moov of track 1 with one cenc entry, the trex default sample size set to size.
+fn init_with_size(e: &Enc, size: u32) -> Vec<u8> {
+    let mut head = init(&[track(1, vec![Some(e.clone())])]);
+    let at = find_box(&head, b"trex") + 24;
+    head[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    head
+}
+
+/// A fragment at byte 0 of n encrypted 64-byte samples of track 1: its tfhd has the flags tf (with default-base-is-moof)
+/// and the fields after the track ID, its trun gives no sample sizes; and the clear samples.
+fn sized_fragment(e: &Enc, tf: u32, fields: &[u8], n: u8) -> (Vec<u8>, Vec<u8>) {
+    let samples: Vec<Sample> = (0..n).map(|i| sample(64, i, Some((e.clone(), KEY1)), &[])).collect();
+    let tfhd = fb(b"tfhd", 0, 0x2_0000 | tf, &[&1u32.to_be_bytes()[..], fields].concat());
+    let ivs: Vec<u8> = samples.iter().flat_map(|s| s.iv.clone()).collect();
+    let senc = fb(b"senc", 0, 0, &[&u32::from(n).to_be_bytes()[..], &ivs].concat());
+    let moof_len = 8 + 16 + 8 + tfhd.len() + 20 + senc.len();
+    let trun = fb(b"trun", 0, 1, &[&u32::from(n).to_be_bytes()[..], &(moof_len as u32 + 8).to_be_bytes()].concat());
+    let moof =
+        bx(b"moof", &[fb(b"mfhd", 0, 0, &1u32.to_be_bytes()), bx(b"traf", &[tfhd, trun, senc].concat())].concat());
+    assert_eq!(moof.len(), moof_len);
+    let mut mdat = Vec::new();
+    for s in &samples {
+        let mut d = s.data.clone();
+        let mut iv = [0u8; 16];
+        iv[..8].copy_from_slice(&s.iv);
+        encrypt(e, &KEY1, iv, &[], &mut d);
+        mdat.extend(d);
+    }
+    let want = samples.iter().flat_map(|s| s.data.clone()).collect();
+    ([moof, bx(b"mdat", &mdat)].concat(), want)
+}
+
+#[test]
+fn a_tfhd_default_size_or_else_the_trex_one_sizes_a_trun_with_no_sample_sizes() {
+    let e = enc(b"cenc", 8);
+    let dur = 1000u32.to_be_bytes();
+    for (tf, fields, trex) in [
+        (2 | 8 | 0x10, [&1u32.to_be_bytes()[..], &dur, &64u32.to_be_bytes()].concat(), 0),
+        (8 | 0x10, [&dur[..], &64u32.to_be_bytes()].concat(), 0),
+        (0x10, 64u32.to_be_bytes().to_vec(), 32),
+        (0, Vec::new(), 64),
+    ] {
+        let (mut frag, want) = sized_fragment(&e, tf, &fields, 3);
+        let init = Init::new(&mut init_with_size(&e, trex), &keys()).unwrap();
+        assert_eq!(init.decrypt(&mut frag, Some(0)), Ok(3), "{tf:x}");
+        assert_eq!(mdat_of(&frag, want.len()), want, "{tf:x}");
+    }
+}
+
+#[test]
+fn a_moof_of_more_than_max_samples_is_refused_across_its_trafs() {
+    let e = enc(b"cenc", 8);
+    let trun = |n: u32| fb(b"trun", 0, 0, &n.to_be_bytes());
+    let clear_traf =
+        |n: u32| bx(b"traf", &[fb(b"tfhd", 0, 0x2_0002, &[1, 2].map(u32::to_be_bytes).concat()), trun(n)].concat());
+    let half = (MAX_SAMPLES / 2 + 1) as u32;
+    let mut head = init(&[track(1, vec![Some(e), None])]);
+    let init = Init::new(&mut head, &keys()).unwrap();
+    let mut frag = [bx(b"moof", &[clear_traf(half), clear_traf(half)].concat()), bx(b"mdat", &[])].concat();
+    let r = init.decrypt(&mut frag, Some(0)).unwrap_err();
+    assert_eq!((r.reason, r.message.as_str()), ("structure", "a moof of more than 16777216 samples"));
+}
+
+#[test]
+fn a_tfhd_that_lacks_or_misnames_what_the_traf_needs_is_refused_in_order() {
+    let e = enc(b"cenc", 8);
+    let one = |sdi: Option<u32>, base: Base| {
+        let mut t = traf(1, vec![sample(64, 1, Some((e.clone(), KEY1)), &[])]);
+        (t.sdi, t.base) = (sdi, base);
+        t
+    };
+    let message = |frag: &mut Vec<u8>, pos: Option<u64>| {
+        let mut head = init(&[track(1, vec![Some(e.clone())])]);
+        let r = Init::new(&mut head, &keys()).unwrap().decrypt(frag, pos).unwrap_err();
+        format!("{}: {}", r.reason, r.message)
+    };
+    let mut no_tfhd = fragment(&[one(None, Base::Moof)], 0);
+    let at = find_box(&no_tfhd, b"tfhd");
+    no_tfhd[at + 4..at + 8].copy_from_slice(b"free");
+    assert_eq!(message(&mut no_tfhd, Some(0)), "structure: a traf with no tfhd");
+    for sdi in [0, 2] {
+        let want = format!("structure: a tfhd names sample entry {sdi} of 1");
+        assert_eq!(message(&mut fragment(&[one(Some(sdi), Base::Moof)], 0), Some(0)), want);
+    }
+    let mut both = fragment(&[one(Some(2), Base::Absolute)], 0);
+    assert_eq!(message(&mut both.clone(), None), "base_offset: a tfhd of track 1 names an absolute base offset");
+    assert_eq!(message(&mut both, Some(0)), "structure: a tfhd names sample entry 2 of 1");
+    // no base flag in the first traf: its data starts at the moof
+    for pos in [0, 100] {
+        let mut chained = fragment(&[one(None, Base::Chained)], pos);
+        let want = format!("structure: a sample at byte {pos} lies outside its fragment");
+        assert_eq!(message(&mut chained, Some(pos)), want);
+    }
+}
+
+#[test]
+fn a_clear_entry_traf_places_the_next_traf_and_skips_its_own_aux_boxes() {
+    let e = enc(b"cenc", 8);
+    let tracks = || [track(1, vec![Some(e.clone()), None])];
+    let trafs = |clear: Vec<Sample>| {
+        let mut clear_traf = traf(1, clear);
+        clear_traf.sdi = Some(2);
+        let mut next = traf(1, vec![sample(64, 3, Some((e.clone(), KEY1)), &[])]);
+        next.base = Base::Chained;
+        [clear_traf, next]
+    };
+    let mut head = init(&tracks());
+    let mut frag = fragment(&trafs(vec![sample(100, 1, None, &[]), sample(50, 2, None, &[])]), 0);
+    let senc = find_box(&frag, b"senc");
+    // a senc count that a traf of encrypted samples refuses
+    frag[senc + 12..senc + 16].copy_from_slice(&7u32.to_be_bytes());
+    let mut kids = Vec::new();
+    let init = Init::new(&mut head, &keys()).unwrap();
+    assert_eq!(init.decrypt_kids(&mut frag, Some(0), &mut kids), Ok(1));
+    assert_eq!(kids, vec![vec![], vec![KID1]]);
+    assert_eq!(&frag[senc + 4..senc + 8], b"free");
+    round_trip(&tracks(), &trafs(vec![sample(100, 1, None, &[])]));
+}
+
+#[test]
+fn a_senc_wins_over_a_piff_senc_and_typed_saiz_saio_count_only_for_cenc_types() {
+    let e = enc(b"cenc", 8);
+    let tracks = || [track(1, vec![Some(e.clone())])];
+    let samples = || (0..3).map(|i| sample(64, i, Some((e.clone(), KEY1)), &[])).collect::<Vec<_>>();
+    let decrypt = |frag: &mut Vec<u8>| {
+        let mut head = init(&tracks());
+        Init::new(&mut head, &keys()).unwrap().decrypt(frag, Some(0))
+    };
+    let junk_senc = fb(b"senc", 0, 0, &9u32.to_be_bytes());
+    let junk_piff = bx(b"uuid", &[&PIFF_SENC[..], &[0; 4], &9u32.to_be_bytes()].concat());
+    // a senc after a PIFF senc wins
+    let mut t = traf(1, samples());
+    t.aux = AuxKind::Piff;
+    let mut frag = grown(&fragment(&[t], 0), &junk_senc);
+    assert_eq!(decrypt(&mut frag).unwrap_err().message, "a senc of 9 samples in a traf of 3");
+    // a PIFF senc after a senc does not
+    let mut frag = grown(&fragment(&[traf(1, samples())], 0), &junk_piff);
+    assert_eq!(decrypt(&mut frag), Ok(3));
+    assert!(!has(&frag[..find_box(&frag, b"mdat")], b"uuid"));
+    let typed = |kind: &[u8; 4]| {
+        let saiz = fb(b"saiz", 0, 1, &[&kind[..], &[0; 4], &[8], &3u32.to_be_bytes()].concat());
+        let saio = fb(b"saio", 0, 1, &[&kind[..], &[0; 4], &1u32.to_be_bytes(), &[0; 4]].concat());
+        [saiz, saio].concat()
+    };
+    let mut frag = grown(&fragment(&[traf(1, samples())], 0), &typed(b"xxxx"));
+    assert_eq!(decrypt(&mut frag), Ok(3));
+    assert!(has(&frag, b"saiz") && has(&frag, b"saio"), "a box of another aux type stays");
+    let mut frag = grown(&fragment(&[traf(1, samples())], 0), &typed(b"cenc"));
+    assert_eq!(decrypt(&mut frag), Ok(3));
+    assert!(!has(&frag[..find_box(&frag, b"mdat")], b"saiz") && !has(&frag[..find_box(&frag, b"mdat")], b"saio"));
+    // a saiz with no saio gives no aux data, so no IV
+    let mut t = traf(1, samples());
+    t.aux = AuxKind::Absent;
+    let mut frag = grown(&fragment(&[t], 0), &typed(b"cenc")[..25]);
+    assert!(has(&frag, b"saiz") && !has(&frag, b"saio"));
+    assert_eq!(decrypt(&mut frag).unwrap_err().message, "no IV for a sample of track 1");
+}
+
+/// A PIFF senc box with its override fields: algorithm, IV size and KID, then the IVs of the samples.
+fn piff_override(algorithm: u32, iv_size: u8, kid: Kid, samples: &[Sample]) -> Vec<u8> {
+    let mut b = PIFF_SENC.to_vec();
+    b.extend([0, 0, 0, 1]);
+    b.extend((algorithm << 8 | u32::from(iv_size)).to_be_bytes());
+    b.extend(kid);
+    b.extend((samples.len() as u32).to_be_bytes());
+    b.extend(samples.iter().flat_map(|s| s.iv.clone()));
+    bx(b"uuid", &b)
+}
+
+#[test]
+fn a_piff_senc_override_sets_the_encryption_of_its_traf_or_is_refused() {
+    let entry = enc(b"cenc", 16);
+    let mut e2 = enc(b"cenc", 8);
+    e2.kid = KID2;
+    let run = |samples: Vec<Sample>, piff: Vec<u8>| {
+        let mut t = traf(1, samples);
+        t.aux = AuxKind::Absent;
+        let mut frag = grown(&fragment(&[t], 0), &piff);
+        let mut head = init(&[track(1, vec![Some(entry.clone())])]);
+        let mut kids = Vec::new();
+        let r = Init::new(&mut head, &keys()).unwrap().decrypt_kids(&mut frag, Some(0), &mut kids);
+        (r.map_err(|r| format!("{}: {}", r.reason, r.message)), kids, frag)
+    };
+    let s: Vec<Sample> = (0..3).map(|i| sample(64, i, Some((e2.clone(), KEY2)), &[])).collect();
+    let (got, kids, frag) = run(s.clone(), piff_override(1, 8, KID2, &s));
+    assert_eq!((got, kids), (Ok(3), vec![vec![KID2]]));
+    assert_eq!(mdat_of(&frag, 192), clear(&[traf(1, s.clone())]));
+    let plain: Vec<Sample> = (0..2).map(|i| sample(64, i, None, &[])).collect();
+    let (got, kids, frag) = run(plain.clone(), piff_override(0, 0, [0; 16], &plain));
+    assert_eq!((got, kids), (Ok(0), vec![vec![]]));
+    assert_eq!(mdat_of(&frag, 128), clear(&[traf(1, plain)]));
+    for (algorithm, iv_size, want) in [
+        (2, 8, "scheme: a PIFF senc with algorithm 2 in a Cenc track"),
+        (2, 4, "scheme: a PIFF senc with algorithm 2 in a Cenc track"),
+        (1, 4, "structure: a PIFF senc with an IV of 4 bytes"),
+    ] {
+        assert_eq!(run(s.clone(), piff_override(algorithm, iv_size, KID2, &s)).0, Err(want.to_owned()));
+    }
+}
+
+#[test]
+fn a_senc_count_flags_and_sizes_are_checked_with_these_messages() {
+    let e = enc(b"cenc", 8);
+    let tracks = || [track(1, vec![Some(e.clone())])];
+    let message = |frag: &mut Vec<u8>, keys: &Keys| {
+        let mut head = init(&tracks());
+        let r = Init::new(&mut head, keys).unwrap().decrypt(frag, Some(0));
+        r.map_err(|r| format!("{}: {}", r.reason, r.message))
+    };
+    let samples = || (0..3).map(|i| sample(64, i, Some((e.clone(), KEY1)), &[])).collect::<Vec<_>>();
+    let mut frag = fragment(&[traf(1, samples())], 0);
+    let senc = find_box(&frag, b"senc");
+    // flag 1 of a CENC senc names no override
+    frag[senc + 11] |= 1;
+    assert_eq!(message(&mut frag.clone(), &keys()), Ok(3));
+    frag[senc + 12..senc + 16].copy_from_slice(&2u32.to_be_bytes());
+    assert_eq!(message(&mut frag.clone(), &keys()), Err("structure: a senc of 2 samples in a traf of 3".to_owned()));
+    frag[senc + 12..senc + 16].copy_from_slice(&0u32.to_be_bytes());
+    assert_eq!(message(&mut frag, &keys()), Err("structure: no IV for a sample of track 1".to_owned()));
+    let mut cbcs = enc(b"cbcs", 0);
+    cbcs.const_iv = Some([9; 16]);
+    let t = traf(1, vec![sample(64, 1, Some((cbcs.clone(), KEY1)), &[])]);
+    let mut head = init(&[track(1, vec![Some(cbcs.clone())])]);
+    let mut frag = fragment(std::slice::from_ref(&t), 0);
+    let senc = find_box(&frag, b"senc");
+    frag[senc + 12..senc + 16].copy_from_slice(&0u32.to_be_bytes());
+    assert_eq!(Init::new(&mut head, &keys()).unwrap().decrypt(&mut frag, Some(0)), Ok(1));
+    assert_eq!(mdat_of(&frag, 64), clear(&[t]));
+
+    let wide: Vec<Sample> = (0..3).map(|i| sample(64, i, Some((enc(b"cenc", 16), KEY1)), &[])).collect();
+    let mut frag = fragment(&[traf(1, wide)], 0);
+    assert_eq!(
+        message(&mut frag, &keys()),
+        Err("structure: a senc of 48 bytes, of which its samples read 24".to_owned())
+    );
+    let mut frag = fragment(&[traf(1, vec![sample(300, 1, Some((e.clone(), KEY1)), &subs(300))])], 0);
+    let senc = find_box(&frag, b"senc");
+    // the clear bytes of the first subsample: 6 where 5
+    frag[senc + 16 + 8 + 2 + 1] = 6;
+    let want = "structure: the subsamples of a 300-byte sample of track 1 add up to 301";
+    assert_eq!(message(&mut frag.clone(), &keys()), Err(want.to_owned()));
+    let no_key = "no_key: no content key for KID 01010101010101010101010101010101 of track 1";
+    assert_eq!(message(&mut frag, &Keys::default()), Err(no_key.to_owned()));
+    let mut frag = fragment(&[traf(1, samples())], 0);
+    let senc = find_box(&frag, b"senc");
+    frag[senc + 12..senc + 16].copy_from_slice(&0u32.to_be_bytes());
+    assert_eq!(message(&mut frag, &Keys::default()), Err(no_key.to_owned()));
+}
+
+#[test]
+fn a_missing_seig_group_is_refused_and_a_sample_outside_comes_before_a_missing_key() {
+    let e = enc(b"cenc", 8);
+    let t = || TrackSpec { groups: vec![(e.clone(), true)], ..track(1, vec![Some(e.clone())]) };
+    let message = |sbgp: Vec<(u32, u32)>| {
+        let mut f = traf(1, vec![sample(64, 1, Some((e.clone(), KEY1)), &[])]);
+        f.local_groups = vec![(e.clone(), true)];
+        f.sbgp = sbgp;
+        let mut head = init(&[t()]);
+        let mut frag = fragment(&[f], 0);
+        let r = Init::new(&mut head, &keys()).unwrap().decrypt(&mut frag, Some(0)).unwrap_err();
+        format!("{}: {}", r.reason, r.message)
+    };
+    assert_eq!(message(vec![(1, 2)]), "structure: an sbgp names seig group 2");
+    assert_eq!(message(vec![(1, 0x10002)]), "structure: an sbgp names fragment seig group 65538");
+    let one = || vec![traf(1, vec![sample(64, 1, Some((e.clone(), KEY1)), &[])])];
+    let mut short = fragment(&one(), 0);
+    short.truncate(short.len() - 10);
+    let at = find_box(&short, b"mdat");
+    let size = (short.len() - at) as u32;
+    short[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    let mut head = init(&[t()]);
+    let r = Init::new(&mut head, &Keys::default()).unwrap().decrypt(&mut short, Some(0)).unwrap_err();
+    assert_eq!(r.message, format!("a sample at byte {} lies outside its fragment", at + 8));
+}
+
+#[test]
+fn an_unprotected_seig_sample_still_reads_its_aux_data() {
+    let e = enc(b"cenc", 8);
+    let mut f = traf(
+        1,
+        vec![
+            sample(300, 1, Some((e.clone(), KEY1)), &subs(300)),
+            sample(300, 2, None, &subs(300)),
+            sample(300, 3, Some((e.clone(), KEY1)), &subs(300)),
+        ],
+    );
+    f.local_groups = vec![(e.clone(), false)];
+    f.sbgp = vec![(1, 0), (1, 0x10001), (1, 0)];
+    round_trip(&[track(1, vec![Some(e)])], &[f]);
+}
+
+#[test]
+fn a_piff_scheme_refusal_and_the_sample_limit_come_before_later_defects() {
+    let entry = enc(b"cenc", 16);
+    let mut e2 = enc(b"cenc", 8);
+    e2.kid = KID2;
+    let s: Vec<Sample> = (0..3).map(|i| sample(64, i, Some((e2.clone(), KEY2)), &[])).collect();
+    for (algorithm, want) in [
+        (2, "scheme: a PIFF senc with algorithm 2 in a Cenc track"),
+        (1, "structure: a senc of 2 samples in a traf of 3"),
+    ] {
+        let mut t = traf(1, s.clone());
+        t.aux = AuxKind::Absent;
+        let mut frag = grown(&fragment(&[t], 0), &piff_override(algorithm, 8, KID2, &s[..2]));
+        let mut head = init(&[track(1, vec![Some(entry.clone())])]);
+        let r = Init::new(&mut head, &keys()).unwrap().decrypt(&mut frag, Some(0)).unwrap_err();
+        assert_eq!(format!("{}: {}", r.reason, r.message), want);
+    }
+    let e = enc(b"cenc", 8);
+    let sbgp = fb(b"sbgp", 0, 0, &[&b"seig"[..], &1000u32.to_be_bytes()].concat());
+    for (count, want) in
+        [(MAX_SAMPLES as u32 + 1, "a moof of more than 16777216 samples"), (1, "an sbgp of 1000 runs in 4 bytes")]
+    {
+        let tfhd = fb(b"tfhd", 0, 0x2_0000, &1u32.to_be_bytes());
+        let traf = bx(b"traf", &[tfhd, fb(b"trun", 0, 0, &count.to_be_bytes()), sbgp.clone()].concat());
+        let mut frag = [bx(b"moof", &traf), bx(b"mdat", &[])].concat();
+        let mut head = init(&[track(1, vec![Some(e.clone())])]);
+        let r = Init::new(&mut head, &keys()).unwrap().decrypt(&mut frag, Some(0)).unwrap_err();
+        assert_eq!(r.message, want);
+    }
+}
+
+/// One trun of a hand-built traf: its samples, whether it names a data offset, and the bytes of other data before its
+/// samples in the mdat.
+struct RunSpec {
+    samples: Vec<Sample>,
+    offset: bool,
+    gap: usize,
+}
+
+/// A moof at byte 0 and its mdat. The first traf has a default-base-is-moof tfhd, each later one no base. A traf with
+/// no sample entry index has an encrypted entry and a senc of 8-byte IVs; extra goes into the first traf. Also gives
+/// the mdat body that decryption must give back.
+fn multi_run(trafs: &[(Option<u32>, Vec<RunSpec>)], extra: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let build = |mdat_at: u64| -> Vec<u8> {
+        let mut moof = fb(b"mfhd", 0, 0, &1u32.to_be_bytes());
+        let mut data_at = mdat_at;
+        for (n, (sdi, runs)) in trafs.iter().enumerate() {
+            let mut tfhd = 1u32.to_be_bytes().to_vec();
+            let mut tf = if n == 0 { 0x2_0000 } else { 0 };
+            if let Some(sdi) = sdi {
+                tf |= 2;
+                tfhd.extend(sdi.to_be_bytes());
+            }
+            let mut body = fb(b"tfhd", 0, tf, &tfhd);
+            for r in runs {
+                data_at += r.gap as u64;
+                let mut trun = (r.samples.len() as u32).to_be_bytes().to_vec();
+                if r.offset {
+                    trun.extend((data_at as u32).to_be_bytes());
+                }
+                trun.extend(r.samples.iter().flat_map(|s| (s.data.len() as u32).to_be_bytes()));
+                body.extend(fb(b"trun", 0, 0x200 | u32::from(r.offset), &trun));
+                data_at += r.samples.iter().map(|s| s.data.len() as u64).sum::<u64>();
+            }
+            if sdi.is_none() {
+                let all: Vec<&Sample> = runs.iter().flat_map(|r| &r.samples).collect();
+                let mut senc = (all.len() as u32).to_be_bytes().to_vec();
+                senc.extend(all.iter().flat_map(|s| s.iv.clone()));
+                body.extend(fb(b"senc", 0, 0, &senc));
+            }
+            if n == 0 {
+                body.extend(extra);
+            }
+            moof.extend(bx(b"traf", &body));
+        }
+        bx(b"moof", &moof)
+    };
+    let moof = build(build(0).len() as u64 + 8);
+    let (mut mdat, mut want) = (Vec::new(), Vec::new());
+    for r in trafs.iter().flat_map(|t| &t.1) {
+        mdat.extend(vec![0xee; r.gap]);
+        want.extend(vec![0xee; r.gap]);
+        for s in &r.samples {
+            let mut d = s.data.clone();
+            if let Some((e, key)) = &s.enc {
+                let mut iv = [0u8; 16];
+                iv[..s.iv.len()].copy_from_slice(&s.iv);
+                encrypt(e, key, iv, &[], &mut d);
+            }
+            mdat.extend(d);
+            want.extend(&s.data);
+        }
+    }
+    ([moof, bx(b"mdat", &mdat)].concat(), want)
+}
+
+#[test]
+fn a_traf_of_several_truns_carries_its_samples_groups_and_aux_data_across_them() {
+    let e = enc(b"cenc", 8);
+    let mut e2 = e.clone();
+    e2.kid = KID2;
+    let s = |seed: u8, e: &Enc, key: Key| sample(64 + usize::from(seed), seed, Some((e.clone(), key)), &[]);
+    let extra = [sgpd(&[(e2.clone(), true)]), {
+        let mut b = b"seig".to_vec();
+        b.extend(3u32.to_be_bytes());
+        for (n, g) in [(1u32, 0u32), (2, 0x10001), (1, 0)] {
+            b.extend(n.to_be_bytes());
+            b.extend(g.to_be_bytes());
+        }
+        fb(b"sbgp", 0, 0, &b)
+    }]
+    .concat();
+    let decrypt = |frag: &mut Vec<u8>, tracks: &[TrackSpec]| {
+        let mut head = init(tracks);
+        let mut kids = Vec::new();
+        let r = Init::new(&mut head, &keys()).unwrap().decrypt_kids(frag, Some(0), &mut kids);
+        (r.map_err(|r| r.message), kids)
+    };
+    for (offset, gap) in [(false, 0), (true, 16)] {
+        let runs = vec![
+            RunSpec { samples: vec![s(1, &e, KEY1), s(2, &e2, KEY2)], offset: true, gap: 0 },
+            RunSpec { samples: vec![s(3, &e2, KEY2), s(4, &e, KEY1)], offset, gap },
+        ];
+        let (mut frag, want) = multi_run(&[(None, runs)], &extra);
+        let moof_len = u32_at(&frag, 0).unwrap() as usize;
+        assert_eq!(decrypt(&mut frag, &[track(1, vec![Some(e.clone())])]), (Ok(4), vec![vec![KID1, KID2]]));
+        assert_eq!(frag[moof_len + 8..], want, "{offset} {gap}");
+        let trun = find_box(&frag, b"trun");
+        frag[trun + 16..trun + 20].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+        assert_eq!(
+            decrypt(&mut frag, &[track(1, vec![Some(e.clone())])]).0,
+            Err("a trun data offset before byte 0".to_owned())
+        );
+    }
+    let clear = |seed: u8| sample(50 + usize::from(seed), seed, None, &[]);
+    let trafs = [
+        (
+            Some(2),
+            vec![
+                RunSpec { samples: vec![clear(1)], offset: true, gap: 8 },
+                RunSpec { samples: vec![clear(2), clear(3)], offset: false, gap: 0 },
+            ],
+        ),
+        (None, vec![RunSpec { samples: vec![s(4, &e, KEY1)], offset: false, gap: 0 }]),
+    ];
+    let (mut frag, want) = multi_run(&trafs, &[]);
+    let moof_len = u32_at(&frag, 0).unwrap() as usize;
+    assert_eq!(decrypt(&mut frag, &[track(1, vec![Some(e.clone()), None])]), (Ok(1), vec![vec![], vec![KID1]]));
+    assert_eq!(frag[moof_len + 8..], want);
+}
+
+#[test]
+fn a_sample_that_ends_past_2_64_is_refused_in_a_clear_and_an_encrypted_traf() {
+    let e = enc(b"cenc", 8);
+    for sdi in [None, Some(2)] {
+        let enc_of = sdi.is_none().then(|| (e.clone(), KEY1));
+        let mut t = traf(1, vec![sample(64, 1, enc_of, &[])]);
+        (t.base, t.sdi) = (Base::Absolute, sdi);
+        let mut frag = fragment(&[t], 0);
+        let tfhd = find_box(&frag, b"tfhd");
+        frag[tfhd + 16..tfhd + 24].copy_from_slice(&(u64::MAX - 10).to_be_bytes());
+        let mut head = init(&[track(1, vec![Some(e.clone()), None])]);
+        let r = Init::new(&mut head, &keys()).unwrap().decrypt(&mut frag, Some(0)).unwrap_err();
+        assert_eq!((r.reason, r.message.as_str()), ("structure", "a sample ends past 2^64"), "{sdi:?}");
+    }
+}

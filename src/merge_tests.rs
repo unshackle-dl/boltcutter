@@ -641,3 +641,94 @@ fn a_racer_that_gets_its_segment_whole_in_memory_removes_its_old_partial() {
     assert!(merger.finish());
     assert_eq!(fs::read(dir.join("out.mp4")).unwrap(), b"data");
 }
+
+#[test]
+fn a_refused_segment_ends_the_merge_at_the_cursor_and_leaves_no_finished_segment_for_a_next_run() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rt = runtime();
+    let _rt = rt.enter();
+    let dir = scratch("merge-refused");
+    let (file, _, keys) = whole_file();
+    let cuts = cuts(&file);
+    let segments: Vec<Segment> = (0..3).map(|i| seg(&dir, i)).collect();
+    let body = |i: usize| file[cuts[i]..cuts[i + 1]].to_vec();
+    // a traf of track 2, which the moov lacks
+    let mut broken = body(1);
+    let at = broken.windows(4).position(|w| w == b"tfhd").unwrap() + 8;
+    broken[at..at + 4].copy_from_slice(&2u32.to_be_bytes());
+    let out = dir.join("out.mp4");
+    let mut m = merge(&dir);
+    m.init = Some(crate::cenc::hex(&file[..cuts[0]]));
+    m.keys = keys.by_kid.iter().map(|(kid, key)| (crate::cenc::hex(kid), crate::cenc::hex(key))).collect();
+    let merger = Merger::start(m, &segments).unwrap();
+    merger.deliver(0, held(&body(0)));
+    while merger.cursor.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    merger.deliver(2, held(&body(2)));
+    std::thread::sleep(Duration::from_millis(50));
+    merger.deliver(1, held(&broken));
+    assert!(!merger.finish());
+    assert_eq!(merger.work.stop.load(Ordering::SeqCst), REFUSED);
+    let length = cuts[1] as u64;
+    assert_eq!(last_merged(&out), Some((1, length)));
+    assert_eq!(fs::read(&out).unwrap(), decrypted(&file, &keys)[..cuts[1]]);
+    for s in &segments {
+        assert!(!s.path.exists() && !clear_path(&s.path).exists(), "{} stays", s.path.display());
+    }
+}
+
+#[test]
+fn a_segment_file_that_copy_threads_cannot_open_fails_the_merge_at_the_cursor() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = scratch("merge-copy-missing");
+    if !maps(&dir) {
+        return;
+    }
+    let rt = runtime();
+    let _rt = rt.enter();
+    let _at_once = Set::on(&AT_ONCE);
+    let segments: Vec<Segment> = (0..3).map(|i| seg(&dir, i)).collect();
+    let out = dir.join("out.mp4");
+    let merger = Merger::start(merge(&dir), &segments).unwrap();
+    let first = noise(0, 5000);
+    merger.deliver(0, held(&first));
+    while merger.cursor.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    merger.deliver(2, held(b"cc"));
+    std::thread::sleep(Duration::from_millis(50));
+    merger.landed(1, dir.join("missing.m4s"), false);
+    assert!(!merger.finish());
+    assert!(copied(&out));
+    assert_eq!(merger.work.stop.load(Ordering::SeqCst), FAILED);
+    assert_eq!(last_merged(&out), Some((1, first.len() as u64)));
+    assert_eq!(fs::read(&out).unwrap(), first);
+    assert_eq!(fs::read(&segments[2].path).unwrap(), b"cc");
+}
+
+#[test]
+fn a_writer_whose_output_is_still_empty_stays_alone_and_read_ahead_stops_at_the_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = scratch("merge-alone-budget");
+    if !maps(&dir) {
+        return;
+    }
+    // the copy threads start only once the output holds a byte
+    for later in [0, 3000] {
+        let bodies: Vec<(Vec<u8>, Way)> =
+            (0..4).map(|i| (if i == 0 { Vec::new() } else { noise(i, later) }, Way::Held)).collect();
+        let (out, used, ok) = run_merge(&dir, merge(&dir), &bodies, true);
+        assert!(ok);
+        assert_eq!(used, later > 0);
+        assert_eq!(out, bodies.iter().flat_map(|b| b.0.clone()).collect::<Vec<u8>>());
+    }
+    let pair = Some((AES_KEY.to_owned(), AES_IV.to_owned()));
+    let bodies: Vec<(Vec<u8>, Way)> = (0..6).map(|_| (hex(AES_CIPHER), Way::File)).collect();
+    let mut m = merge(&dir);
+    m.aes = vec![pair; 6];
+    m.memory = 10;
+    let (out, used, ok) = run_merge(&dir, m, &bodies, true);
+    assert!(ok && used);
+    assert_eq!(out, hex(AES_PLAIN).repeat(6));
+}

@@ -214,6 +214,19 @@ impl Work {
         Ok(())
     }
 
+    /// The length that segment i gives the output and where a copy takes its bytes: from read, the bytes read into
+    /// memory before, if any. No source when only a read of its segment file gives its length.
+    fn source(&self, i: usize, piece: &Piece, read: Option<Held>) -> Result<(u64, Option<Src>), Fail> {
+        match (piece, read) {
+            (_, Some(held)) => Ok((held.buf.len() as u64, Some(Src::Read(held)))),
+            (Piece::Held(held, _), None) => Ok((held.buf.len() as u64, Some(Src::Body))),
+            (Piece::File(path, clear), None) => match self.fixed(i, path, *clear) {
+                Ok((file, len)) => Ok((len.unwrap_or(0), len.map(|_| Src::File(file)))),
+                Err(e) => Err(Fail::file(e, path)),
+            },
+        }
+    }
+
     /// Whether segment i goes out as its file holds it: no decryption, no PIFF rewrite and no gzip body. Leaves the
     /// file at its start.
     fn keeps(&self, i: usize, file: &mut File) -> io::Result<bool> {
@@ -695,6 +708,64 @@ impl Copies {
             Ok(None)
         });
     }
+
+    /// Gives segment i its reserved range at end of the output and a thread that copies it there: the length of the
+    /// range, or None when it waits for a thread or for its length, or failed.
+    fn place(&self, q: &mut Queue, i: usize, piece: Piece, end: u64) -> Option<u64> {
+        if q.jobs >= self.threads {
+            q.ready.insert(i, piece);
+            return None;
+        }
+        let (len, src) = match self.work.source(i, &piece, q.read.remove(&i)) {
+            Ok((len, Some(src))) => (len, src),
+            Ok((_, None)) => {
+                // the segment at the cursor goes past the budget, as one that the writer alone reads does
+                if let Piece::File(path, _) = &piece {
+                    self.read(i, path.clone(), Held { buf: Vec::new(), size: 0 }, piece);
+                    q.jobs += 1;
+                }
+                return None;
+            }
+            Err(fail) => {
+                q.ready.insert(i, piece);
+                self.work.fail(i, Stop::Failed(fail));
+                return None;
+            }
+        };
+        if len == 0 {
+            q.placed.insert(i, (0, Some(piece)));
+        } else if let Err(e) = window::reserve(&self.out, end, len) {
+            // a full disk fails here, where a copy into an unreserved map would be a SIGBUS
+            q.ready.insert(i, piece);
+            self.work.fail(i, Stop::Failed(Fail::file(e, &self.work.output)));
+            return None;
+        } else {
+            self.copy(i, piece, src, end, len);
+            q.jobs += 1;
+            q.placed.insert(i, (len, None));
+        }
+        Some(len)
+    }
+
+    /// Reads the AES-128 segment files past next into memory on the free threads while their bodies fit in the
+    /// budget: such a file learns its length from its decryption, so it decrypts ahead of the cursor.
+    fn read_ahead(&self, q: &mut Queue, next: usize) {
+        let free = self.threads.saturating_sub(q.jobs + q.read.len());
+        let ahead: Vec<(usize, PathBuf)> = (q.ready.range(next + 1..))
+            .filter_map(|(&i, piece)| match piece {
+                Piece::File(path, false) if self.work.unpads(i) && !q.read.contains_key(&i) => Some((i, path.clone())),
+                _ => None,
+            })
+            .take(free)
+            .collect();
+        for (i, path) in ahead {
+            let Some(held) = Held::new(crate::job::file_len(&path)) else { break };
+            if let Some(piece) = q.ready.remove(&i) {
+                self.read(i, path, held, piece);
+                q.jobs += 1;
+            }
+        }
+    }
 }
 
 /// Where a copy job takes the bytes of its segment: the body in memory, its segment file, or the bytes that a job
@@ -764,162 +835,172 @@ impl Queue {
 fn write(
     rx: mpsc::Receiver<(usize, Piece)>,
     out: File,
-    mut length: u64,
+    length: u64,
     keep: bool,
     work: Arc<Work>,
     cursor: &AtomicUsize,
     waiting: &AtomicUsize,
 ) {
     let n = work.paths.len();
-    let (tx, msgs) = mpsc::channel();
-    let forward = tx.clone();
-    // the copy threads answer on the channel of the segments, so the end of the senders comes as a message
-    std::thread::spawn(move || {
-        for (i, piece) in rx {
-            if forward.send(Msg::Piece(i, piece)).is_err() {
-                return;
-            }
+    let mut w = Writer::new(rx, out, length, keep, work);
+    while w.done < n && !w.work.broken() && !(w.q.closed && w.q.jobs == 0) {
+        w.receive();
+        w.place();
+        w.q.advance(&mut w.done, &mut w.length);
+        if let Some(c) = w.copies.as_ref().filter(|_| !w.work.broken()) {
+            c.read_ahead(&mut w.q, w.next);
         }
-        let _ = forward.send(Msg::Closed);
-    });
-    let out = Arc::new(out);
-    let mut q = Queue::default();
-    let (mut next, mut done, mut end) = (0, 0, length);
-    let mut copies: Option<Copies> = None;
-    // since when the writer works with no wait: the time, its CPU time, the output length and the segment then
-    let mut streak: Option<(Instant, Duration, u64, usize)> = None;
-    let (mut last, mut lost) = (Instant::now(), false);
-    while done < n && !work.broken() && !(q.closed && q.jobs == 0) {
+        cursor.store(w.next, Ordering::SeqCst);
+        waiting.store(w.q.ready.len(), Ordering::Relaxed);
+        w.checkpoint_due();
+    }
+    w.finish(n);
+}
+
+/// The state of the writer: what it holds, where it is in the segments and in the output, and its copy threads.
+struct Writer {
+    work: Arc<Work>,
+    out: Arc<File>,
+    keep: bool,
+    /// The channel that the forwarded segments and the answers of the copy threads come on.
+    tx: mpsc::Sender<Msg>,
+    msgs: mpsc::Receiver<Msg>,
+    q: Queue,
+    /// The next segment to place, the first segment the output does not hold, and where the placed segments end.
+    next: usize,
+    done: usize,
+    end: u64,
+    /// The bytes of the output that hold the segments before done.
+    length: u64,
+    copies: Option<Copies>,
+    /// Since when the writer works with no wait: the time, its CPU time, the output length and the segment then.
+    streak: Option<(Instant, Duration, u64, usize)>,
+    /// When the last periodic merged event went out, and whether a sync failed.
+    last: Instant,
+    lost: bool,
+}
+
+impl Writer {
+    fn new(rx: mpsc::Receiver<(usize, Piece)>, out: File, length: u64, keep: bool, work: Arc<Work>) -> Writer {
+        let (tx, msgs) = mpsc::channel();
+        let forward = tx.clone();
+        // the copy threads answer on the channel of the segments, so the end of the senders comes as a message
+        std::thread::spawn(move || {
+            for (i, piece) in rx {
+                if forward.send(Msg::Piece(i, piece)).is_err() {
+                    return;
+                }
+            }
+            let _ = forward.send(Msg::Closed);
+        });
+        Writer {
+            work,
+            out: Arc::new(out),
+            keep,
+            tx,
+            msgs,
+            q: Queue::default(),
+            next: 0,
+            done: 0,
+            end: length,
+            length,
+            copies: None,
+            streak: None,
+            last: Instant::now(),
+            lost: false,
+        }
+    }
+
+    /// Takes the next message, waiting a second at most; a wait longer than IDLE ends the streak.
+    fn receive(&mut self) {
         let wait = Instant::now();
-        let msg = msgs.recv_timeout(Duration::from_secs(1));
+        let msg = self.msgs.recv_timeout(Duration::from_secs(1));
         if wait.elapsed() >= IDLE {
-            streak = None;
+            self.streak = None;
         }
         if let Ok(msg) = msg {
-            q.take(msg, &work);
+            self.q.take(msg, &self.work);
         }
-        while !work.broken() {
-            let Some(piece) = q.ready.remove(&next) else { break };
-            let Some(c) = &copies else {
-                let (since, spent, from, first) =
-                    *streak.get_or_insert_with(|| (Instant::now(), window::cpu(), length, next));
-                match work.append(next, piece, &out) {
-                    Ok(bytes) => length += bytes,
-                    Err(stop) => {
-                        work.fail(next, stop);
-                        break;
-                    }
-                }
-                next += 1;
-                (done, end) = (next, length);
-                let wall = since.elapsed();
-                let mean = (length - from) / (next - first) as u64;
-                if falls_behind(wall, window::cpu().saturating_sub(spent), mean) {
-                    copies = Copies::start(&work, &out, &tx, length);
-                    streak = None;
-                } else if wall >= BEHIND {
-                    streak = None;
-                }
-                continue;
-            };
-            if q.jobs >= c.threads {
-                q.ready.insert(next, piece);
+    }
+
+    /// Places the ready segments from next on, until one is missing, the copy threads are all busy or the merge stops.
+    fn place(&mut self) {
+        while !self.work.broken() {
+            let Some(piece) = self.q.ready.remove(&self.next) else { break };
+            if let Some(c) = &self.copies {
+                let Some(len) = c.place(&mut self.q, self.next, piece, self.end) else { break };
+                self.end += len;
+                self.next += 1;
+            } else if !self.append(piece) {
                 break;
             }
-            let sized = match (&piece, q.read.remove(&next)) {
-                (_, Some(held)) => Ok((held.buf.len() as u64, Some(Src::Read(held)))),
-                (Piece::Held(held, _), None) => Ok((held.buf.len() as u64, Some(Src::Body))),
-                (Piece::File(path, clear), None) => match work.fixed(next, path, *clear) {
-                    Ok((file, len)) => Ok((len.unwrap_or(0), len.map(|_| Src::File(file)))),
-                    Err(e) => Err(Fail::file(e, path)),
-                },
-            };
-            let (len, src) = match sized {
-                Ok((len, Some(src))) => (len, src),
-                Ok((_, None)) => {
-                    // the segment at the cursor goes past the budget, as one that the writer alone reads does
-                    if let Piece::File(path, _) = &piece {
-                        c.read(next, path.clone(), Held { buf: Vec::new(), size: 0 }, piece);
-                        q.jobs += 1;
-                    }
-                    break;
-                }
-                Err(fail) => {
-                    q.ready.insert(next, piece);
-                    work.fail(next, Stop::Failed(fail));
-                    break;
-                }
-            };
-            if len == 0 {
-                q.placed.insert(next, (0, Some(piece)));
-            } else if let Err(e) = window::reserve(&out, end, len) {
-                // a full disk fails here, where a copy into an unreserved map would be a SIGBUS
-                q.ready.insert(next, piece);
-                work.fail(next, Stop::Failed(Fail::file(e, &work.output)));
-                break;
-            } else {
-                c.copy(next, piece, src, end, len);
-                q.jobs += 1;
-                q.placed.insert(next, (len, None));
-            }
-            end += len;
-            next += 1;
         }
-        q.advance(&mut done, &mut length);
-        if let Some(c) = copies.as_ref().filter(|_| !work.broken()) {
-            // AES-128 segment files learn their length from their decryption, so they decrypt ahead of the cursor
-            // while their bodies fit in the budget
-            let free = c.threads.saturating_sub(q.jobs + q.read.len());
-            let ahead: Vec<(usize, PathBuf)> = (q.ready.range(next + 1..))
-                .filter_map(|(&i, piece)| match piece {
-                    Piece::File(path, false) if work.unpads(i) && !q.read.contains_key(&i) => Some((i, path.clone())),
-                    _ => None,
-                })
-                .take(free)
-                .collect();
-            for (i, path) in ahead {
-                let Some(held) = Held::new(crate::job::file_len(&path)) else { break };
-                if let Some(piece) = q.ready.remove(&i) {
-                    c.read(i, path, held, piece);
-                    q.jobs += 1;
-                }
+    }
+
+    /// Appends segment next itself, and starts the copy threads when the writer falls behind; false when it failed.
+    fn append(&mut self, piece: Piece) -> bool {
+        let (since, spent, from, first) =
+            *self.streak.get_or_insert_with(|| (Instant::now(), window::cpu(), self.length, self.next));
+        match self.work.append(self.next, piece, &self.out) {
+            Ok(bytes) => self.length += bytes,
+            Err(stop) => {
+                self.work.fail(self.next, stop);
+                return false;
             }
         }
-        cursor.store(next, Ordering::SeqCst);
-        waiting.store(q.ready.len(), Ordering::Relaxed);
-        if keep && last.elapsed() >= CHECKPOINT {
+        self.next += 1;
+        (self.done, self.end) = (self.next, self.length);
+        let wall = since.elapsed();
+        let mean = (self.length - from) / (self.next - first) as u64;
+        if falls_behind(wall, window::cpu().saturating_sub(spent), mean) {
+            self.copies = Copies::start(&self.work, &self.out, &self.tx, self.length);
+            self.streak = None;
+        } else if wall >= BEHIND {
+            self.streak = None;
+        }
+        true
+    }
+
+    /// With keep, a merged event every CHECKPOINT, after the bytes it names are on disk.
+    fn checkpoint_due(&mut self) {
+        if self.keep && self.last.elapsed() >= CHECKPOINT {
             // a failed sync may not fail again on the next try, so no later checkpoint can vouch for these bytes
-            if let Err(e) = checkpoint(&out, true, done, length, &work) {
-                lost = true;
-                work.fail(done, Stop::Failed(Fail::file(e, &work.output)));
+            if let Err(e) = checkpoint(&self.out, true, self.done, self.length, &self.work) {
+                self.lost = true;
+                self.work.fail(self.done, Stop::Failed(Fail::file(e, &self.work.output)));
             }
-            last = Instant::now();
+            self.last = Instant::now();
         }
     }
-    let unfinished = done < n;
-    let spill = unfinished && keep && work.stop.load(Ordering::SeqCst) != REFUSED;
-    // a copy on its way writes into the output, and after a failure the batch still ends: the segments on their way
-    // come until the senders are gone
-    while q.jobs > 0 || (spill && !q.closed) {
-        match msgs.recv() {
-            Ok(msg) => q.take(msg, &work),
-            Err(_) => break,
+
+    /// Ends the merge of n segments: waits for the copies on their way, leaves the finished segments past the cursor
+    /// for a next run, cuts the output at the cursor and sends the last merged event.
+    fn finish(mut self, n: usize) {
+        let unfinished = self.done < n;
+        let spill = unfinished && self.keep && self.work.stop.load(Ordering::SeqCst) != REFUSED;
+        // a copy on its way writes into the output, and after a failure the batch still ends: the segments on their way
+        // come until the senders are gone
+        while self.q.jobs > 0 || (spill && !self.q.closed) {
+            match self.msgs.recv() {
+                Ok(msg) => self.q.take(msg, &self.work),
+                Err(_) => break,
+            }
         }
-    }
-    q.advance(&mut done, &mut length);
-    let unfinished = done < n;
-    if spill {
-        let copied = std::mem::take(&mut q.placed).into_iter().filter_map(|(i, (_, piece))| Some(i).zip(piece));
-        q.ready.extend(copied);
-        work.spill(q.ready);
-    }
-    drop(copies);
-    if unfinished {
-        // bytes past the cursor, placed or cut short by a failed write, are no part of the output; no map is left
-        let _ = out.set_len(length);
-    }
-    if !lost {
-        let _ = checkpoint(&out, keep && unfinished, done, length, &work);
+        self.q.advance(&mut self.done, &mut self.length);
+        let unfinished = self.done < n;
+        if spill {
+            let placed = std::mem::take(&mut self.q.placed);
+            self.q.ready.extend(placed.into_iter().filter_map(|(i, (_, piece))| Some(i).zip(piece)));
+            self.work.spill(std::mem::take(&mut self.q.ready));
+        }
+        self.copies = None;
+        if unfinished {
+            // bytes past the cursor, placed or cut short by a failed write, are no part of the output; no map is left
+            let _ = self.out.set_len(self.length);
+        }
+        if !self.lost {
+            let _ = checkpoint(&self.out, self.keep && unfinished, self.done, self.length, &self.work);
+        }
     }
 }
 
