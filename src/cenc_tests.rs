@@ -935,6 +935,39 @@ fn piff_override(algorithm: u32, iv_size: u8, kid: Kid, samples: &[Sample]) -> V
     bx(b"uuid", &b)
 }
 
+/// A fragment whose encryption a PIFF senc box gives: its bytes, its clear samples and the KIDs that encrypt them.
+pub(crate) struct PiffFragment {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) clear: Vec<u8>,
+    pub(crate) kids: Vec<Kid>,
+}
+
+/// The init of a cenc track with 8-byte IVs, a fragment for each form of the PIFF senc, and the keys: no override, the
+/// KID of an override, clear samples, and an override with 16-byte IVs.
+pub(crate) fn piff_fragments() -> (Vec<u8>, Vec<PiffFragment>, Keys) {
+    let own = enc(b"cenc", 8);
+    let other = |iv_size| Some((Enc { kid: KID2, ..enc(b"cenc", iv_size) }, KEY2));
+    let forms = [
+        (Some((own.clone(), KEY1)), None),
+        (other(8), Some((1, 8, KID2))),
+        (None, Some((0, 0, [0; 16]))),
+        (other(16), Some((1, 16, KID2))),
+    ];
+    let fragments = forms.into_iter().zip(0..).map(|((enc, header), seed)| {
+        let kids = enc.iter().map(|(e, _)| e.kid).collect();
+        let samples: Vec<Sample> = (0..3).map(|i| sample(64, seed * 3 + i, enc.clone(), &[])).collect();
+        let mut t = traf(1, samples.clone());
+        t.aux = if header.is_none() { AuxKind::Piff } else { AuxKind::Absent };
+        let clear = clear(std::slice::from_ref(&t));
+        let mut bytes = fragment(&[t], 0);
+        if let Some((algorithm, iv_size, kid)) = header {
+            bytes = grown(&bytes, &piff_override(algorithm, iv_size, kid, &samples));
+        }
+        PiffFragment { bytes, clear, kids }
+    });
+    (init(&[track(1, vec![Some(own)])]), fragments.collect(), keys())
+}
+
 #[test]
 fn a_piff_senc_override_sets_the_encryption_of_its_traf_or_is_refused() {
     let entry = enc(b"cenc", 16);

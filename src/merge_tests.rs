@@ -1,5 +1,5 @@
 use super::*;
-use crate::cenc::tests::{bx, cuts, decrypted, whole_file};
+use crate::cenc::tests::{bx, cuts, decrypted, piff_fragments, whole_file};
 use crate::job::tests::scratch;
 
 /// The budget is one per process, so the tests that set it run one at a time.
@@ -222,6 +222,94 @@ fn a_piff_senc_becomes_a_senc_as_unshackle_rewrites_it() {
         assert_eq!(piff_to_cenc(&mut b, 8), before != after, "{name}");
         assert_eq!(b, hex(after), "{name}");
     }
+}
+
+/// The merge of the PIFF fragments, with every key.
+fn piff_merge(dir: &Path) -> Merge {
+    let (head, _, keys) = piff_fragments();
+    let mut m = merge(dir);
+    m.init = Some(crate::cenc::hex(&head));
+    m.piff = Some(8);
+    m.keys = keys.by_kid.iter().map(|(kid, key)| (crate::cenc::hex(kid), crate::cenc::hex(key))).collect();
+    m
+}
+
+/// The parent reads the kids events of the merge from the stdout of a child process.
+#[test]
+fn a_merge_that_decrypts_takes_the_kid_of_each_piff_override_and_names_it_in_the_kids_event() {
+    let (head, fragments, keys) = piff_fragments();
+    if std::env::var_os("BOLTCUTTER_PIFF").is_some() {
+        let dir = scratch("merge-piff");
+        let bodies: Vec<_> = fragments.iter().map(|f| (f.bytes.clone(), Way::Held)).collect();
+        let (out, _, ok) = run_merge(&dir, piff_merge(&dir), &bodies, false);
+        assert!(ok);
+        let mut whole = head;
+        for f in &fragments {
+            whole.extend(&f.bytes);
+            assert_eq!(out[whole.len() - f.clear.len()..whole.len()], f.clear);
+        }
+        assert_eq!(out, decrypted(&whole, &keys));
+        return;
+    }
+    let name = "merge::tests::a_merge_that_decrypts_takes_the_kid_of_each_piff_override_and_names_it_in_the_kids_event";
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env("BOLTCUTTER_PIFF", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    let mut kids: Vec<serde_json::Value> = (stdout.lines().filter(|l| l.contains(r#""ev":"kids""#)))
+        .map(|l| serde_json::from_str(&l[l.find('{').unwrap()..]).unwrap())
+        .collect();
+    kids.sort_by_key(|event| event["index"].as_u64());
+    let want: Vec<_> = (fragments.iter().enumerate())
+        .map(|(i, f)| {
+            let kids: Vec<String> = f.kids.iter().map(|kid| crate::cenc::hex(kid)).collect();
+            serde_json::json!({"ev": "kids", "index": i, "kids": [kids]})
+        })
+        .collect();
+    assert_eq!(kids, want);
+    assert!(child.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+}
+
+#[test]
+fn a_piff_override_whose_kid_has_no_key_is_refused_at_the_cursor() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rt = runtime();
+    let _rt = rt.enter();
+    let dir = scratch("merge-piff-no-key");
+    let (head, fragments, _) = piff_fragments();
+    let segments: Vec<Segment> = (0..2).map(|i| seg(&dir, i)).collect();
+    let mut m = piff_merge(&dir);
+    m.keys.remove(&crate::cenc::hex(&fragments[1].kids[0])).unwrap();
+    let merger = Merger::start(m, &segments).unwrap();
+    merger.deliver(0, held(&fragments[0].bytes));
+    while merger.cursor.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    merger.deliver(1, held(&fragments[1].bytes));
+    assert!(!merger.finish());
+    assert_eq!(merger.work.stop.load(Ordering::SeqCst), REFUSED);
+    let length = (head.len() + fragments[0].bytes.len()) as u64;
+    assert_eq!(last_merged(&dir.join("out.mp4")), Some((1, length)));
+}
+
+#[test]
+fn a_merge_that_does_not_decrypt_writes_a_senc_for_a_piff_senc() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = scratch("merge-piff-encrypted");
+    let (head, fragments, _) = piff_fragments();
+    let bodies: Vec<_> = fragments.iter().map(|f| (f.bytes.clone(), Way::Held)).collect();
+    let mut m = piff_merge(&dir);
+    m.keys.clear();
+    let (out, _, ok) = run_merge(&dir, m, &bodies, false);
+    assert!(ok);
+    let mut want = head;
+    for (mut f, rewritten) in fragments.into_iter().zip([true, true, false, false]) {
+        assert_eq!(piff_to_cenc(&mut f.bytes, 8), rewritten);
+        want.extend(f.bytes);
+    }
+    assert_eq!(out, want);
 }
 
 #[test]

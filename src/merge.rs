@@ -3,9 +3,9 @@
 //! A finished segment waits in memory until the writer reaches it. The segments in memory share one byte budget per
 //! process: a body that does not fit when its response arrives goes to its segment file, as in a batch with no merge,
 //! and the writer reads that file back at its turn. So no segment waits for memory. Before the writer, on a blocking
-//! thread, a segment whose body is one whole gzip member is inflated, a PIFF senc box (Smooth Streaming) becomes a senc
-//! box, and the segment is decrypted: CENC with the init of the job, which sends a kids event with the KIDs of each traf,
-//! or AES-128-CBC with its own key and IV. The writer
+//! thread, a segment whose body is one whole gzip member is inflated and then decrypted: CENC with the init of the job,
+//! which sends a kids event with the KIDs of each traf, or AES-128-CBC with its own key and IV. In a merge that does not
+//! decrypt CENC, a PIFF senc box (Smooth Streaming) becomes a senc box. The writer
 //! sends its cursor and length in a merged event about every 5 s. With keep, the bytes are on disk before that event,
 //! and a failed or cancelled batch leaves each finished segment that the output does not hold in its segment file, a
 //! decrypted one as <segment>.clear.
@@ -43,7 +43,7 @@ pub struct Merge {
     /// The AES-128 key and IV of each segment in hex, null for a clear one.
     #[serde(default)]
     pub aes: Vec<Option<(String, String)>>,
-    /// The per-sample IV size of the senc box that a PIFF senc box becomes.
+    /// The per-sample IV size of the senc box that a PIFF senc box becomes in a merge that does not decrypt CENC.
     #[serde(default)]
     pub piff: Option<u8>,
     /// The most bytes that one gzip body may inflate to.
@@ -147,12 +147,10 @@ impl Work {
         Ok(changed)
     }
 
-    /// The steps of process that keep the length of segment i: the PIFF rewrite and CENC decryption.
+    /// The steps of process that keep the length of segment i: CENC decryption, else the PIFF rewrite, which would drop
+    /// the KID that decryption reads from an override.
     fn convert(&self, i: usize, buf: &mut [u8]) -> Result<bool, Stop> {
         let mut changed = false;
-        if let Some(size) = self.piff {
-            changed |= piff_to_cenc(buf, size);
-        }
         if let Some(init) = &self.init {
             // a segment must hold whole boxes as each part of a whole file does, so both decrypt alike; padding after
             // them joins the last box, so the merged output stays a run of boxes
@@ -171,6 +169,8 @@ impl Work {
             let kids: Vec<Vec<String>> = kids.iter().map(|traf| traf.iter().map(|kid| hex(kid)).collect()).collect();
             emit(serde_json::json!({"ev": "kids", "index": i, "kids": kids}));
             changed = true;
+        } else if let Some(size) = self.piff {
+            changed = piff_to_cenc(buf, size);
         }
         Ok(changed)
     }
