@@ -833,9 +833,7 @@ impl Coordinator {
             .filter(|&(i, size)| {
                 size >= t.tail_boost_min_segment_size
                     && s.watch[i].got.load(Ordering::Relaxed) < size / 8
-                    && !s.done[i].is_set()
-                    && (!self.hedged.contains(&i) || self.headless.contains(&i))
-                    && ![&self.boosted, &self.skipped].iter().any(|set| set.contains(&i))
+                    && self.boostable(i)
             })
             .take(t.tail_boost_max_per_cycle)
             .collect();
@@ -880,51 +878,67 @@ impl Coordinator {
         }
     }
 
-    /// Race each segment stuck past max(HEDGE_FACTOR x median duration, HEDGE_MIN_WAIT) with a second request, or
-    /// past max(HEDGE_FACTOR x median duration, HEDGE_STALL_WAIT) when no byte of it arrived in HEDGE_STALL_WAIT, or as
-    /// no_head() finds it before any segment is finished.
+    /// Whether a second racer of segment i may start: it is not finished, has one racer and no tail parts.
+    fn raceable(&self, i: usize) -> bool {
+        !self.s.done[i].is_set() && !self.hedged.contains(&i) && !self.boosted.contains(&i)
+    }
+
+    /// Whether the tail boost may take segment i: no racer has finished it, and a hedge only if its first racer had no
+    /// answer.
+    fn boostable(&self, i: usize) -> bool {
+        !self.s.done[i].is_set()
+            && (!self.hedged.contains(&i) || self.headless.contains(&i))
+            && !self.boosted.contains(&i)
+            && !self.skipped.contains(&i)
+    }
+
+    /// Race each segment that no_head() or stuck() finds with a second request.
     fn hedge(&mut self) {
-        let limit = self.limit();
         let due = self.last_hedge.is_none_or(|at| at.elapsed() > Duration::from_millis(500));
+        if self.s.ctx.grants.is_some() || !due || self.s.ctx.cancel.is_set() {
+            return;
+        }
         // the merge waits on the segment at its cursor, so a stuck one is raced even when the window is full
-        let blocker = self
-            .s
-            .ctx
-            .merge
-            .as_ref()
-            .and_then(|m| m.blocker())
-            .filter(|i| !self.s.done[*i].is_set() && !self.hedged.contains(i) && !self.boosted.contains(i));
-        let full = self.pending >= limit && blocker.is_none();
-        if full || self.s.ctx.grants.is_some() || !due || self.s.ctx.cancel.is_set() {
+        let blocker = self.s.ctx.merge.as_ref().and_then(|m| m.blocker()).filter(|&i| self.raceable(i));
+        if self.pending >= self.limit() && blocker.is_none() {
             return;
         }
         let now = Instant::now();
         self.last_hedge = Some(now);
-        for i in self.no_head(now, limit.saturating_sub(self.pending)) {
-            self.hedged.insert(i);
+        for i in self.no_head(now) {
             self.headless.insert(i);
-            self.queue(Work::Race(i, true), false);
+            self.start_hedge(i, false);
         }
-        let t = &self.s.ctx.tuning;
+        for i in self.stuck(now, blocker) {
+            self.start_hedge(i, Some(i) == blocker);
+        }
+    }
+
+    fn start_hedge(&mut self, i: usize, first: bool) {
+        self.hedged.insert(i);
+        self.queue(Work::Race(i, true), first);
+    }
+
+    /// The segments that run for longer than max(HEDGE_FACTOR x median duration, HEDGE_MIN_WAIT), or than
+    /// max(HEDGE_FACTOR x median duration, HEDGE_STALL_WAIT) when no byte of them arrived in HEDGE_STALL_WAIT: the
+    /// blocker if it is one, and the oldest others up to the free workers.
+    fn stuck(&mut self, now: Instant, blocker: Option<usize>) -> Vec<usize> {
         {
             let durations = self.s.durations.lock().unwrap();
             if durations.is_empty() {
-                return;
+                return Vec::new();
             }
             if durations.len() != self.median.0 {
                 self.median = (durations.len(), median(&durations));
             }
         }
-        let slow = (t.hedge_factor * self.median.1).max(t.hedge_min_wait);
+        let t = &self.s.ctx.tuning;
+        let wait = |least: f64| Duration::from_secs_f64((t.hedge_factor * self.median.1).max(least));
+        let (slow, stall) = (wait(t.hedge_min_wait), wait(t.hedge_stall_wait.min(t.hedge_min_wait)));
         let stall_wait = Duration::from_secs_f64(t.hedge_stall_wait);
-        let stall =
-            Duration::from_secs_f64((t.hedge_factor * self.median.1).max(t.hedge_stall_wait.min(t.hedge_min_wait)));
-        let slow = Duration::from_secs_f64(slow);
-        let (s, progress, boosted) = (&self.s, &mut self.progress, &self.boosted);
-        // a racer may be waiting out a Retry-After, so after any failure only the slow rule applies
-        let erred = self.erred;
+        let mut progress = std::mem::take(&mut self.progress);
         let mut stalled = |i: usize, started: Instant| {
-            let got = s.watch[i].got.load(Ordering::Relaxed);
+            let got = self.s.watch[i].got.load(Ordering::Relaxed);
             let since = match progress.get(&i) {
                 Some(&(last, at)) if last == got => at,
                 None if got == 0 => started,
@@ -935,57 +949,35 @@ impl Coordinator {
             };
             now.saturating_duration_since(since) >= stall_wait
         };
+        // a racer may be waiting out a Retry-After, so after any failure only the slow rule applies
+        let mut late = |i: usize, started: Instant| {
+            now.saturating_duration_since(started) > slow || (!self.erred && stalled(i, started))
+        };
         let mut starts = self.s.starts.lock().unwrap();
-        // no_head() may have raced it above
-        let first = blocker.filter(|i| !self.hedged.contains(i)).and_then(|i| starts.at[i].map(|at| (i, at))).and_then(
-            |(i, at)| {
-                let waited = now.saturating_duration_since(at);
-                (waited > stall && (waited > slow || (!erred && stalled(i, at)))).then_some(i)
-            },
-        );
-        let stuck = starts.stragglers(
-            now,
-            stall,
-            limit.saturating_sub(self.pending + usize::from(first.is_some())),
-            |i| {
-                // the tail boost may still take a headless segment
-                self.s.done[i].is_set() || (self.hedged.contains(&i) && !self.headless.contains(&i)) || Some(i) == first
-            },
-            |i, at| {
-                self.hedged.contains(&i)
-                    || boosted.contains(&i)
-                    || (now.saturating_duration_since(at) <= slow && (erred || !stalled(i, at)))
-            },
-        );
+        let first = blocker.filter(|&i| {
+            self.raceable(i) && starts.at[i].is_some_and(|at| now.saturating_duration_since(at) > stall && late(i, at))
+        });
+        let free = self.limit().saturating_sub(self.pending + usize::from(first.is_some()));
+        let gone = |i| Some(i) == first || !(self.raceable(i) || self.boostable(i));
+        let others = starts.stragglers(now, stall, free, gone, |i, at| !self.raceable(i) || !late(i, at));
         drop(starts);
-        if let Some(i) = first {
-            self.hedged.insert(i);
-            self.queue(Work::Race(i, true), true);
-        }
-        for i in stuck {
-            self.hedged.insert(i);
-            self.queue(Work::Race(i, true), false);
-        }
+        self.progress = progress;
+        first.into_iter().chain(others).collect()
     }
 
     /// The first racers with no response head after max(HEDGE_STALL_WAIT, HEDGE_FACTOR x the median time to the head
-    /// of the others), oldest first and up to want: a server that answers the others and not these. None before any
-    /// head or after a failure, which may be a Retry-After wait.
-    fn no_head(&self, now: Instant, want: usize) -> Vec<usize> {
+    /// of the others), oldest first and up to the free workers: a server that answers the others and not these. None
+    /// before any head or after a failure, which may be a Retry-After wait.
+    fn no_head(&self, now: Instant) -> Vec<usize> {
         let (s, t) = (&self.s, &self.s.ctx.tuning);
+        let free = self.limit().saturating_sub(self.pending);
         let starts = s.starts.lock().unwrap();
         let late = |wait: Duration| {
-            starts.order.iter().take_while(move |&&(at, _)| now.saturating_duration_since(at) >= wait).filter(
-                |&&(_, i)| {
-                    s.watch[i].head.get().is_none()
-                        && !s.done[i].is_set()
-                        && !self.hedged.contains(&i)
-                        && !self.boosted.contains(&i)
-                },
-            )
+            (starts.order.iter().take_while(move |&&(at, _)| now.saturating_duration_since(at) >= wait))
+                .filter(|&&(_, i)| s.watch[i].head.get().is_none() && self.raceable(i))
         };
         let stall = Duration::from_secs_f64(t.hedge_stall_wait);
-        if self.erred || want == 0 || late(stall).next().is_none() {
+        if self.erred || free == 0 || late(stall).next().is_none() {
             return Vec::new();
         }
         let heads: Vec<f64> = (0..s.watch.len())
@@ -996,7 +988,7 @@ impl Coordinator {
             return Vec::new();
         }
         let wait = stall.max(Duration::from_secs_f64(t.hedge_factor * median(&heads)));
-        late(wait).take(want).map(|&(_, i)| i).collect()
+        late(wait).take(free).map(|&(_, i)| i).collect()
     }
 
     async fn run(&mut self) -> bool {
