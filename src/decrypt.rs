@@ -1,7 +1,8 @@
 //! boltcutter decrypt: one JSON line on stdin names an input file, a new output file and the content keys, and the CENC
 //! fragments of the input are decrypted on all cores into the output, which has the same length. The input keeps its
 //! bytes. The events go to stdout as for a job: refused (with its reason), error, or done. The exit code is 0 when done,
-//! 1 on an error, 2 for a bad request and 3 for a refusal. The end of stdin cancels.
+//! 1 on an error, 2 for a bad request and 3 for a refusal. The end of stdin cancels. A refusal, an error or a cancel
+//! removes the output.
 
 use crate::cenc::{header, refuse, Init, Keys, Refusal};
 use crate::job::{emit, end, fatal, Fail, ENDED};
@@ -83,7 +84,7 @@ pub fn main() -> i32 {
         end();
     });
     let started = Instant::now();
-    match decrypt(&request, &keys) {
+    match decrypt(&request, &keys, &ENDED) {
         Ok((fragments, samples, workers)) => {
             let secs = started.elapsed().as_secs_f64();
             emit(
@@ -138,16 +139,16 @@ fn write_at(f: &File, mut buf: &[u8], mut pos: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// The start of each top-level moof, its size and the size of its fragment, up to the next moof or the end, of the len
-/// bytes that read gives at an offset. A whole file must hold a moof: a WebM file, one that is no ISO BMFF and a
-/// progressive one are refused. A segment (whole false) may hold no moof, and a moov in it is a second one. A fragment
-/// too large to decrypt is refused. Fewer than 8 bytes after the last box are padding, as cenc::children reads them, and
-/// the last fragment keeps them; with no box before them they are refused.
+/// The start of each top-level moof and the size of its fragment, up to the next moof or the end, of the len bytes that
+/// read gives at an offset. A whole file must hold a moof: a WebM file, one that is no ISO BMFF and a progressive one
+/// are refused. A segment (whole false) may hold no moof, and a moov in it is a second one. A fragment too large to
+/// decrypt is refused. Fewer than 8 bytes after the last box are padding, as cenc::children reads them, and the last
+/// fragment keeps them; with no box before them they are refused.
 pub(crate) fn moofs(
     len: u64,
     whole: bool,
     read: impl Fn(&mut [u8], u64) -> io::Result<()>,
-) -> Result<Vec<(u64, u64, u64)>, Stop> {
+) -> Result<Vec<(u64, u64)>, Stop> {
     let input = |e| Stop::Failed(Fail::file(e, Path::new("input")));
     let mut out = Vec::new();
     let mut pos = 0;
@@ -176,28 +177,31 @@ pub(crate) fn moofs(
             if out.len() == FRAGMENTS_MAX {
                 return Err(refuse("too_large", format!("more than {FRAGMENTS_MAX} fragments")).into());
             }
-            out.push((pos, size, 0));
+            out.push((pos, size));
         }
         pos += size;
     }
     if whole && out.is_empty() {
         return Err(refuse("progressive", "no moof box").into());
     }
-    let ends: Vec<u64> = out.iter().skip(1).map(|m| m.0).chain([len]).collect();
-    let moofs: Vec<_> = out.into_iter().zip(ends).map(|((pos, size, _), end)| (pos, size, end - pos)).collect();
-    if let Some(&(pos, _, chunk)) = moofs.iter().find(|&&(_, size, chunk)| size > MOOF_MAX || chunk > FRAGMENT_MAX) {
-        return Err(refuse("too_large", format!("a fragment of {chunk} bytes at byte {pos}")).into());
+    let mut chunks = Vec::with_capacity(out.len());
+    for (i, &(pos, size)) in out.iter().enumerate() {
+        let chunk = out.get(i + 1).map_or(len, |next| next.0) - pos;
+        if size > MOOF_MAX || chunk > FRAGMENT_MAX {
+            return Err(refuse("too_large", format!("a fragment of {chunk} bytes at byte {pos}")).into());
+        }
+        chunks.push((pos, chunk));
     }
-    Ok(moofs)
+    Ok(chunks)
 }
 
-/// Decrypts request.input into request.output; the number of fragments, samples and workers.
-fn decrypt(request: &Request, keys: &Keys) -> Result<(usize, u64, usize), Stop> {
+/// Decrypts request.input into request.output; the number of fragments, samples and workers. A set ended cancels it.
+fn decrypt(request: &Request, keys: &Keys, ended: &AtomicBool) -> Result<(usize, u64, usize), Stop> {
     let input = File::open(&request.input).map_err(|e| Stop::Failed(Fail::file(e, &request.input)))?;
     let read_err = |e| Stop::Failed(Fail::file(e, &request.input));
     let len = input.metadata().map_err(read_err)?.len();
-    let moofs = moofs(len, true, |buf, pos| read_at(&input, buf, pos))?;
-    let first = moofs[0].0;
+    let chunks = moofs(len, true, |buf, pos| read_at(&input, buf, pos))?;
+    let first = chunks[0].0;
     if first > HEAD_MAX {
         return Err(refuse("too_large", format!("{first} bytes before the first moof")).into());
     }
@@ -205,23 +209,6 @@ fn decrypt(request: &Request, keys: &Keys) -> Result<(usize, u64, usize), Stop> 
     read_at(&input, &mut head, 0).map_err(read_err)?;
     let init = Init::new(&mut head, keys)?;
 
-    // every fragment is checked before any output exists
-    let mut buf = Vec::new();
-    for &(pos, size, chunk) in &moofs {
-        buf.resize(size as usize, 0);
-        read_at(&input, &mut buf, pos).map_err(read_err)?;
-        if !init.check(&buf, pos, chunk - size)? {
-            buf.resize(chunk as usize, 0);
-            read_at(&input, &mut buf, pos).map_err(read_err)?;
-            init.decrypt(&mut buf, Some(pos))?;
-        }
-        if ENDED.load(Ordering::Relaxed) {
-            return Err(Stop::Cancelled);
-        }
-    }
-
-    drop(buf);
-    let chunks: Vec<(u64, u64)> = moofs.iter().map(|&(pos, _, chunk)| (pos, chunk)).collect();
     let largest = chunks.iter().map(|c| c.1).max().unwrap_or(1).max(1);
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let workers = cores.min((MEMORY / largest).max(1) as usize).min(chunks.len());
@@ -245,7 +232,7 @@ fn decrypt(request: &Request, keys: &Keys) -> Result<(usize, u64, usize), Stop> 
                             return;
                         }
                         let stop = match out.fragment(&input, &init, &mut buf, pos, size) {
-                            _ if ENDED.load(Ordering::Relaxed) => Stop::Cancelled,
+                            _ if ended.load(Ordering::Relaxed) => Stop::Cancelled,
                             Ok(n) => {
                                 total.fetch_add(n, Ordering::Relaxed);
                                 continue;
@@ -414,7 +401,7 @@ mod tests {
         let r = request(&dir);
         fs::write(&r.input, &file).unwrap();
         fs::hard_link(&r.input, &r.output).unwrap();
-        assert!(matches!(decrypt(&r, &keys), Ok((3, 12, _))));
+        assert!(matches!(decrypt(&r, &keys, &ENDED), Ok((3, 12, _))));
         assert_eq!(fs::read(&r.input).unwrap(), file);
         let out = fs::read(&r.output).unwrap();
         assert_eq!(out.len(), file.len());
@@ -431,10 +418,20 @@ mod tests {
         let r = request(&dir);
         for pad in [&[0u8][..], &[0xab, 0, 7, 0xff, 1, 2, 3]] {
             fs::write(&r.input, [&file[..], pad].concat()).unwrap();
-            assert!(matches!(decrypt(&r, &keys), Ok((3, 12, _))));
+            assert!(matches!(decrypt(&r, &keys, &ENDED), Ok((3, 12, _))));
             assert_eq!(fs::read(&r.output).unwrap(), [&want[..], pad].concat());
         }
         assert!(matches!(moofs(3, false, |_, _| Ok(())), Err(Stop::Refused(_))), "a segment of padding alone");
+    }
+
+    #[test]
+    fn a_cancel_leaves_no_output() {
+        let dir = scratch("decrypt-cancel");
+        let (file, _, keys) = whole_file();
+        let r = request(&dir);
+        fs::write(&r.input, &file).unwrap();
+        assert!(matches!(decrypt(&r, &keys, &AtomicBool::new(true)), Err(Stop::Cancelled)));
+        assert!(!r.output.exists());
     }
 
     #[test]
@@ -443,6 +440,10 @@ mod tests {
         let (file, _, keys) = whole_file();
         let r = request(&dir);
         let first_moof = file.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        // the last fragment names a track that the moov lacks
+        let mut last_bad = file.clone();
+        let tfhd = file.windows(4).rposition(|w| w == b"tfhd").unwrap();
+        last_bad[tfhd + 11] = 9;
         for (bytes, keys, want) in [
             (file.clone(), Keys::default(), "no_key"),
             (file[..first_moof].to_vec(), keys.clone(), "progressive"),
@@ -451,9 +452,10 @@ mod tests {
             (vec![0; 7], keys.clone(), "structure"),
             (file[..file.len() - 1].to_vec(), keys.clone(), "structure"),
             ([&file[..], &file[..first_moof]].concat(), keys.clone(), "structure"),
+            (last_bad, keys.clone(), "structure"),
         ] {
             fs::write(&r.input, &bytes).unwrap();
-            assert_eq!(reason(decrypt(&r, &keys)), want);
+            assert_eq!(reason(decrypt(&r, &keys, &ENDED)), want);
             assert!(!r.output.exists(), "{want}");
         }
     }

@@ -406,7 +406,7 @@ fn has(b: &[u8], kind: &[u8]) -> bool {
     b.windows(4).any(|w| w == kind)
 }
 
-/// Builds, checks and decrypts one fragment, and asserts the clear samples come back and the length stays.
+/// Builds and decrypts one fragment, and asserts the clear samples come back and the length stays.
 fn round_trip(tracks: &[TrackSpec], trafs: &[TrafSpec]) {
     round_trip_with(init(tracks), trafs);
 }
@@ -418,16 +418,14 @@ fn round_trip_with(mut head: Vec<u8>, trafs: &[TrafSpec]) {
     let init = Init::new(&mut head, &keys()).unwrap();
     assert!(!has(&head, b"encv") && !has(&head, b"enca") && !has(&head, b"sinf") && !has(&head, b"pssh"));
     assert!(!has(&head, b"sgpd"));
-    let moof_len = u32::from_be_bytes(frag[..4].try_into().unwrap()) as u64;
-    let checked = init.check(&frag[..moof_len as usize], pos, len as u64 - moof_len).unwrap();
-    assert_eq!(checked, trafs.iter().all(|t| t.aux != AuxKind::SaizInMdat));
+    let moof_len = u32_at(&frag, 0).unwrap() as usize;
     let protected = trafs.iter().flat_map(|t| &t.samples).filter(|s| s.enc.is_some()).count() as u64;
     assert_eq!(init.decrypt(&mut frag, Some(pos)).unwrap(), protected);
     assert_eq!(frag.len(), len);
     let want = clear(trafs);
     assert_eq!(mdat_of(&frag, want.len()), want);
     for kind in [b"senc", b"saiz", b"saio", b"pssh", b"sgpd", b"sbgp", b"uuid"] {
-        assert!(!has(&frag[..moof_len as usize], kind), "{}", String::from_utf8_lossy(kind));
+        assert!(!has(&frag[..moof_len], kind), "{}", String::from_utf8_lossy(kind));
     }
 }
 
@@ -574,6 +572,22 @@ fn piff_boxes_and_saiz_saio_aux_data_are_read() {
 }
 
 #[test]
+fn aux_data_one_byte_past_the_fragment_or_across_the_end_of_the_moof_is_refused() {
+    let e = enc(b"cenc", 8);
+    let mut f = traf(1, vec![sample(64, 1, Some((e.clone(), KEY1)), &[])]);
+    f.aux = AuxKind::SaizInMdat;
+    let frag = fragment(&[f], 0);
+    let init = Init::new(&mut init(&[track(1, vec![Some(e)])]), &keys()).unwrap();
+    let at = find_box(&frag, b"saio") + 16;
+    for offset in [u32_at(&frag, at).unwrap() + 1, u32_at(&frag, 0).unwrap() - 1] {
+        let mut frag = frag.clone();
+        frag[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+        let want = format!("the auxiliary data at byte {offset} lies outside its fragment");
+        assert_eq!(init.decrypt(&mut frag, Some(0)).unwrap_err().message, want);
+    }
+}
+
+#[test]
 fn the_ctr_counter_wraps_in_its_low_64_bits() {
     let aes = Aes::new(&KEY1);
     let mut iv = [7u8; 16];
@@ -663,7 +677,7 @@ fn what_it_cannot_decrypt_with_certainty_is_refused_with_its_reason() {
     assert_eq!(init.decrypt(&mut frag[..cut], Some(0)).unwrap_err().reason, "structure");
     // a sample that reaches past the fragment: the mdat is cut but its size field and the trun stay
     let mut short = fragment(&one(), 0);
-    short.truncate(short.len() - 10);
+    short.truncate(short.len() - 1);
     let at = short.windows(4).position(|w| w == b"mdat").unwrap() - 4;
     let size = (short.len() - at) as u32;
     short[at..at + 4].copy_from_slice(&size.to_be_bytes());
@@ -706,7 +720,6 @@ fn mutated_fragments_never_panic() {
             };
         }
         if let Ok(init) = Init::new(&mut h, &keys()) {
-            let _ = init.check(&b[..b.len().min(800)], 5000, b.len() as u64);
             let _ = init.decrypt(&mut b, Some(5000));
         }
     }

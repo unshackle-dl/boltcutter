@@ -317,22 +317,17 @@ fn read_entry(b: &mut [u8], bx: &Bx, free: &mut Vec<usize>) -> Result<Option<Ent
     Ok(Some(Entry { scheme, prot }))
 }
 
-/// Where the samples of one moof are: its bytes, where it and its data start in the file, and the data, which is
-/// None for a check of the moof alone.
+/// Where the samples of one moof are: its bytes, where it and its data start in the file, and the data.
 struct Frag<'a> {
     moof: &'a [u8],
     /// The file offsets are known: false for a segment on its own, whose moof may not name an absolute base offset.
     placed: bool,
     moof_pos: u64,
     data_pos: u64,
-    data_len: u64,
-    data: Option<&'a mut [u8]>,
+    data: &'a mut [u8],
     /// The samples the trafs of this moof may still have.
     left: u64,
 }
-
-/// An error that only check gives: the auxiliary data lies outside the moof.
-const NEED_DATA: &str = "need_data";
 
 impl Init {
     /// Reads the moov in head (an init segment, or a file up to its first moof) and clears head in place.
@@ -430,8 +425,7 @@ impl Init {
                 placed,
                 moof_pos: pos + moof.start as u64,
                 data_pos: pos + moof.end as u64,
-                data_len: (data_end - moof.end) as u64,
-                data: Some(&mut tail[..data_end - moof.end]),
+                data: &mut tail[..data_end - moof.end],
                 left: MAX_SAMPLES,
             };
             samples += self.fragment(frag, &mut free, kids)?;
@@ -442,31 +436,12 @@ impl Init {
         Ok(samples)
     }
 
-    /// Checks one moof, which starts at file offset pos, without its data: that its boxes add up, that its samples lie
-    /// in the len bytes after it and that each protected sample has a content key. False when its auxiliary data lies
-    /// outside the moof: decrypt a copy of the whole fragment then to check it.
-    pub fn check(&self, moof: &[u8], pos: u64, len: u64) -> Result<bool, Refusal> {
-        let frag = Frag {
-            moof,
-            placed: true,
-            moof_pos: pos,
-            data_pos: pos + moof.len() as u64,
-            data_len: len,
-            data: None,
-            left: MAX_SAMPLES,
-        };
-        match self.fragment(frag, &mut Vec::new(), &mut Vec::new()) {
-            Err(r) if r.reason == NEED_DATA => Ok(false),
-            r => r.map(|_| true),
-        }
-    }
-
     fn key_of(&self, kid: &Kid, track: u32) -> Option<&Aes> {
         self.by_kid.get(kid).or_else(|| self.by_track.get(&track))
     }
 
-    /// Decrypts (or, with no data, checks) the samples of one moof; free gets the offset in the moof of each box that
-    /// becomes a free box, and kids the KIDs of each traf.
+    /// Decrypts the samples of one moof; free gets the offset in the moof of each box that becomes a free box, and kids
+    /// the KIDs of each traf.
     fn fragment(&self, mut frag: Frag, free: &mut Vec<usize>, kids: &mut Vec<Vec<Kid>>) -> Result<u64, Refusal> {
         let moof = *children(frag.moof, 0, frag.moof.len())?.first().ok_or_else(|| bad("an empty moof"))?;
         let top = children(frag.moof, moof.body, moof.end)?;
@@ -727,7 +702,7 @@ impl<'a, 't> Samples<'a, 't> {
             self.used.push(prot.kid);
         }
         let (id, size) = (self.id, end - start);
-        if start < frag.data_pos || end > frag.data_pos + frag.data_len {
+        if start < frag.data_pos || end > frag.data_pos + frag.data.len() as u64 {
             return Err(bad(format!("a sample at byte {start} lies outside its fragment")));
         }
         let aes = init
@@ -740,10 +715,8 @@ impl<'a, 't> Samples<'a, 't> {
                 return Err(bad(format!("the subsamples of a {size}-byte sample of track {id} add up to {sum}")));
             }
         }
-        if let Some(data) = frag.data.as_deref_mut() {
-            let from = (start - frag.data_pos) as usize;
-            aes.sample(self.scheme, &prot, iv, subsamples, &mut data[from..from + size as usize]);
-        }
+        let from = (start - frag.data_pos) as usize;
+        aes.sample(self.scheme, &prot, iv, subsamples, &mut frag.data[from..from + size as usize]);
         Ok(1)
     }
 
@@ -902,9 +875,8 @@ impl<'a> Aux<'a> {
         let end = pos.checked_add(len).ok_or_else(|| bad("a saio offset past 2^64"))?;
         let b = if pos >= frag.moof_pos && end <= frag.moof_pos + m.len() as u64 {
             Cow::Borrowed(&m[(pos - frag.moof_pos) as usize..(end - frag.moof_pos) as usize])
-        } else if pos >= frag.data_pos && end <= frag.data_pos + frag.data_len {
-            let data = frag.data.as_deref().ok_or_else(|| refuse(NEED_DATA, "the auxiliary data is in the mdat"))?;
-            Cow::Owned(data[(pos - frag.data_pos) as usize..(end - frag.data_pos) as usize].to_vec())
+        } else if pos >= frag.data_pos && end <= frag.data_pos + frag.data.len() as u64 {
+            Cow::Owned(frag.data[(pos - frag.data_pos) as usize..(end - frag.data_pos) as usize].to_vec())
         } else {
             return Err(bad(format!("the auxiliary data at byte {pos} lies outside its fragment")));
         };
