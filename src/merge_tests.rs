@@ -1,6 +1,6 @@
 use super::*;
 use crate::cenc::tests::{bx, cuts, decrypted, whole_file};
-use crate::tests::scratch;
+use crate::job::tests::scratch;
 
 /// The budget is one per process, so the tests that set it run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -620,7 +620,8 @@ fn full_disk(dir: &Path) {
 
 #[test]
 fn a_racer_that_gets_its_segment_whole_in_memory_removes_its_old_partial() {
-    use crate::fetch::{dev_path, download, tests, Finish, Stop};
+    use crate::fetch::{download, tests, Finish, Stop};
+    use crate::job::dev_path;
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     assert!(settled());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();

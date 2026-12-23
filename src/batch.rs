@@ -6,10 +6,11 @@
 //! workers, and races a slow or stalled segment with a second request. The first racer that finishes claims the
 //! segment; the other one stops, deletes its own partial and emits nothing.
 
-use crate::fetch::{dev_path, download, file_len, rename, report, Client, Ctx, Fail, Finish, Flag, Stop, Watch};
+use crate::fetch::{download, rename, Client, Ctx, Finish, Stop, Watch};
+use crate::job::{dev_path, emit, file_len, report, Fail, Flag, Segment, Tuning};
 use crate::merge::clear_path;
-use crate::parts::{split_ranges, Parts};
-use crate::{emit, Segment, Tuning};
+use crate::part_file::Parts;
+use crate::parts::{median, split_ranges};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -296,18 +297,6 @@ pub fn plan_tail_parts(t: &Tuning, size: u64, spare: usize) -> Vec<(u64, u64)> {
         return Vec::new();
     }
     split_ranges(size, Some(spare as u64), t.tail_boost_part_size)
-}
-
-/// The middle value, or the mean of the two middle values.
-pub(crate) fn median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() / 2;
-    if sorted.len() % 2 == 1 {
-        sorted[mid]
-    } else {
-        f64::midpoint(sorted[mid - 1], sorted[mid])
-    }
 }
 
 /// A change of the adaptive worker count, with the speed of the tick that made it and the reason.
@@ -1118,7 +1107,7 @@ fn coordinator(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::tuning;
+    use crate::job::tests::{body, scratch, tuning};
 
     /// A loopback server that answers every request with the 4 bytes "data".
     #[cfg(unix)]
@@ -1162,7 +1151,7 @@ mod tests {
     async fn no_more_work_runs_at_once_than_the_target() {
         // it accepts nothing, so each request to it stays open
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let dir = crate::tests::scratch("target");
+        let dir = scratch("target");
         let segments = segments(16, held.local_addr().unwrap().port(), &dir);
         let ctx = Arc::new(crate::fetch::tests::ctx());
         let clients = vec![vec![crate::fetch::tests::client(); 8]];
@@ -1222,7 +1211,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_racer_that_gives_up_leaves_the_segment_to_the_other_one() {
         for refused in [0, 1] {
-            let dir = crate::tests::scratch(&format!("gaveup-{refused}"));
+            let dir = scratch(&format!("gaveup-{refused}"));
             let segments = segments(3, refusing(refused), &dir);
             let mut ctx = crate::fetch::tests::ctx();
             ctx.tuning.max_attempts = 1;
@@ -1242,7 +1231,7 @@ mod tests {
         let (n, workers) = (8, 8);
         let client = crate::fetch::tests::client();
         for round in 0..200 {
-            let dir = crate::tests::scratch(&format!("rename-{round}"));
+            let dir = scratch(&format!("rename-{round}"));
             let mut segments = segments(n, port, &dir);
             segments[n - 1].path.as_mut_os_string().push("/");
             let ctx = Arc::new(crate::fetch::tests::ctx());
@@ -1281,7 +1270,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
                 count.fetch_sub(1, Ordering::SeqCst);
             });
-            let dir = crate::tests::scratch(&format!("fan-{fan}"));
+            let dir = scratch(&format!("fan-{fan}"));
             let mut ctx = crate::fetch::tests::ctx();
             ctx.tuning.fan_bytes = 16;
             let clients = vec![vec![crate::fetch::tests::client(); 2]];
@@ -1294,7 +1283,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_fan_out_doubles_per_round_up_to_its_caps_and_a_failure_ends_it() {
-        let dir = crate::tests::scratch("fan-steps");
+        let dir = scratch("fan-steps");
         let make = |fan| {
             let clients = vec![vec![crate::fetch::tests::client(); 4]];
             coordinator(Arc::new(crate::fetch::tests::ctx()), clients, vec![0; 8], segments(8, 1, &dir), 4, false, fan)
@@ -1363,7 +1352,7 @@ mod tests {
     async fn the_last_big_segments_go_to_ranged_parts_on_the_idle_workers() {
         for (ranges, refused) in [(true, false), (false, false), (true, true)] {
             let (port, asked) = trickling(ranges, refused);
-            let dir = crate::tests::scratch(&format!("boost-{ranges}-{refused}"));
+            let dir = scratch(&format!("boost-{ranges}-{refused}"));
             let mut ctx = crate::fetch::tests::ctx();
             (ctx.tuning.tail_boost_min_segment_size, ctx.tuning.tail_boost_part_size) = (16 << 10, 16 << 10);
             ctx.tuning.max_attempts = 1;
@@ -1418,7 +1407,7 @@ mod tests {
     async fn a_stalled_segment_is_raced_after_the_stall_wait_and_a_progressing_one_is_not() {
         for (stall_wait, least, most) in [(5.0, 5.0, 7.0), (1.0, 1.0, 2.5)] {
             let (port, times) = stalling(false);
-            let dir = crate::tests::scratch(&format!("stall-{stall_wait}"));
+            let dir = scratch(&format!("stall-{stall_wait}"));
             let mut ctx = crate::fetch::tests::ctx();
             ctx.tuning.hedge_stall_wait = stall_wait;
             let clients = vec![vec![crate::fetch::tests::client(); 4]];
@@ -1428,7 +1417,7 @@ mod tests {
             assert!((least..most).contains(&wait), "stall wait {stall_wait}: raced after {wait:.2} s");
         }
         let (port, times) = stalling(true);
-        let dir = crate::tests::scratch("trickle");
+        let dir = scratch("trickle");
         let mut ctx = crate::fetch::tests::ctx();
         ctx.tuning.hedge_stall_wait = 1.0;
         let clients = vec![vec![crate::fetch::tests::client(); 4]];
@@ -1465,7 +1454,7 @@ mod tests {
             let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{body}");
             let _ = stream.write_all(reply.as_bytes());
         });
-        let dir = crate::tests::scratch("cursor-hedge");
+        let dir = scratch("cursor-hedge");
         let segments = segments(n, port, &dir);
         let merge = crate::merge::Merge { keep: false, ..crate::merge::tests::merge(&dir) };
         let merger = Arc::new(crate::merge::Merger::start(merge, &segments).unwrap());
@@ -1493,7 +1482,7 @@ mod tests {
             };
             let _ = stream.write_all(reply);
         });
-        let dir = crate::tests::scratch("merge-cut");
+        let dir = scratch("merge-cut");
         let segments = segments(1, port, &dir);
         let merge = crate::merge::Merge { keep: false, ..crate::merge::tests::merge(&dir) };
         let merger = Arc::new(crate::merge::Merger::start(merge, &segments).unwrap());
@@ -1521,7 +1510,7 @@ mod tests {
             }
             count.fetch_sub(1, Ordering::SeqCst);
         });
-        let (n, dir) = (120, crate::tests::scratch("climb"));
+        let (n, dir) = (120, scratch("climb"));
         let mut ctx = crate::fetch::tests::ctx();
         (ctx.tuning.adaptive_tick, ctx.tuning.hedge_min_wait) = (0.2, 60.0);
         let clients = vec![vec![crate::fetch::tests::client(); 16]];
@@ -1534,7 +1523,7 @@ mod tests {
     /// another connection, and no byte counts twice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_crawling_tail_part_is_raced_on_another_connection() {
-        use crate::parts::tests::{body, origin, Serve};
+        use crate::parts::tests::{origin, Serve};
         let (size, part) = (4usize << 20, 1u64 << 20);
         let data = body(size);
         let (port, starts) = origin(data.clone(), move |start, nth| match start {
@@ -1545,7 +1534,7 @@ mod tests {
         let mut ctx = crate::fetch::tests::ctx();
         (ctx.tuning.tail_boost_min_segment_size, ctx.tuning.tail_boost_part_size) = (part, part);
         let ctx = Arc::new(ctx);
-        let dir = crate::tests::scratch("crawl-tail");
+        let dir = scratch("crawl-tail");
         let clients = vec![vec![crate::fetch::tests::client(); 4]];
         let batch = run(ctx.clone(), clients, vec![0], segments(1, port, &dir), 4, false, false);
         let done = tokio::time::timeout(Duration::from_secs(8), batch).await;
@@ -1564,7 +1553,7 @@ mod tests {
     /// completes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tail_part_whose_racer_gets_no_answer_or_crawls_is_raced_again() {
-        use crate::parts::tests::{body, origin, Serve};
+        use crate::parts::tests::{origin, Serve};
         let (size, part) = (4usize << 20, 1u64 << 20);
         let data = body(size);
         for racer in [Serve::Hang, Serve::Crawl(0)] {
@@ -1576,7 +1565,7 @@ mod tests {
             });
             let mut ctx = crate::fetch::tests::ctx();
             (ctx.tuning.tail_boost_min_segment_size, ctx.tuning.tail_boost_part_size) = (part, part);
-            let dir = crate::tests::scratch(&format!("hung-tail-{port}"));
+            let dir = scratch(&format!("hung-tail-{port}"));
             let clients = vec![vec![crate::fetch::tests::client(); 4]];
             let batch = run(Arc::new(ctx), clients, vec![0], segments(1, port, &dir), 4, false, false);
             let done = tokio::time::timeout(Duration::from_secs(8), batch).await;
@@ -1588,7 +1577,7 @@ mod tests {
     /// The first runner of a tail part gives up while its racer streams: the racer completes the part and the segment.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_tail_part_whose_first_runner_gives_up_is_completed_by_its_racer() {
-        use crate::parts::tests::{body, handoff, origin, Serve};
+        use crate::parts::tests::{handoff, origin, Serve};
         let (size, part) = (4usize << 20, 1u64 << 20);
         let data = body(size);
         let plan = handoff(2 * part, 3 * part, part - (64 << 10));
@@ -1597,7 +1586,7 @@ mod tests {
         let mut ctx = crate::fetch::tests::ctx();
         (ctx.tuning.tail_boost_min_segment_size, ctx.tuning.tail_boost_part_size) = (part, part);
         ctx.tuning.max_attempts = 1;
-        let dir = crate::tests::scratch("left-tail");
+        let dir = scratch("left-tail");
         let clients = vec![vec![crate::fetch::tests::client(); 4]];
         let batch = run(Arc::new(ctx), clients, vec![0], segments(1, port, &dir), 4, false, false);
         let done = tokio::time::timeout(Duration::from_secs(8), batch).await;
@@ -1609,10 +1598,10 @@ mod tests {
     /// answer at all: a second request goes out after the stall wait, and only one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_first_request_with_no_answer_gets_a_second_before_any_segment_is_finished() {
-        use crate::parts::tests::{body, origin, Serve};
+        use crate::parts::tests::{origin, Serve};
         let (slow, _) = origin(body(160 << 10), |_, _| Serve::Crawl(0));
         let (hung, asked) = origin(body(4096), |_, nth| if nth == 0 { Serve::Hang } else { Serve::Fast });
-        let dir = crate::tests::scratch("hung-first");
+        let dir = scratch("hung-first");
         let mut segments = segments(2, slow, &dir);
         segments[1].url = format!("http://127.0.0.1:{hung}/1");
         let mut ctx = crate::fetch::tests::ctx();
@@ -1632,7 +1621,7 @@ mod tests {
     /// needs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_boosted_segment_whose_first_racer_gave_up_runs_again_when_its_parts_fail() {
-        use crate::parts::tests::{body, origin, Serve};
+        use crate::parts::tests::{origin, Serve};
         use std::io::Write;
         let (slow, _) = origin(body(160 << 10), |_, _| Serve::Crawl(0));
         let data = body(4 << 20);
@@ -1673,7 +1662,7 @@ mod tests {
                 }
             }
         });
-        let dir = crate::tests::scratch("gave-up-boost");
+        let dir = scratch("gave-up-boost");
         let mut segments = segments(2, slow, &dir);
         segments[1].url = format!("http://127.0.0.1:{big}/1");
         let mut ctx = crate::fetch::tests::ctx();
@@ -1693,7 +1682,7 @@ mod tests {
     /// A batch whose loop ends with a segment that no racer ran does not end ok.
     #[tokio::test]
     async fn a_batch_never_ends_ok_short_of_files() {
-        let dir = crate::tests::scratch("short");
+        let dir = scratch("short");
         let clients = vec![vec![crate::fetch::tests::client(); 1]];
         let mut c =
             coordinator(Arc::new(crate::fetch::tests::ctx()), clients, vec![0], segments(1, 1, &dir), 1, false, false);
@@ -1704,9 +1693,9 @@ mod tests {
     /// A server that takes longer than the stall wait to answer each request gets no second request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_server_slow_to_answer_every_request_gets_no_second_request() {
-        use crate::parts::tests::{body, origin, Serve};
+        use crate::parts::tests::{origin, Serve};
         let (port, asked) = origin(body(4096), |_, _| Serve::Late);
-        let dir = crate::tests::scratch("late");
+        let dir = scratch("late");
         let clients = vec![vec![crate::fetch::tests::client(); 2]];
         let ctx = Arc::new(crate::fetch::tests::ctx());
         assert!(run(ctx, clients, vec![0; 4], segments(4, port, &dir), 2, false, false).await);
@@ -1742,9 +1731,8 @@ mod tests {
             }
             loopback()
         });
-        let (port, _) =
-            crate::parts::tests::origin(crate::parts::tests::body(4096), |_, _| crate::parts::tests::Serve::Fast);
-        let dir = crate::tests::scratch("lookup");
+        let (port, _) = crate::parts::tests::origin(body(4096), |_, _| crate::parts::tests::Serve::Fast);
+        let dir = scratch("lookup");
         let began = Instant::now();
         let ctx = Arc::new(crate::fetch::tests::ctx());
         assert!(run(ctx, resolving(&dns, 32), vec![0; 64], named(64, port, &dir), 32, false, false).await);
@@ -1754,8 +1742,8 @@ mod tests {
 
     #[test]
     fn a_racer_joins_a_tail_only_while_one_of_its_runners_runs() {
-        let dir = crate::tests::scratch("join");
-        let tuning = crate::tests::tuning();
+        let dir = scratch("join");
+        let tuning = tuning();
         let parts = Parts::create(dir.join("file"), 20, crate::parts::split_ranges(20, None, 10), 2, &tuning)
             .map_err(|f| f.message)
             .unwrap();
@@ -1769,7 +1757,7 @@ mod tests {
 
     #[test]
     fn the_connections_are_the_workers_and_their_share_up_to_the_ceiling() {
-        let dir = crate::tests::scratch("conns");
+        let dir = scratch("conns");
         let mut ctx = crate::fetch::tests::ctx();
         (ctx.ceiling, ctx.extra) = (10, Arc::new(AtomicUsize::new(3)));
         let clients = vec![vec![crate::fetch::tests::client(); 4]];
@@ -1820,7 +1808,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
-        let dir = crate::tests::scratch("slow-tail");
+        let dir = scratch("slow-tail");
         let mut ctx = crate::fetch::tests::ctx();
         ctx.tuning.hedge_min_wait = 60.0;
         let clients = vec![vec![crate::fetch::tests::client(); 4]];
@@ -1855,12 +1843,6 @@ mod tests {
         let left: Vec<usize> = starts.order.iter().map(|&(_, i)| i).collect();
         assert_eq!(left, vec![1, 4, 5]);
         assert_eq!(starts.stragglers(now + Duration::from_secs(9), threshold, 1, |_| false, |_, _| false), vec![1]);
-    }
-
-    #[test]
-    fn median_matches_statistics_median() {
-        assert_eq!(median(&[3.0, 1.0, 2.0]), 2.0);
-        assert_eq!(median(&[4.0, 1.0, 2.0, 3.0]), 2.5);
     }
 
     /// A controller from 16 workers up to 64, run for secs seconds in steps of 0.1 s on speed(t, n) bytes/s at n

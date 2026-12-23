@@ -4,8 +4,7 @@
 //! 1 on an error, 2 for a bad request and 3 for a refusal. The end of stdin cancels.
 
 use crate::cenc::{header, refuse, Init, Keys, Refusal};
-use crate::fetch::Fail;
-use crate::{emit, end, fatal, ENDED};
+use crate::job::{emit, end, fatal, Fail, ENDED};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -390,7 +389,7 @@ impl Drop for Mapping {
 mod tests {
     use super::*;
     use crate::cenc::tests::{decrypted, whole_file};
-    use crate::tests::scratch;
+    use crate::job::tests::scratch;
 
     fn request(dir: &Path) -> Request {
         Request {

@@ -3,109 +3,35 @@
 //! Reads JSON job lines from stdin, one job after another, and writes JSON-line events to stdout; the events of a job
 //! end with a done event that names it. The clients, and so their connection pools, stay for the next job. End of
 //! stdin, or a stdout write that fails, cancels the running job and ends the process, so the helper never outlives its
-//! parent. batch.rs runs a segment batch, fetch.rs downloads one file and parts.rs the ranged parts of one file.
+//! parent. batch.rs runs a segment batch, fetch.rs downloads one file and parts.rs the ranged parts of one file; job.rs
+//! holds what the modules share and part_file.rs the pre-sized file of the parts.
 
 mod batch;
 mod cenc;
 mod decrypt;
 mod dns;
 mod fetch;
+mod job;
 mod merge;
+mod part_file;
 mod parts;
 mod ranges;
 
-use fetch::{
-    dev_path, download, probe, reason, report, retry_after_secs, Client, Ctx, Fail, Flag, Grants, Heads, Route, Stop,
-};
-use parts::{split_ranges, PartFail, Parts};
+use fetch::{download, probe, reason, retry_after_secs, Client, Ctx, Grants, Heads, Route, Stop};
+use job::{dev_path, emit, end, fatal, report, Fail, Flag, Segment, Tuning, ENDED};
+use part_file::Parts;
+use parts::{split_ranges, PartFail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Set when stdin ends or a write to stdout fails: the parent is done with this process, which ends after its job.
-static ENDED: AtomicBool = AtomicBool::new(false);
-
 /// The running job and its id, which a grant line names.
 static CURRENT: Mutex<Option<(u64, Arc<Ctx>)>> = Mutex::new(None);
-
-/// The parent is done with this process: cancel the running job.
-fn end() {
-    let current = CURRENT.lock().unwrap();
-    ENDED.store(true, Ordering::SeqCst);
-    if let Some((_, ctx)) = current.as_ref() {
-        ctx.cancel.set();
-    }
-}
-
-fn emit(v: serde_json::Value) {
-    let mut out = std::io::stdout().lock();
-    if writeln!(out, "{v}").and_then(|()| out.flush()).is_err() {
-        drop(out);
-        end();
-    }
-}
-
-/// The constants of requests.py, sent by helper.tuning() so that Python stays their one source.
-#[derive(Deserialize, Serialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct Tuning {
-    max_attempts: u32,
-    outage_attempts: u32,
-    retry_wait: f64,
-    max_backoff: f64,
-    max_resumes: u32,
-    min_resume_progress: u64,
-    request_chunk_size: u64,
-    min_request_chunk: u64,
-    connect_timeout: f64,
-    read_timeout: f64,
-    progress_window: f64,
-    range_parallel_min_size: u64,
-    range_parallel_min_part_size: u64,
-    range_parallel_part_size: u64,
-    probe_drain_limit: u64,
-    hedge_factor: f64,
-    hedge_min_wait: f64,
-    /// The hedge wait of a segment that got no byte for this long.
-    hedge_stall_wait: f64,
-    /// Segments queued per worker of the target, submission_window(1).
-    submission_window: usize,
-    /// The adaptive worker count: seconds per decision, the fewest workers, the failures in one tick that halve the
-    /// count, the gain that pays for a step, and the first wait between probes.
-    adaptive_tick: f64,
-    adaptive_min: usize,
-    adaptive_error_burst: u32,
-    adaptive_gain: f64,
-    adaptive_wait: f64,
-    tail_boost_max_per_cycle: usize,
-    tail_boost_min_segment_size: u64,
-    tail_boost_part_size: u64,
-    /// The bytes in flight per worker that the fan-out of small segments aims for.
-    fan_bytes: u64,
-    /// The most requests in flight per worker on HTTP/2, where they share its connection.
-    fan_max_h2: usize,
-    /// The most requests in flight per worker on HTTP/1, where each takes a connection.
-    fan_max_h1: usize,
-    /// From this many runners, the ranged parts of one file write through one shared writer on Linux, not a handle each.
-    shared_writer_min_runners: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Segment {
-    index: usize,
-    url: String,
-    path: PathBuf,
-    #[serde(default)]
-    headers: Vec<(String, String)>,
-    #[serde(default)]
-    proxy: Option<String>,
-}
 
 /// An SSLCiphers adapter, sent as an array: its cipher list, the security level of its context, and the PEM chain and
 /// PKCS#8 key of the client certificate loaded into it.
@@ -514,11 +440,6 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
     }
 }
 
-fn fatal(message: String) -> ! {
-    emit(serde_json::json!({"ev": "fatal", "message": message}));
-    std::process::exit(2);
-}
-
 /// The clients of the earlier jobs, with their connection pools, by the serialized job and proxy.
 type Kept = HashMap<(String, Option<String>), Vec<Client>>;
 
@@ -723,48 +644,8 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const TUNING: &str = r#"{"max_attempts":5,"outage_attempts":9,"retry_wait":2,"max_backoff":60,"max_resumes":50,
-        "min_resume_progress":1048576,"request_chunk_size":4194304,"min_request_chunk":262144,"connect_timeout":10,
-        "read_timeout":30,"progress_window":2,"range_parallel_min_size":67108864,"range_parallel_min_part_size":4194304,
-        "range_parallel_part_size":16777216,"probe_drain_limit":4096,"hedge_factor":3,"hedge_min_wait":5,
-        "submission_window":2,"adaptive_tick":0.5,"adaptive_min":2,"adaptive_error_burst":3,
-        "adaptive_gain":0.05,"adaptive_wait":8,"tail_boost_max_per_cycle":4,
-        "tail_boost_min_segment_size":8388608,"tail_boost_part_size":4194304,"hedge_stall_wait":1,"fan_bytes":1048576,
-        "fan_max_h2":16,"fan_max_h1":4,"shared_writer_min_runners":8}"#;
-
-    pub fn tuning() -> Tuning {
-        serde_json::from_str(TUNING).unwrap()
-    }
-
-    /// A fresh folder in the system temp folder, removed when the test drops it.
-    pub struct Scratch(PathBuf);
-
-    impl std::ops::Deref for Scratch {
-        type Target = std::path::Path;
-        fn deref(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-
-    impl AsRef<std::path::Path> for Scratch {
-        fn as_ref(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    pub fn scratch(name: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!("boltcutter-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
-    }
+    use crate::job::tests::{body, scratch, TUNING};
+    use std::io::Write;
 
     fn job(extra: &str) -> Job {
         serde_json::from_str(&format!(r#"{{"workers":1,"tuning":{TUNING},"segments":[]{extra}}}"#)).unwrap()
@@ -816,7 +697,7 @@ mod tests {
     /// connection, and no byte counts twice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_crawling_part_of_one_url_is_raced_on_another_connection() {
-        use parts::tests::{body, origin, Serve};
+        use parts::tests::{origin, Serve};
         let (size, part) = (4usize << 20, 1u64 << 20);
         let data = body(size);
         let (port, starts) = origin(data.clone(), move |start, nth| {
@@ -852,7 +733,7 @@ mod tests {
     /// HEDGE_MIN_WAIT on another connection, and the parts follow. A server slow to answer gets no second one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_size_request_with_no_answer_gets_a_second_one() {
-        use parts::tests::{body, origin, Serve};
+        use parts::tests::{origin, Serve};
         for (hung, late) in [(true, false), (false, true)] {
             let (size, part) = (4usize << 20, 1u64 << 20);
             let data = body(size);

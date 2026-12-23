@@ -1,10 +1,10 @@
 //! One file: a segment, a whole file or one ranged part, with its .!dev partial and resume, the verdicts of ranges.rs
 //! on each response and the retry budget.
 
+use crate::job::{dev_path, emit, file_len, Fail, Flag, Segment, Tuning};
 use crate::merge::{Held, Merger};
-use crate::parts::Piece;
+use crate::part_file::Piece;
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
-use crate::{emit, Segment, Tuning};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -91,59 +91,7 @@ impl Budget {
     }
 }
 
-/// One failed try.
-#[derive(Default)]
-pub struct Fail {
-    pub message: String,
-    pub kind: &'static str,
-    pub status: Option<u16>,
-    pub retry_after: Option<f64>,
-    pub errno: Option<i32>,
-    pub note: Option<String>,
-    /// The head event whose response hook failed this try.
-    pub head: Option<u64>,
-}
-
 impl Fail {
-    pub fn io(message: impl Into<String>) -> Self {
-        Fail { message: message.into(), kind: "io", ..Default::default() }
-    }
-
-    pub fn outage(&self) -> bool {
-        self.kind == "outage"
-    }
-
-    /// A client error that no retry can fix; 408 and 429 are transient.
-    pub fn permanent(&self) -> bool {
-        matches!(self.status, Some(s) if (400..500).contains(&s) && s != 408 && s != 429)
-    }
-
-    /// A failure that every retry would repeat: a full disk, or response hooks that need what boltcutter cannot give.
-    pub fn fatal(&self) -> bool {
-        self.kind == "disk" || self.kind == "hook_stop"
-    }
-
-    /// An OSError of one file; the message names it, as Python's does.
-    pub fn file(e: std::io::Error, path: &Path) -> Self {
-        use std::io::ErrorKind::{QuotaExceeded, ReadOnlyFilesystem, StorageFull};
-        let disk = matches!(e.kind(), StorageFull | QuotaExceeded | ReadOnlyFilesystem);
-        Fail {
-            message: format!("{e}: '{}'", path.display()),
-            kind: if disk { "disk" } else { "io" },
-            errno: if disk { e.raw_os_error() } else { None },
-            ..Default::default()
-        }
-    }
-
-    /// A failed write of a body to dest: an encoded body that does not decode is no file error.
-    pub fn write(e: std::io::Error, dest: &Path, encoded: bool) -> Self {
-        if encoded && e.raw_os_error().is_none() {
-            Fail::io(format!("cannot decode the body: {e}"))
-        } else {
-            Fail::file(e, dest)
-        }
-    }
-
     /// A send that got no response: a failed proxy, its handshake included, names the proxy as requests' ProxyError
     /// does; any other failed handshake is TLS, as requests raises SSLError for it; an outage is a refused or
     /// unreachable connection or a failed lookup, never a timeout.
@@ -227,12 +175,6 @@ pub fn retry_delay(t: &Tuning, fail: &Fail, tries: u32) -> f64 {
     (backoff + jitter).min(t.max_backoff)
 }
 
-pub fn dev_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".!dev");
-    path.with_file_name(name)
-}
-
 /// os.replace() that names both files. Windows refuses a rename while another process (a scanner, an indexer) holds
 /// the file open, with error 5 or 32, so those retry for 630 ms before the rename fails.
 pub async fn rename(from: &Path, to: &Path) -> Result<(), Fail> {
@@ -252,10 +194,6 @@ pub async fn rename(from: &Path, to: &Path) -> Result<(), Fail> {
     fs::rename(from, to).map_err(named)
 }
 
-pub fn file_len(p: &Path) -> u64 {
-    fs::metadata(p).map_or(0, |m| m.len())
-}
-
 /// Retry-After as delay-seconds or an HTTP-date (RFC 9110 10.2.3), in seconds from now.
 pub fn retry_after_secs(value: &str) -> Option<f64> {
     let value = value.trim();
@@ -264,44 +202,6 @@ pub fn retry_after_secs(value: &str) -> Option<f64> {
     }
     let at = httpdate::parse_http_date(value).ok()?;
     Some(at.duration_since(std::time::SystemTime::now()).map_or(0.0, |d| d.as_secs_f64()))
-}
-
-/// A flag that stays set once set and wakes every task that waits for it.
-#[derive(Default)]
-pub struct Flag {
-    on: AtomicBool,
-    changed: tokio::sync::Notify,
-}
-
-impl Flag {
-    /// Sets the flag; true when it was set already.
-    pub fn set(&self) -> bool {
-        let was = self.on.swap(true, Ordering::SeqCst);
-        if !was {
-            self.changed.notify_waiters();
-        }
-        was
-    }
-
-    pub fn is_set(&self) -> bool {
-        self.on.load(Ordering::SeqCst)
-    }
-
-    pub fn clear(&self) {
-        self.on.store(false, Ordering::SeqCst);
-    }
-
-    pub async fn wait(&self) {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.is_set() {
-                return;
-            }
-            changed.await;
-        }
-    }
 }
 
 /// What ends a download early: the cancel of the job, a local abort (the parts of one file, or the end of a batch)
@@ -1341,14 +1241,6 @@ pub async fn download(
     }
 }
 
-/// The error event of a segment that gave up.
-pub fn report(index: usize, fail: &Fail) {
-    emit(serde_json::json!({
-        "ev": "error", "index": index, "kind": fail.kind, "message": fail.message,
-        "status": fail.status, "errno": fail.errno, "note": fail.note, "head": fail.head,
-    }));
-}
-
 /// The complete length when bytes=0-0 gets a 206 with a numeric Content-Range total and no content
 /// coding. A small body is drained within the read timeout, so the connection can go back to the pool. A stop ends
 /// the probe with None.
@@ -1394,7 +1286,7 @@ pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) ->
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::tests::{scratch, tuning};
+    use crate::job::tests::{scratch, tuning};
     use std::sync::Arc;
 
     #[test]
@@ -1454,14 +1346,6 @@ pub(crate) mod tests {
         assert!(wait > 28.0 && wait <= 30.0, "{wait}");
         assert_eq!(retry_after_secs("soon"), None);
         assert_eq!(retry_after_secs("inf"), None);
-    }
-
-    #[test]
-    fn a_permanent_status_is_a_client_error_but_408_and_429() {
-        let status = |s| Fail { status: Some(s), kind: "status", ..Default::default() }.permanent();
-        assert!(status(403) && status(404));
-        assert!(!status(408) && !status(429) && !status(500));
-        assert!(!Fail::io("cut").permanent());
     }
 
     #[tokio::test]
@@ -1548,14 +1432,6 @@ pub(crate) mod tests {
         let mut f = sink(fs::File::create(&dest).unwrap(), &["gzip".into()], 0).map_err(|f| f.message).unwrap();
         f.write_all(&[member(b"one "), member(b"two")].concat()).and_then(|()| f.flush()).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"one two");
-    }
-
-    #[test]
-    fn a_full_disk_a_spent_quota_and_a_read_only_disk_stop_the_retries() {
-        use std::io::ErrorKind::{NotFound, QuotaExceeded, ReadOnlyFilesystem, StorageFull};
-        let fatal = |kind: std::io::ErrorKind| Fail::file(kind.into(), Path::new("seg")).fatal();
-        assert!(fatal(StorageFull) && fatal(QuotaExceeded) && fatal(ReadOnlyFilesystem));
-        assert!(!fatal(NotFound));
     }
 
     #[tokio::test]

@@ -12,8 +12,7 @@
 
 use crate::cenc::{children, fourcc, hex, refuse, Aes, Init, Keys, Refusal, PIFF_SENC};
 use crate::decrypt::{emit_refused, key16, moofs, unhex, HEAD_MAX};
-use crate::fetch::{dev_path, report, Fail};
-use crate::{emit, fatal, Segment};
+use crate::job::{dev_path, emit, fatal, report, Fail, Segment};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -879,7 +878,7 @@ fn write(
                 .take(free)
                 .collect();
             for (i, path) in ahead {
-                let Some(held) = Held::new(crate::fetch::file_len(&path)) else { break };
+                let Some(held) = Held::new(crate::job::file_len(&path)) else { break };
                 if let Some(piece) = q.ready.remove(&i) {
                     c.read(i, path, held, piece);
                     q.jobs += 1;
@@ -932,7 +931,7 @@ mod window {
     use std::os::fd::AsRawFd;
     use std::time::Duration;
 
-    pub(crate) use crate::parts::map::reserves;
+    pub(crate) use crate::part_file::map::reserves;
 
     pub struct Window {
         ptr: *mut u8,
