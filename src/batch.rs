@@ -1026,7 +1026,8 @@ mod tests {
         }
     }
 
-    /// A loopback server that hands each connection, after its request, to answer.
+    /// A loopback server that hands each connection, after its request, to answer. The request is empty when the
+    /// client closed the connection before it sent one.
     fn answering(answer: impl Fn(&str, &mut std::net::TcpStream) + Send + Sync + 'static) -> u16 {
         use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1160,6 +1161,9 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
         let port = answering(move |request, stream| {
+            if request.is_empty() {
+                return;
+            }
             let range = request.lines().find_map(|l| l.strip_prefix("range: bytes=")).map(str::to_owned);
             log.lock().unwrap().push(range.clone().unwrap_or_default());
             let accept = if ranges { "Accept-Ranges: bytes\r\n" } else { "" };
@@ -1490,6 +1494,9 @@ mod tests {
             (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (asked, ended, parts, sent) = (whole.clone(), gone.clone(), Arc::clone(&ranged), data.clone());
         let big = answering(move |request, stream| {
+            if request.is_empty() {
+                return;
+            }
             let head = |len: usize| format!("HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\n\r\n");
             if request.contains("range: ") {
                 parts.store(true, Ordering::SeqCst);

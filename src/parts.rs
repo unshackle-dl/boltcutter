@@ -294,6 +294,10 @@ pub(crate) mod tests {
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
+                    // a request that is dropped while it connects leaves a connection with no request on it
+                    if n == 0 {
+                        return;
+                    }
                     let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
                     let range = request.lines().find_map(|l| l.strip_prefix("range: bytes=")).map(|r| {
                         let (a, b) = r.trim().split_once('-').unwrap();
