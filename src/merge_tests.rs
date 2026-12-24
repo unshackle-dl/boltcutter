@@ -684,8 +684,8 @@ fn a_full_disk_fails_the_merge_with_the_error_of_a_write_and_no_sigbus() {
 
 #[test]
 fn a_racer_that_gets_its_segment_whole_in_memory_removes_its_old_partial() {
-    use crate::fetch::{download, tests, Finish, Stop};
-    use crate::job::dev_path;
+    use crate::fetch::{download, tests, Finish};
+    use crate::job::{dev_path, Stop};
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     assert!(settled());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();

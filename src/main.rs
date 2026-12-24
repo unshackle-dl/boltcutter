@@ -3,11 +3,15 @@
 //! Reads JSON job lines from stdin, one job after another, and writes JSON-line events to stdout; the events of a job
 //! end with a done event that names it. The clients, and so their connection pools, stay for the next job. End of
 //! stdin, or a stdout write that fails, cancels the running job and ends the process, so the helper never outlives its
-//! parent. batch.rs runs a segment batch, fetch.rs downloads one file and parts.rs the ranged parts of one file; job.rs
-//! holds what the modules share, part_file.rs the pre-sized file of the parts and mapped.rs the mappings of files.
+//! parent. clients.rs holds the job and builds its clients. batch.rs runs a segment batch at the worker count of
+//! controller.rs, fetch.rs downloads one file, parts.rs the ranged parts of one file, and request.rs sends each
+//! request; job.rs holds what the modules share, part_file.rs the pre-sized file of the parts and mapped.rs the
+//! mappings of files.
 
 mod batch;
 mod cenc;
+mod clients;
+mod controller;
 mod decrypt;
 mod dns;
 mod fetch;
@@ -17,18 +21,18 @@ mod merge;
 mod part_file;
 mod parts;
 mod ranges;
+mod request;
 
-use fetch::{
-    probe, reason, rename, resume, retry_after_secs, whole, Client, Ctx, Grants, Heads, Partial, Probe, Route,
-};
-use job::{dev_path, emit, end, fatal, file_event, lock, report, Fail, Flag, Segment, Tuning, ENDED, ON_END};
+use clients::{build_client, load_trust, Job};
+use fetch::{probe, rename, resume, retry_after_secs, whole, Partial, Probe};
+use job::{dev_path, emit, end, fatal, file_event, lock, report, Fail, Flag, Grants, Segment, ENDED, ON_END};
 use part_file::Parts;
 use parts::{split_ranges, PartFail};
-use serde::{Deserialize, Serialize};
+use request::{Client, Ctx, Heads};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::io::BufRead;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,144 +46,6 @@ fn end_running() {
     ENDED.store(true, Ordering::SeqCst);
     if let Some((_, ctx)) = current.as_ref() {
         ctx.cancel.set();
-    }
-}
-
-/// An SSLCiphers adapter, sent as an array: its cipher list, the security level of its context, and the PEM chain and
-/// PKCS#8 key of the client certificate loaded into it.
-#[derive(Deserialize, Serialize)]
-struct Cipher {
-    list: String,
-    level: u8,
-    identity: Option<(String, String)>,
-}
-
-/// A job. It serializes only the fields its clients are built from, as the key of the clients kept between jobs: a
-/// field of one job only is skip_serializing.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Job {
-    #[serde(skip_serializing)]
-    workers: usize,
-    /// Run the batch with the adaptive worker count of requests(adaptive=True).
-    #[serde(default, skip_serializing)]
-    adaptive: bool,
-    /// The worker count is the default, not one the user gave, so a batch of small segments may run more requests.
-    #[serde(default, skip_serializing)]
-    default_workers: bool,
-    /// The most connections of the batch, which the adaptive count and the fan-out may reach; workers when not given.
-    #[serde(default, skip_serializing)]
-    ceiling: Option<usize>,
-    /// The share of the run budget the batch may hold above workers, until an extra line changes it; all of the
-    /// ceiling when not given.
-    #[serde(default, skip_serializing)]
-    extra: Option<usize>,
-    #[serde(default)]
-    emulation: Option<String>,
-    /// The fields of an rnet ImpersonateOption: a wreq-util platform name and the two skip flags.
-    #[serde(default)]
-    platform: Option<String>,
-    #[serde(default)]
-    skip_http2: bool,
-    #[serde(default)]
-    skip_headers: bool,
-    /// Each segment is the request a requests session prepared: its proxy is final, and a cookie a response sets joins
-    /// the Cookie header of a later request. Otherwise a segment with no proxy reads HTTP(S)_PROXY and NO_PROXY, and
-    /// the jar goes only with a request that has no Cookie header, as with an rnet client.
-    #[serde(default)]
-    prepared: bool,
-    /// The cookies of the HTTP session, as (URL, Set-Cookie value) pairs for the jar; an empty URL marks a name=value
-    /// pair with no domain. A redirect drops the Cookie header and takes the cookies of the new URL from the jar.
-    #[serde(default, skip_serializing)]
-    cookies: Vec<(String, String)>,
-    #[serde(default = "ten")]
-    max_redirects: usize,
-    /// The SSLCiphers adapters of the requests session, by the index a mount names.
-    #[serde(default)]
-    ciphers: Vec<Cipher>,
-    /// The mount prefixes of the requests session in the order get_adapter tries them, each with the index of its
-    /// SSLCiphers adapter, or none for a plain HTTPAdapter. Each request and each redirect hop takes the TLS settings
-    /// of the first prefix its URL starts with.
-    #[serde(default, skip_serializing)]
-    mounts: Vec<(String, Option<usize>)>,
-    /// The OpenSSL security level of a segment with no SSLCiphers adapter.
-    #[serde(default)]
-    level: u8,
-    /// A PEM CA bundle, or a folder of hashed certificate files, in place of the built-in roots.
-    #[serde(default)]
-    ca: Option<PathBuf>,
-    /// The client certificate chain and its PKCS#8 key, both PEM.
-    #[serde(default)]
-    identity: Option<(String, String)>,
-    /// The time limit of one whole request, body included.
-    #[serde(default)]
-    timeout: Option<f64>,
-    #[serde(default = "yes")]
-    verify: bool,
-    #[serde(default, skip_serializing)]
-    segmented: bool,
-    #[serde(default)]
-    http1_only: bool,
-    #[serde(default)]
-    http2_only: bool,
-    #[serde(default, skip_serializing)]
-    headers: Vec<(String, String)>,
-    /// Split the one URL into ranged parts when the server allows it.
-    #[serde(default, skip_serializing)]
-    ranged: bool,
-    /// The requests session has response hooks: each response waits for their verdict before its body.
-    #[serde(default, skip_serializing)]
-    hooks: bool,
-    /// The Authorization of each host of the netrc file, "default" for its default entry, for the redirect hops of a
-    /// prepared segment. An empty value is an entry that gives no login.
-    #[serde(default, skip_serializing)]
-    netrc: HashMap<String, String>,
-    /// Bytes to ask for in each want event of a speed-limited batch; 0 is no limit.
-    #[serde(default, skip_serializing)]
-    grant: u64,
-    /// Merge the segments of a batch into one output while they download.
-    #[serde(default, skip_serializing)]
-    merge: Option<merge::Merge>,
-    tuning: Tuning,
-    #[serde(skip_serializing)]
-    segments: Vec<Segment>,
-}
-
-/// The longest time a job may give, in seconds: Duration::from_secs_f64 panics on a negative, NaN or huge value.
-const MAX_SECS: f64 = 1e9;
-
-impl Job {
-    /// Whether a batch may run more requests than workers: only with the default worker count, and never under a speed
-    /// limit or response hooks, which wait on Python for each request.
-    fn fans(&self) -> bool {
-        self.default_workers && self.grant == 0 && !self.hooks
-    }
-
-    /// The batch follows the adaptive count: a speed limit already decides its speed.
-    fn adapts(&self) -> bool {
-        self.adaptive && self.segmented && self.grant == 0
-    }
-
-    /// A one-line error for the first time value outside 0 to MAX_SECS.
-    fn check(&self) -> Result<(), String> {
-        let t = &self.tuning;
-        let times = [
-            ("connect_timeout", Some(t.connect_timeout)),
-            ("read_timeout", Some(t.read_timeout)),
-            ("timeout", self.timeout),
-            ("retry_wait", Some(t.retry_wait)),
-            ("max_backoff", Some(t.max_backoff)),
-            ("hedge_factor", Some(t.hedge_factor)),
-            ("hedge_min_wait", Some(t.hedge_min_wait)),
-            ("hedge_stall_wait", Some(t.hedge_stall_wait)),
-        ];
-        if let Some((prefix, Some(i))) = self.mounts.iter().find(|m| m.1.is_some_and(|i| i >= self.ciphers.len())) {
-            return Err(format!("bad job: the mount {prefix} names cipher list {i} of {}", self.ciphers.len()));
-        }
-        match times.into_iter().find(|(_, v)| v.is_some_and(|v| !(0.0..=MAX_SECS).contains(&v))) {
-            Some((name, Some(v))) => Err(format!("bad job: {name} is {v}, not 0 to {MAX_SECS} seconds")),
-            _ => Ok(()),
-        }
     }
 }
 
@@ -202,14 +68,6 @@ struct Line {
     /// The Retry-After value of the response that a raising hook carries.
     #[serde(default)]
     retry_after: Option<String>,
-}
-
-fn yes() -> bool {
-    true
-}
-
-fn ten() -> usize {
-    10
 }
 
 /// Pre-size the save path beside an empty .!dev control file, then download the parts into their offsets, one client
@@ -265,143 +123,6 @@ async fn ranged(
 async fn keep(save: &std::path::Path, n: u64) -> bool {
     let cut = fs::OpenOptions::new().write(true).open(save).and_then(|file| file.set_len(n));
     cut.is_ok() && rename(save, &dev_path(save)).await.is_ok()
-}
-
-/// The CA bundle, the client certificate of the job and that of each SSLCiphers adapter, read once for every client.
-#[derive(Default)]
-struct Trust {
-    store: Option<wreq::tls::trust::CertStore>,
-    identity: Option<wreq::tls::trust::Identity>,
-    suites: Vec<Option<wreq::tls::trust::Identity>>,
-}
-
-fn identity((chain, key): &(String, String)) -> Result<wreq::tls::trust::Identity, String> {
-    wreq::tls::trust::Identity::from_pkcs8_pem(chain.as_bytes(), key.as_bytes())
-        .map_err(|e| format!("bad client certificate: {}", reason(&e)))
-}
-
-/// The certificates of a CA folder as OpenSSL's capath reads them: only the files named by subject hash (<8 hex>.<n>),
-/// which c_rehash makes; a CRL (<hash>.r<n>) and any other file are not read.
-fn ca_folder(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    let named = |name: &str| {
-        name.split_once('.').is_some_and(|(hash, n)| {
-            hash.len() == 8
-                && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                && !n.is_empty()
-                && n.bytes().all(|b| b.is_ascii_digit())
-        })
-    };
-    let failed = |e: std::io::Error| format!("cannot read the CA folder {}: {e}", path.display());
-    let mut pem = Vec::new();
-    let mut entries: Vec<_> = fs::read_dir(path).map_err(failed)?.collect::<Result<_, _>>().map_err(failed)?;
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries.iter().filter(|e| e.file_name().to_str().is_some_and(named)) {
-        pem.extend(fs::read(entry.path()).map_err(failed)?);
-        pem.push(b'\n');
-    }
-    if pem.is_empty() {
-        return Err(format!("no hashed certificate files in the CA folder {}", path.display()));
-    }
-    Ok(pem)
-}
-
-fn load_trust(job: &Job) -> Result<Trust, String> {
-    let mut trust = Trust::default();
-    if let Some(path) = &job.ca {
-        let pem = if path.is_dir() {
-            ca_folder(path)?
-        } else {
-            fs::read(path).map_err(|e| format!("cannot read the CA bundle {}: {e}", path.display()))?
-        };
-        let store = wreq::tls::trust::CertStore::from_pem_stack(pem)
-            .map_err(|e| format!("bad CA bundle {}: {}", path.display(), reason(&e)))?;
-        trust.store = Some(store);
-    }
-    trust.identity = job.identity.as_ref().map(identity).transpose()?;
-    trust.suites =
-        job.ciphers.iter().map(|c| c.identity.as_ref().map(identity).transpose()).collect::<Result<_, _>>()?;
-    Ok(trust)
-}
-
-/// The routes of one worker: the default TLS settings, then those of each SSLCiphers adapter. The client certificate of
-/// the session goes on every route, as urllib3 loads it into each connection; helper.py refuses a session whose adapter
-/// loads another one.
-fn build_client(job: &Job, trust: &Trust, jar: &Arc<wreq::cookie::Jar>, proxy: Option<&str>) -> Result<Client, String> {
-    let mut routes = vec![build_route(job, trust, jar, proxy, None, trust.identity.as_ref())?];
-    for (cipher, own) in job.ciphers.iter().zip(&trust.suites) {
-        routes.push(build_route(job, trust, jar, proxy, Some(cipher), trust.identity.as_ref().or(own.as_ref()))?);
-    }
-    Ok(Client { routes })
-}
-
-fn build_route(
-    job: &Job,
-    trust: &Trust,
-    jar: &Arc<wreq::cookie::Jar>,
-    proxy: Option<&str>,
-    ciphers: Option<&Cipher>,
-    identity: Option<&wreq::tls::trust::Identity>,
-) -> Result<Route, String> {
-    let t = &job.tuning;
-    // OpenSSL checks key sizes while it verifies the chain, so an unverified session has no level
-    let level = if job.verify { ciphers.map_or(job.level, |c| c.level) } else { 0 };
-    let mut b = wreq::Client::builder()
-        .dns_resolver(dns::DNS.clone())
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs_f64(t.connect_timeout))
-        .tls_cert_verification(job.verify)
-        .cookie_provider(jar.clone())
-        .redirect(if job.prepared {
-            wreq::redirect::Policy::none()
-        } else {
-            wreq::redirect::Policy::limited(job.max_redirects)
-        })
-        .tls_info(level > 0);
-    if let Some(name) = &job.emulation {
-        let named = |kind: &str, value: &str| format!("unknown emulation {kind} {value}");
-        let profile: wreq_util::Profile =
-            serde_json::from_value(serde_json::Value::String(name.clone())).map_err(|_| named("profile", name))?;
-        let platform: wreq_util::Platform = match &job.platform {
-            Some(p) => {
-                serde_json::from_value(serde_json::Value::String(p.clone())).map_err(|_| named("platform", p))?
-            }
-            None => wreq_util::Platform::default(),
-        };
-        let emulation = wreq_util::Emulation::builder()
-            .profile(profile)
-            .platform(platform)
-            .http2(!job.skip_http2)
-            .headers(!job.skip_headers)
-            .build();
-        b = b.emulation(emulation);
-    }
-    if let Some(Cipher { list, .. }) = ciphers {
-        // the TLS 1.3 suites stay in the given order, as OpenSSL offers them
-        let options =
-            wreq::tls::TlsOptions::builder().cipher_list(list.clone()).preserve_tls13_cipher_list(true).build();
-        b = b.tls_options(options);
-    }
-    if let Some(store) = &trust.store {
-        b = b.tls_cert_store(store.clone());
-    }
-    if let Some(identity) = identity {
-        b = b.tls_identity(identity.clone());
-    }
-    if let Some(secs) = job.timeout {
-        b = b.timeout(Duration::from_secs_f64(secs));
-    }
-    if job.http1_only {
-        b = b.http1_only();
-    }
-    if job.http2_only {
-        b = b.http2_only();
-    }
-    b = match proxy {
-        Some(p) => b.proxy(wreq::Proxy::all(p).map_err(|e| format!("bad proxy: {}", reason(&e)))?),
-        None if !job.prepared => b,
-        None => b.no_proxy(),
-    };
-    b.build().map(|http| Route { http, level, checked: Arc::default() }).map_err(|e| reason(&e))
 }
 
 /// The job protocol version; helper.py runs `boltcutter --protocol` and uses only a binary that answers its own.
@@ -687,10 +408,6 @@ mod tests {
     use crate::job::tests::{body, scratch, TUNING};
     use crate::parts::tests::{origin, version, Serve};
     use std::io::Write;
-
-    fn job(extra: &str) -> Job {
-        serde_json::from_str(&format!(r#"{{"workers":1,"tuning":{TUNING},"segments":[]{extra}}}"#)).unwrap()
-    }
 
     #[tokio::test]
     async fn a_failed_part_leaves_the_bytes_before_it_to_the_sequential_download() {
@@ -1008,53 +725,6 @@ mod tests {
     }
 
     #[test]
-    fn a_job_serializes_only_what_its_clients_are_built_from() {
-        let client_key = |job: &Job| serde_json::to_string(job).unwrap();
-        let key = client_key(&job(""));
-        let per_job = r#","headers":[["X-Id","1"]],"cookies":[["","a=1"]],"grant":100,"segmented":true,"ranged":true"#;
-        assert_eq!(client_key(&job(per_job)), key);
-        for setting in [r#","http1_only":true"#, r#","verify":false"#, r#","timeout":5"#, r#","prepared":true"#] {
-            assert_ne!(client_key(&job(setting)), key, "{setting}");
-        }
-    }
-
-    #[test]
-    fn only_a_default_worker_count_without_a_speed_limit_or_hooks_fans_out() {
-        assert!(job(r#","default_workers":true"#).fans());
-        for extra in ["", r#","default_workers":true,"grant":1"#, r#","default_workers":true,"hooks":true"#] {
-            assert!(!job(extra).fans(), "{extra}");
-        }
-    }
-
-    #[test]
-    fn a_time_value_that_would_panic_is_refused() {
-        assert!(job("").check().is_ok());
-        assert!(job(r#","timeout":null"#).check().is_ok());
-        for (extra, name) in [(r#","timeout":-1"#, "timeout"), (r#","timeout":1e300"#, "timeout")] {
-            let message = job(extra).check().unwrap_err();
-            assert!(message.starts_with(&format!("bad job: {name} is ")), "{message}");
-        }
-        let mut nan = job("");
-        nan.tuning.read_timeout = f64::NAN;
-        assert_eq!(nan.check().unwrap_err(), "bad job: read_timeout is NaN, not 0 to 1000000000 seconds");
-    }
-
-    #[test]
-    fn a_ca_folder_reads_only_the_hashed_certificate_files() {
-        let dir = scratch("cafolder");
-        assert!(ca_folder(&dir).unwrap_err().starts_with("no hashed certificate files"));
-        fs::write(dir.join("readme.txt"), b"not a cert").unwrap();
-        fs::write(dir.join("0a1b2c3d.r0"), b"a crl").unwrap();
-        fs::write(dir.join("0A1B2C3E.0"), b"upper case").unwrap();
-        fs::write(dir.join("0a1b2c3d4.0"), b"nine digits").unwrap();
-        // written in reverse, so a folder read in its own order shows
-        for i in (0..10).rev() {
-            fs::write(dir.join(format!("0a1b2c3d.{i}")), format!("{i}")).unwrap();
-        }
-        assert_eq!(ca_folder(&dir).unwrap(), b"0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
-    }
-
-    #[test]
     fn a_job_with_a_field_this_binary_does_not_know_is_refused() {
         let line = |job: &str| {
             serde_json::from_str::<Line>(&format!(r#"{{"id":1,"job":{job}}}"#)).err().map(|e| e.to_string())
@@ -1074,26 +744,5 @@ mod tests {
         assert!(serde_json::from_str::<Line>(r#"{"id":1,"grant":1,"new":1}"#).is_err());
         assert_eq!(serde_json::from_str::<Line>(r#"{"id":1,"extra":3}"#).unwrap().extra, Some(3));
         assert!(line(&json(r#","ceiling":64,"extra":48"#, TUNING, "")).is_none());
-    }
-
-    #[test]
-    fn job_reads_the_http_version() {
-        let any = job("");
-        assert!(!any.http1_only && !any.http2_only);
-        let h1 = job(r#","http1_only":true"#);
-        assert!(h1.http1_only && !h1.http2_only);
-        assert!(build_client(&h1, &Trust::default(), &Arc::default(), None).is_ok());
-    }
-
-    #[test]
-    fn an_unverified_session_has_no_security_level() {
-        let jar = Arc::default();
-        let verified = job(r#","level":2,"ciphers":[["DEFAULT",1,null]]"#);
-        let levels = |job: &Job| -> Vec<u8> {
-            let trust = load_trust(job).unwrap();
-            build_client(job, &trust, &jar, None).unwrap().routes.iter().map(|r| r.level).collect()
-        };
-        assert_eq!(levels(&verified), [2, 1]);
-        assert_eq!(levels(&job(r#","level":2,"verify":false,"ciphers":[["DEFAULT",1,null]]"#)), [0, 0]);
     }
 }

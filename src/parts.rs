@@ -1,8 +1,9 @@
 //! The ranged parts of one file. A single URL and the tail boost of a batch both download theirs with one runner.
 
-use crate::fetch::{download, Client, Ctx, Stop};
-use crate::job::{lock, Fail, Segment};
+use crate::fetch::download;
+use crate::job::{lock, Fail, Segment, Stop};
 use crate::part_file::{Part, Parts, Piece, Racer};
+use crate::request::{Client, Ctx};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -519,7 +520,7 @@ pub(crate) mod tests {
         assert!(ok && file == *data, "{starts:?}");
         assert!(races(&starts, part).is_empty(), "{starts:?}");
         let limited = |ctx: &mut Ctx| {
-            let grants = crate::fetch::Grants::new(1 << 20);
+            let grants = crate::job::Grants::new(1 << 20);
             grants.give(u64::MAX / 2);
             ctx.grants = Some(grants);
         };

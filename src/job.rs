@@ -1,5 +1,5 @@
 //! What the modules share: the event writer and the end of the process, the tuning and segments of a job, a failed try,
-//! the error and file events of a segment, and a few small helpers.
+//! the error and file events of a segment, what stops a download, the byte grants, and a few small helpers.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 /// Set when stdin ends or a write to stdout fails: the parent is done with this process, which ends after its job.
 pub static ENDED: AtomicBool = AtomicBool::new(false);
@@ -213,10 +214,100 @@ impl Flag {
     }
 }
 
+/// What ends a download early: the cancel of the job, a local abort (of the parts of one file, or of a racer whose
+/// segment the tail parts take over) and the claim of a raced segment by its other racer.
+#[derive(Clone, Copy)]
+pub struct Stop<'a> {
+    pub cancel: &'a Flag,
+    pub abort: Option<&'a Flag>,
+    pub claimed: Option<&'a Flag>,
+}
+
+impl<'a> Stop<'a> {
+    pub fn new(cancel: &'a Flag) -> Self {
+        Stop { cancel, abort: None, claimed: None }
+    }
+
+    pub fn now(&self) -> bool {
+        self.cancel.is_set() || self.abort.is_some_and(Flag::is_set) || self.claimed.is_some_and(Flag::is_set)
+    }
+
+    /// Resolves once the download must stop.
+    pub async fn wait(&self) {
+        let on = |flag: Option<&'a Flag>| async move {
+            match flag {
+                Some(f) => f.wait().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = self.cancel.wait() => {}
+            () = on(self.abort) => {}
+            () = on(self.claimed) => {}
+        }
+    }
+
+    /// Sleep that a stop cuts short; true when stopped.
+    pub async fn nap(&self, secs: f64) -> bool {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs_f64(secs.max(0.0))) => self.now(),
+            () = self.wait() => true,
+        }
+    }
+}
+
+/// The byte grants of a speed-limited batch. Python holds the one rate budget: a want event asks it for bytes and a
+/// grant line on stdin gives them, and no worker writes a byte it holds no grant for.
+pub struct Grants {
+    pub size: u64,
+    pub held: Mutex<u64>,
+    pub wanted: AtomicBool,
+    pub ready: tokio::sync::Notify,
+}
+
+impl Grants {
+    pub fn new(size: u64) -> Self {
+        Grants { size, held: Mutex::new(0), wanted: AtomicBool::new(false), ready: tokio::sync::Notify::new() }
+    }
+
+    pub fn give(&self, n: u64) {
+        *lock(&self.held) += n;
+        self.wanted.store(false, Ordering::SeqCst);
+        self.ready.notify_waiters();
+    }
+
+    /// Takes n bytes of grant, with one want event out at a time; false when the download stops first.
+    pub async fn take(&self, n: u64, stop: Stop<'_>) -> bool {
+        loop {
+            let ready = self.ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            {
+                let mut held = lock(&self.held);
+                if *held >= n {
+                    *held -= n;
+                    return true;
+                }
+            }
+            if stop.now() {
+                return false;
+            }
+            if !self.wanted.swap(true, Ordering::SeqCst) {
+                emit(serde_json::json!({"ev": "want", "n": self.size.max(n)}));
+            }
+            tokio::select! {
+                () = ready => {}
+                () = stop.wait() => return false,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::time::Instant;
 
     pub const TUNING: &str = r#"{"max_attempts":5,"outage_attempts":9,"retry_wait":2,"max_backoff":60,"max_resumes":50,
         "min_resume_progress":1048576,"request_chunk_size":4194304,"min_request_chunk":262144,"connect_timeout":10,
@@ -305,5 +396,54 @@ pub(crate) mod tests {
         let fatal = |kind: std::io::ErrorKind| Fail::file(kind.into(), Path::new("seg")).fatal();
         assert!(fatal(StorageFull) && fatal(QuotaExceeded) && fatal(ReadOnlyFilesystem));
         assert!(!fatal(NotFound));
+    }
+
+    #[tokio::test]
+    async fn grants_cover_every_byte_taken() {
+        let grants = Arc::new(Grants::new(100));
+        let taker = grants.clone();
+        let worker = tokio::spawn(async move {
+            let cancel = Flag::default();
+            for _ in 0..5 {
+                assert!(taker.take(70, Stop::new(&cancel)).await);
+            }
+        });
+        let mut given = 0;
+        while !worker.is_finished() {
+            if grants.wanted.load(Ordering::SeqCst) {
+                grants.give(100);
+                given += 100;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        worker.await.unwrap();
+        assert!(given >= 350, "{given}");
+        assert_eq!(*grants.held.lock().unwrap(), given - 350);
+        assert!(given < 350 + 200, "{given}");
+    }
+
+    #[tokio::test]
+    async fn each_flag_stops_a_download_and_wakes_its_wait() {
+        for which in 0..3 {
+            let flags: [Flag; 3] = Default::default();
+            let stop = Stop { cancel: &flags[0], abort: Some(&flags[1]), claimed: Some(&flags[2]) };
+            assert!(!stop.now());
+            let waiting = stop.wait();
+            tokio::pin!(waiting);
+            assert!(tokio::time::timeout(Duration::from_millis(20), waiting.as_mut()).await.is_err());
+            assert!(!flags[which].set());
+            tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap();
+            assert!(stop.now() && flags[which].set());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_nap_ends_at_the_cancel_not_at_its_end() {
+        let cancel = Arc::new(Flag::default());
+        let setter = cancel.clone();
+        tokio::spawn(async move { setter.set() });
+        let started = Instant::now();
+        assert!(Stop::new(&cancel).nap(30.0).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
