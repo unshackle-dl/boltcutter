@@ -796,3 +796,37 @@ fn a_writer_whose_output_is_still_empty_stays_alone_and_read_ahead_stops_at_the_
     assert!(ok && used);
     assert_eq!(out, hex(AES_PLAIN).repeat(6));
 }
+
+#[test]
+fn a_segment_file_that_a_job_read_into_memory_frees_its_bytes_with_its_copy_and_stays_until_the_cursor_passes_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(settled());
+    let dir = scratch("merge-read");
+    let segment = seg(&dir, 0);
+    let path = &segment.path;
+    fs::write(path, b"sent").unwrap();
+    let mut m = merge(&dir);
+    m.aes = vec![Some((AES_KEY.to_owned(), AES_IV.to_owned()))];
+    let merger = Merger::start(m, std::slice::from_ref(&segment)).unwrap();
+    merger.work.spill(BTreeMap::from([(0, Piece::Read(path.clone(), held(b"clear")))]));
+    assert!(!clear_path(path).exists(), "its segment file is enough for a next run");
+    let mut piece = Piece::Read(path.clone(), held(b"clear"));
+    let mut out = [0; 5];
+    assert!(merger.work.copy(0, &mut piece, &mut out).is_ok());
+    assert_eq!(&out, b"clear");
+    assert_eq!(HELD.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(path).unwrap(), b"sent");
+    piece.remove_file();
+    assert!(!path.exists());
+    assert!(!merger.finish());
+    if !maps(&dir) {
+        return;
+    }
+    // the middle one is padding only, so it has no range to copy into
+    let bodies = [(AES_CIPHER, Way::Held), ("0a940bb5416ef045f1c39458c653ea5a", Way::File), (AES_CIPHER, Way::File)];
+    let mut m = merge(&dir);
+    m.aes = vec![Some((AES_KEY.to_owned(), AES_IV.to_owned())); 3];
+    let (out, used, ok) = run_merge(&dir, m, &bodies.map(|(body, way)| (hex(body), way)), true);
+    assert!(ok && used);
+    assert_eq!(out, hex(AES_PLAIN).repeat(2));
+}
