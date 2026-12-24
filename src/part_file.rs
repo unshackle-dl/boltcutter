@@ -1,13 +1,13 @@
 //! The pre-sized file of a ranged download, the state of its parts, and the piece of a part that download() fetches.
 
-use crate::job::{Fail, Flag, Tuning};
+use crate::job::{lock, Fail, Flag, Tuning};
 #[cfg(target_os = "linux")]
 use crate::mapped::{reserve, reserves, Mapped};
 use std::fs;
 use std::io::{self, Seek, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// The pre-sized file that the parts write into, through a handle per runner. On Linux many writers of one file queue
@@ -142,10 +142,6 @@ impl Drop for At<'_> {
     fn drop(&mut self) {
         let _ = self.flush();
     }
-}
-
-pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// One part of the file.

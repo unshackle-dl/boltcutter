@@ -7,7 +7,7 @@
 //! segment; the other one stops, deletes its own partial and emits nothing.
 
 use crate::fetch::{download, rename, Client, Ctx, Finish, Stop, Watch};
-use crate::job::{dev_path, emit, file_len, report, Fail, Flag, Segment, Tuning};
+use crate::job::{dev_path, emit, file_event, file_len, lock, report, Fail, Flag, Segment, Tuning};
 use crate::merge::clear_path;
 use crate::part_file::Parts;
 use crate::parts::{median, split_ranges};
@@ -127,7 +127,6 @@ pub struct Shared {
     sized: tokio::sync::Notify,
     starts: Mutex<Starts>,
     durations: Mutex<Vec<f64>>,
-    abort: Flag,
     /// The free slots, lowest first: slot s runs on client s modulo the clients of its group, so a fan-out of f puts at most f
     /// requests on each client.
     free: Mutex<BTreeSet<usize>>,
@@ -143,7 +142,7 @@ struct Slot<'a> {
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        self.shared.free.lock().unwrap().insert(self.index);
+        lock(&self.shared.free).insert(self.index);
     }
 }
 
@@ -161,10 +160,6 @@ impl Shared {
         Slot { shared: self, index }
     }
 
-    fn halted(&self) -> bool {
-        self.ctx.cancel.is_set() || self.abort.is_set()
-    }
-
     fn client(&self, i: usize, slot: &Slot) -> &Client {
         let group = &self.groups[self.client_of[i]];
         &group[slot.index % group.len()]
@@ -176,16 +171,16 @@ impl Shared {
     }
 
     fn finished(&self, i: usize) {
-        let started = self.starts.lock().unwrap().at[i];
+        let started = lock(&self.starts).at[i];
         if let Some(at) = started {
-            self.durations.lock().unwrap().push(at.elapsed().as_secs_f64());
+            lock(&self.durations).push(at.elapsed().as_secs_f64());
         }
     }
 
     /// One racer of segment i.
     async fn race(&self, i: usize, hedge: bool, worker: usize) -> End {
         let slot = self.slot(worker);
-        if self.halted() {
+        if self.ctx.cancel.is_set() {
             return End::Done;
         }
         let seg = &self.segments[i];
@@ -195,17 +190,15 @@ impl Shared {
             if self.claim(i) {
                 return End::Done;
             }
-            let n = file_len(path);
-            self.landed(i, path, clear.is_some());
-            emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
+            self.landed(i, path, clear.is_some(), file_len(path));
             return End::Kept;
         }
         let target = racer_path(&seg.path, if hedge { "h" } else { "p" });
         if !hedge {
-            self.starts.lock().unwrap().set(i, Instant::now());
+            lock(&self.starts).set(i, Instant::now());
         }
-        // a batch ends only once every segment is claimed or the job is cancelled, so the claim and the cancel stop
-        // every racer at its end
+        // while a racer is left, a batch ends only once every segment is claimed or the job is cancelled, so the claim
+        // and the cancel stop every racer at its end
         let stop = Stop { cancel: &self.ctx.cancel, abort: Some(&self.handed[i]), claimed: Some(&self.done[i]) };
         let won = AtomicBool::new(false);
         let claim = || {
@@ -224,8 +217,7 @@ impl Shared {
                 if !hedge {
                     self.finished(i);
                 }
-                self.landed(i, &seg.path, false);
-                emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
+                self.landed(i, &seg.path, false, n);
                 End::Wrote(n)
             }
             Ok(None) => {
@@ -279,16 +271,16 @@ impl Shared {
         if let Err(fail) = rename(&parts.path, &seg.path).await {
             return End::Failed(i, fail);
         }
-        self.landed(i, &seg.path, false);
-        emit(serde_json::json!({"ev": "file", "index": seg.index, "written": parts.size}));
+        self.landed(i, &seg.path, false, parts.size);
         End::Wrote(parts.size)
     }
 
-    /// Hands a finished segment to the merge, if there is one.
-    fn landed(&self, i: usize, path: &Path, clear: bool) {
+    /// Hands a finished segment of n bytes to the merge, if there is one, then sends its file event.
+    fn landed(&self, i: usize, path: &Path, clear: bool, n: u64) {
         if let Some(m) = &self.ctx.merge {
             m.landed(i, path.to_path_buf(), clear);
         }
+        file_event(self.segments[i].index, n);
     }
 }
 
@@ -681,7 +673,7 @@ impl Coordinator {
     fn launch(&mut self) {
         while !self.waiting.is_empty() {
             let slot = {
-                let mut free = self.s.free.lock().unwrap();
+                let mut free = lock(&self.s.free);
                 if self.slots - free.len() >= self.limit() {
                     return;
                 }
@@ -773,7 +765,7 @@ impl Coordinator {
                 set.remove(&i);
             }
             self.progress.remove(&i);
-            self.s.starts.lock().unwrap().clear(i);
+            lock(&self.s.starts).clear(i);
             self.s.handed[i].clear();
             self.remaining.push_front(i);
         }
@@ -823,10 +815,7 @@ impl Coordinator {
         {
             return;
         }
-        let ready: Vec<(usize, u64)> = s
-            .starts
-            .lock()
-            .unwrap()
+        let ready: Vec<(usize, u64)> = lock(&s.starts)
             .order
             .iter()
             .map(|&(_, i)| (i, s.watch[i].size.load(Ordering::Relaxed)))
@@ -853,7 +842,7 @@ impl Coordinator {
                 }
             };
             s.handed[i].set();
-            s.starts.lock().unwrap().set(i, Instant::now());
+            lock(&s.starts).set(i, Instant::now());
             self.boosted.insert(i);
             let tail = Arc::new(Tail { parts, left: AtomicUsize::new(runners) });
             self.tails.push((i, Arc::downgrade(&tail)));
@@ -924,7 +913,7 @@ impl Coordinator {
     /// blocker if it is one, and the oldest others up to the free workers.
     fn stuck(&mut self, now: Instant, blocker: Option<usize>) -> Vec<usize> {
         {
-            let durations = self.s.durations.lock().unwrap();
+            let durations = lock(&self.s.durations);
             if durations.is_empty() {
                 return Vec::new();
             }
@@ -953,7 +942,7 @@ impl Coordinator {
         let mut late = |i: usize, started: Instant| {
             now.saturating_duration_since(started) > slow || (!self.erred && stalled(i, started))
         };
-        let mut starts = self.s.starts.lock().unwrap();
+        let mut starts = lock(&self.s.starts);
         let first = blocker.filter(|&i| {
             self.raceable(i) && starts.at[i].is_some_and(|at| now.saturating_duration_since(at) > stall && late(i, at))
         });
@@ -971,7 +960,7 @@ impl Coordinator {
     fn no_head(&self, now: Instant) -> Vec<usize> {
         let (s, t) = (&self.s, &self.s.ctx.tuning);
         let free = self.limit().saturating_sub(self.pending);
-        let starts = s.starts.lock().unwrap();
+        let starts = lock(&s.starts);
         let late = |wait: Duration| {
             (starts.order.iter().take_while(move |&&(at, _)| now.saturating_duration_since(at) >= wait))
                 .filter(|&&(_, i)| s.watch[i].head.get().is_none() && self.raceable(i))
@@ -1041,8 +1030,7 @@ impl Coordinator {
                 () = self.s.sized.notified() => {}
             }
         }
-        // stops the losers and the parts still running; each deletes its own partial
-        self.s.abort.set();
+        // stops the parts still running, which delete their file
         for (_, tail) in &self.tails {
             if let Some(tail) = tail.upgrade() {
                 tail.parts.abort.set();
@@ -1106,7 +1094,6 @@ fn coordinator(
         sized: tokio::sync::Notify::new(),
         starts: Mutex::new(Starts { at: vec![None; n], order: BTreeSet::new() }),
         durations: Mutex::new(Vec::new()),
-        abort: Flag::default(),
         free: Mutex::new((0..slots).collect()),
         tx,
     });
@@ -1203,6 +1190,45 @@ mod tests {
         c.launch();
         assert_eq!(running(&c), 6);
         ctx.cancel.set();
+    }
+
+    /// A hedge still in the queue when its batch ends, and a racer that starts after it, send no request, take no file
+    /// and leave none.
+    #[tokio::test]
+    async fn a_racer_that_starts_after_its_batch_ended_does_nothing() {
+        for end in ["finished", "failed", "cancelled"] {
+            let mut ctx = crate::fetch::tests::ctx();
+            ctx.tuning.max_attempts = 1;
+            let (asked, ctx) = (Arc::new(AtomicUsize::new(0)), Arc::new(ctx));
+            let (count, at) = (asked.clone(), ctx.clone());
+            let port = answering(move |_, stream| {
+                count.fetch_add(1, Ordering::SeqCst);
+                if end == "cancelled" {
+                    at.cancel.set();
+                    return;
+                }
+                let status = if end == "failed" { "403 Forbidden" } else { "200 OK" };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata");
+                let _ = std::io::Write::write_all(stream, head.as_bytes());
+            });
+            let dir = scratch(&format!("late-{end}"));
+            let clients = vec![vec![crate::fetch::tests::client()]];
+            let mut c = coordinator(ctx, clients, vec![0], segments(1, port, &dir), 1, false, false);
+            c.submit(1);
+            c.queue(Work::Race(0, true), false);
+            assert_eq!(c.run().await, end == "finished", "{end}");
+            if end == "finished" {
+                // as a merge does once the output holds the segment
+                fs::remove_file(dir.join("0.mp4")).unwrap();
+            } else {
+                fs::write(dir.join("0.mp4"), b"kept").unwrap();
+            }
+            for hedge in [false, true] {
+                assert!(matches!(c.s.race(0, hedge, 0).await, End::Done), "{end}");
+            }
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "{end}");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), usize::from(end != "finished"), "{end}");
+        }
     }
 
     /// A loopback server that answers "data", but refuses one of the first two requests for /2 with a 403 once both

@@ -1,12 +1,12 @@
-//! What the modules share: the event writer and the end of the process, the tuning and segments of a job, a failed try
-//! and its error event, and a few small helpers.
+//! What the modules share: the event writer and the end of the process, the tuning and segments of a job, a failed try,
+//! the error and file events of a segment, and a few small helpers.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Set when stdin ends or a write to stdout fails: the parent is done with this process, which ends after its job.
 pub static ENDED: AtomicBool = AtomicBool::new(false);
@@ -155,6 +155,11 @@ pub fn report(index: usize, fail: &Fail) {
     }));
 }
 
+/// The file event of a finished segment.
+pub fn file_event(index: usize, written: u64) {
+    emit(serde_json::json!({"ev": "file", "index": index, "written": written}));
+}
+
 pub fn dev_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".!dev");
@@ -163,6 +168,11 @@ pub fn dev_path(path: &Path) -> PathBuf {
 
 pub fn file_len(p: &Path) -> u64 {
     fs::metadata(p).map_or(0, |m| m.len())
+}
+
+/// The guard of m, also of a poisoned one: a panic aborts the release build, so none is ever poisoned there.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A flag that stays set once set and wakes every task that waits for it.

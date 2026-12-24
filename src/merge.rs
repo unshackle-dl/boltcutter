@@ -12,7 +12,7 @@
 
 use crate::cenc::{children, fourcc, hex, refuse, Aes, Init, Keys, Refusal, PIFF_SENC};
 use crate::decrypt::{emit_refused, key16, moofs, unhex, HEAD_MAX};
-use crate::job::{dev_path, emit, fatal, report, Fail, Segment};
+use crate::job::{dev_path, emit, fatal, lock, report, Fail, Segment};
 use crate::mapped::{self, Mapped};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -538,7 +538,7 @@ impl Merger {
     }
 
     fn send(&self, i: usize, piece: Piece) {
-        if let Some(tx) = self.tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(tx) = lock(&self.tx).as_ref() {
             let _ = tx.0.send(Msg::Piece(i, piece));
         }
     }
@@ -546,7 +546,7 @@ impl Merger {
     /// Hands the body of segment i to the writer after it is processed on a blocking thread.
     pub fn deliver(&self, i: usize, held: Held) {
         self.landed[i].store(true, Ordering::SeqCst);
-        let Some(tx) = self.tx.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return };
+        let Some(tx) = lock(&self.tx).clone() else { return };
         let work = self.work.clone();
         tokio::task::spawn_blocking(move || {
             let mut held = held;
@@ -570,8 +570,8 @@ impl Merger {
     /// Ends the merge after its batch: waits for the segments on their way and for the writer. True when the output
     /// holds every segment.
     pub fn finish(&self) -> bool {
-        self.tx.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(writer) = self.writer.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        lock(&self.tx).take();
+        if let Some(writer) = lock(&self.writer).take() {
             let _ = writer.join();
         }
         !self.broken() && self.cursor.load(Ordering::SeqCst) == self.landed.len()

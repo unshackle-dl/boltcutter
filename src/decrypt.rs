@@ -5,7 +5,7 @@
 //! removes the output.
 
 use crate::cenc::{header, refuse, Init, Keys, Refusal};
-use crate::job::{emit, end, fatal, Fail, ENDED};
+use crate::job::{emit, end, fatal, lock, Fail, ENDED};
 #[cfg(unix)]
 use crate::mapped::Mapped;
 use serde::Deserialize;
@@ -244,7 +244,7 @@ fn decrypt(request: &Request, keys: &Keys, ended: &AtomicBool) -> Result<(usize,
                             Err(Step::Refused(r)) => Stop::Refused(r),
                         };
                         stopped.store(true, Ordering::Relaxed);
-                        failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(stop);
+                        lock(&failed).get_or_insert(stop);
                         return;
                     }
                 });
@@ -315,7 +315,7 @@ impl Output {
         read_at(input, buf, pos).map_err(Step::Read)?;
         let samples = init.decrypt(buf, Some(pos)).map_err(Step::Refused)?;
         // one writer at a time: threads that write one file at once queue on its inode lock and spin
-        let _one = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = lock(&self.writer);
         write_at(&self.file, buf, pos).map_err(Step::Write)?;
         Ok(samples)
     }

@@ -1,7 +1,7 @@
 //! One file: a segment, a whole file or one ranged part, with its .!dev partial and resume, the verdicts of ranges.rs
 //! on each response and the retry budget.
 
-use crate::job::{dev_path, emit, file_len, Fail, Flag, Segment, Tuning};
+use crate::job::{dev_path, emit, file_len, lock, Fail, Flag, Segment, Tuning};
 use crate::merge::{Held, Merger};
 use crate::part_file::Piece;
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
@@ -204,8 +204,8 @@ pub fn retry_after_secs(value: &str) -> Option<f64> {
     Some(at.duration_since(std::time::SystemTime::now()).map_or(0.0, |d| d.as_secs_f64()))
 }
 
-/// What ends a download early: the cancel of the job, a local abort (the parts of one file, or the end of a batch)
-/// and the claim of a raced segment by its other racer.
+/// What ends a download early: the cancel of the job, a local abort (of the parts of one file, or of a racer whose
+/// segment the tail parts take over) and the claim of a raced segment by its other racer.
 #[derive(Clone, Copy)]
 pub struct Stop<'a> {
     pub cancel: &'a Flag,
@@ -328,7 +328,7 @@ type Answer = (String, Option<f64>);
 impl Heads {
     /// Hands the verdict on head n, and the Retry-After seconds of the response that a raising hook carries, to it.
     pub fn answer(&self, n: u64, verdict: String, retry_after: Option<f64>) {
-        if let Some(tx) = self.waiting.lock().unwrap().remove(&n) {
+        if let Some(tx) = lock(&self.waiting).remove(&n) {
             let _ = tx.send((verdict, retry_after));
         }
     }
@@ -352,7 +352,7 @@ impl Heads {
             resp.headers().iter().map(|(k, v)| (k.as_str(), latin1(v.as_bytes()))).collect();
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.waiting.lock().unwrap().insert(n, tx);
+        lock(&self.waiting).insert(n, tx);
         emit(serde_json::json!({
             "ev": "head", "n": n, "index": index, "url": url, "request_headers": sent, "status": status,
             "headers": headers, "body": body.as_deref().map(latin1),
@@ -407,7 +407,7 @@ impl Grants {
     }
 
     pub fn give(&self, n: u64) {
-        *self.held.lock().unwrap() += n;
+        *lock(&self.held) += n;
         self.wanted.store(false, Ordering::SeqCst);
         self.ready.notify_waiters();
     }
@@ -419,7 +419,7 @@ impl Grants {
             tokio::pin!(ready);
             ready.as_mut().enable();
             {
-                let mut held = self.held.lock().unwrap();
+                let mut held = lock(&self.held);
                 if *held >= n {
                     *held -= n;
                     return true;
@@ -526,7 +526,7 @@ const ECC_BITS: [u32; 6] = [0, 160, 224, 256, 384, 512];
 fn weak_key(resp: &wreq::Response, route: &Route) -> Option<String> {
     let info = resp.extensions().get::<wreq::tls::TlsInfo>()?;
     let leaf = info.peer_certificate()?;
-    let mut checked = route.checked.lock().unwrap();
+    let mut checked = lock(&route.checked);
     if let Some((_, verdict)) = checked.as_ref().filter(|(der, _)| der == leaf) {
         return verdict.clone();
     }
@@ -803,7 +803,6 @@ struct Transfer<'a> {
     save: &'a Path,
     /// The .!dev partial of a whole file; a part writes into save itself, through piece.
     tmp: PathBuf,
-    part: Option<(u64, u64)>,
     piece: Option<Piece<'a>>,
     stop: Stop<'a>,
     finish: Option<Finish<'a>>,
@@ -838,7 +837,6 @@ impl<'a> Transfer<'a> {
             seg,
             save,
             tmp: dev_path(save),
-            part: None,
             piece: None,
             stop,
             finish: None,
@@ -858,7 +856,7 @@ impl<'a> Transfer<'a> {
     }
 
     fn mode(&self) -> Mode {
-        match self.part {
+        match self.piece.map(|p| p.range()) {
             Some((offset, end)) => Mode::Part(offset, end),
             None if self.item_range => Mode::Item,
             None => Mode::Resume,
@@ -867,7 +865,7 @@ impl<'a> Transfer<'a> {
 
     /// The bytes on disk that count as progress: of the part, or of the partial.
     fn kept(&self) -> u64 {
-        if self.part.is_some() {
+        if self.piece.is_some() {
             self.written
         } else {
             self.resume_offset
@@ -875,7 +873,7 @@ impl<'a> Transfer<'a> {
     }
 
     fn dest(&self) -> &Path {
-        if self.part.is_some() {
+        if self.piece.is_some() {
             self.save
         } else {
             &self.tmp
@@ -885,7 +883,7 @@ impl<'a> Transfer<'a> {
     /// The Range of the next request, with the last byte it asks for when it is a part: the rest of the part or of the
     /// partial, cut to the request limit of the budget.
     fn range(&self) -> (Option<String>, Option<u64>) {
-        if let Some((offset, end)) = self.part {
+        if let Some((offset, end)) = self.piece.map(|p| p.range()) {
             let start = offset + self.written;
             let last = match self.budget.request_limit {
                 Some(lim) if end - start + 1 > lim => start + lim - 1,
@@ -906,7 +904,7 @@ impl<'a> Transfer<'a> {
 
     /// One request and its body.
     async fn attempt(&mut self) -> Result<Step, Fail> {
-        if self.part.is_none() {
+        if self.piece.is_none() {
             self.written = 0;
         }
         self.secured = self.kept();
@@ -964,7 +962,7 @@ impl<'a> Transfer<'a> {
             return Err(Fail::io("a part got another version of the file"));
         }
         let resumed = ans.verdict == Verdict::Append;
-        if self.part.is_none() && !resumed {
+        if self.piece.is_none() && !resumed {
             self.resume_offset = 0;
         }
         if !resumed || self.etag.is_none() {
@@ -982,7 +980,7 @@ impl<'a> Transfer<'a> {
             }
         }
         let merge = self.finish.and_then(|f| f.merge);
-        let whole = self.part.is_none() && !resumed && !self.item_range && !head.encoded() && ans.length > 0;
+        let whole = self.piece.is_none() && !resumed && !self.item_range && !head.encoded() && ans.length > 0;
         if let Some((merger, i)) = merge.filter(|_| whole && status == 200) {
             if let Some(held) = Held::new(ans.length) {
                 return self.in_memory(resp, held, ans.length, merger, i).await;
@@ -1052,7 +1050,7 @@ impl<'a> Transfer<'a> {
 
     /// The first total event of a whole file outside a batch, and the advance of the bytes a resume keeps.
     fn seed(&mut self, content_length: u64, encoded: bool) {
-        if self.ctx.segmented || self.part.is_some() || self.seeded {
+        if self.ctx.segmented || self.piece.is_some() || self.seeded {
             return;
         }
         self.seeded = true;
@@ -1156,7 +1154,7 @@ impl<'a> Transfer<'a> {
         if self.stop.now() && (content_length == 0 || written < content_length) {
             return Ok(Step::Stopped);
         }
-        if let (Some((offset, end)), Some(last)) = (self.part, chunk_end) {
+        if let (Some((offset, end)), Some(last)) = (self.piece.map(|p| p.range()), chunk_end) {
             let expected = end - offset + 1;
             if written < last - offset + 1 {
                 return Err(Fail::io(format!("Failed to read part {offset}-{end}: got {written}/{expected}")));
@@ -1190,11 +1188,10 @@ impl<'a> Transfer<'a> {
     /// The retry decision after a failed try: the wait before the next one, or the failure with its give-up note.
     fn retry(&mut self, mut fail: Fail) -> Result<f64, Fail> {
         let t = &self.ctx.tuning;
-        let disk = fail.kind == "disk";
-        if self.part.is_none() && !disk {
+        if self.piece.is_none() {
             self.resume_offset = file_len(&self.tmp);
         }
-        let progress = if self.item_range && self.part.is_none() { 0 } else { self.kept() };
+        let progress = if self.item_range && self.piece.is_none() { 0 } else { self.kept() };
         let gain = progress.checked_sub(self.secured);
         let (action, limit, tries) = self.budget.on_failure(t, fail.outage(), gain, self.item_range, fail.fatal());
         if action == Action::GiveUp {
@@ -1253,7 +1250,7 @@ pub async fn download(
     finish: Option<Finish<'_>>,
 ) -> Result<Option<u64>, Fail> {
     let mut transfer = Transfer::new(client, ctx, seg, save, stop);
-    (transfer.part, transfer.piece, transfer.finish) = (piece.map(|p| p.range()), piece, finish);
+    (transfer.piece, transfer.finish) = (piece, finish);
     if piece.is_none() {
         transfer.resume_offset = match start(ctx, save, &transfer.tmp)? {
             Start::Done(n) if finish.is_none() => return Ok(Some(n)),
@@ -2010,6 +2007,20 @@ pub(crate) mod tests {
         assert!(Stop::new(&cancel).nap(30.0).await);
         assert!(started.elapsed() < Duration::from_secs(5));
     }
+
+    /// A full disk ends the download on the first try, also when the partial grew enough for a resume.
+    #[tokio::test]
+    async fn a_disk_failure_gives_up_whatever_the_partial_holds() {
+        let dir = scratch("full");
+        let (client, ctx) = (client(), ctx());
+        let seg = Segment { index: 0, url: String::new(), path: dir.join("file"), headers: Vec::new(), proxy: None };
+        let mut transfer = Transfer::new(&client, &ctx, &seg, &seg.path, Stop::new(&ctx.cancel));
+        fs::File::create(&transfer.tmp).unwrap().set_len(ctx.tuning.min_resume_progress).unwrap();
+        let fail = transfer.retry(Fail { kind: "disk", ..Default::default() }).unwrap_err();
+        assert_eq!(fail.note.as_deref(), Some("gave up after 1 failed attempts over 0s"));
+        assert_eq!(ctx.errors.load(Ordering::Relaxed), 0);
+    }
+
     /// The .!dev beside a save goes on marking it as unfinished, also when the save cannot be removed.
     #[test]
     fn a_save_beside_its_partial_starts_over_and_keeps_an_empty_partial() {

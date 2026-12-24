@@ -21,7 +21,7 @@ mod ranges;
 use fetch::{
     probe, reason, rename, resume, retry_after_secs, whole, Client, Ctx, Grants, Heads, Partial, Probe, Route,
 };
-use job::{dev_path, emit, end, fatal, report, Fail, Flag, Segment, Tuning, ENDED, ON_END};
+use job::{dev_path, emit, end, fatal, file_event, lock, report, Fail, Flag, Segment, Tuning, ENDED, ON_END};
 use part_file::Parts;
 use parts::{split_ranges, PartFail};
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ static CURRENT: Mutex<Option<(u64, Arc<Ctx>)>> = Mutex::new(None);
 
 /// Sets ENDED and cancels the running job under the lock that run_job takes to name its job, so no job misses both.
 fn end_running() {
-    let current = CURRENT.lock().unwrap();
+    let current = lock(&CURRENT);
     ENDED.store(true, Ordering::SeqCst);
     if let Some((_, ctx)) = current.as_ref() {
         ctx.cancel.set();
@@ -430,7 +430,7 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
                 Ok(done) => {
                     if done {
                         let _ = fs::remove_file(dev_path(&seg.path));
-                        emit(serde_json::json!({"ev": "file", "index": seg.index, "written": size}));
+                        file_event(seg.index, size);
                     }
                     return done || ctx.cancel.is_set();
                 }
@@ -468,7 +468,7 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
     };
     match got {
         Ok(Some(n)) => {
-            emit(serde_json::json!({"ev": "file", "index": seg.index, "written": n}));
+            file_event(seg.index, n);
             true
         }
         Ok(None) => true,
@@ -554,7 +554,7 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
         merge: merger.clone(),
     });
     {
-        let mut current = CURRENT.lock().unwrap();
+        let mut current = lock(&CURRENT);
         if ENDED.load(Ordering::SeqCst) {
             ctx.cancel.set();
         }
@@ -589,7 +589,7 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
     ticker.abort();
     // no rate event of this job may follow its done event
     let _ = ticker.await;
-    *CURRENT.lock().unwrap() = None;
+    *lock(&CURRENT) = None;
     ok && !job_ctx.cancel.is_set()
 }
 
@@ -648,7 +648,7 @@ async fn main() {
                         to.store(n, Ordering::Relaxed);
                     }
                     // a grant or a verdict for a job that has ended goes nowhere
-                    if let Some((_, ctx)) = CURRENT.lock().unwrap().as_ref().filter(|(job, _)| *job == id) {
+                    if let Some((_, ctx)) = lock(&CURRENT).as_ref().filter(|(job, _)| *job == id) {
                         if let (Some(n), Some(grants)) = (grant, &ctx.grants) {
                             grants.give(n);
                         }

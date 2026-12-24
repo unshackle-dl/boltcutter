@@ -1,5 +1,6 @@
 //! One DNS lookup per host for the whole process, shared by every client in place of one lookup per connection.
 
+use crate::job::lock;
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -42,7 +43,7 @@ impl Dns {
 
     /// Drops the answer for host after a failed connection, so that the next connection looks it up again.
     pub fn forget(&self, host: &str) {
-        let mut hosts = self.hosts.lock().unwrap();
+        let mut hosts = lock(&self.hosts);
         if hosts.get(host).is_some_and(|l| l.answer.borrow().is_some()) {
             hosts.remove(host);
         }
@@ -50,7 +51,7 @@ impl Dns {
 
     /// The lookup of host that runs or whose answer is fresh, else a new one; a failure is never kept.
     fn lookup(&self, host: &str) -> Arc<Lookup> {
-        let mut hosts = self.hosts.lock().unwrap();
+        let mut hosts = lock(&self.hosts);
         if let Some(l) = hosts.get(host) {
             let fresh = match &*l.answer.borrow() {
                 None => true,
