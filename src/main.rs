@@ -19,7 +19,7 @@ mod parts;
 mod ranges;
 
 use fetch::{
-    download, probe, reason, rename, resume, retry_after_secs, Client, Ctx, Grants, Heads, Partial, Route, Stop,
+    probe, reason, rename, resume, retry_after_secs, whole, Client, Ctx, Grants, Heads, Partial, Probe, Route,
 };
 use job::{dev_path, emit, end, fatal, report, Fail, Flag, Segment, Tuning, ENDED, ON_END};
 use part_file::Parts;
@@ -411,16 +411,20 @@ const PROTOCOL: u32 = 9;
 /// sequential one, from the first gap.
 async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bool) -> bool {
     let seg = Arc::new(seg);
-    let mut left = None;
+    let (mut left, mut first) = (None, None);
     if ranged_ok {
-        let probed = match probe(&clients[0], &clients[1 % clients.len()], &ctx, &seg).await {
-            Ok(size) => size,
+        let size = match probe(&clients[0], &clients[1 % clients.len()], &ctx, &seg).await {
+            Ok(Probe::Parts(size)) => Some(size),
+            Ok(Probe::File(resp)) => {
+                first = resp;
+                None
+            }
             Err(fail) => {
                 report(seg.index, &fail);
                 return false;
             }
         };
-        if let Some(size) = probed.filter(|&n| n >= ctx.tuning.range_parallel_min_size) {
+        if let Some(size) = size {
             match ranged(ctx.clone(), clients.clone(), seg.clone(), size).await {
                 // a cancel leaves the hole-filled file beside its control file, which the next run starts over
                 Ok(done) => {
@@ -460,7 +464,7 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
     }
     let got = match left {
         Some(left) => resume(&clients[0], &ctx, &seg, *left).await,
-        None => download(&clients[0], &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel), None).await,
+        None => whole(&clients[0], &ctx, &seg, first).await,
     };
     match got {
         Ok(Some(n)) => {
@@ -775,6 +779,80 @@ mod tests {
         }
     }
 
+    /// A file too small for parts, from a job that allows them: the answer to the first request is the file, with the
+    /// total and the ETag that a resume must match. An answer that is not the whole file leaves it to one request with
+    /// no range, also from a server that caps each request with a Range.
+    #[tokio::test]
+    async fn the_answer_to_the_first_request_of_a_small_file_is_the_file() {
+        const ENCODED: &str = "206 X\r\nContent-Encoding: gzip\r\nContent-Range: bytes 0-39/40\r\nContent-Length: 40";
+        for (first, next, asked) in [
+            (Serve::Fast, Serve::Fast, vec![Some(0)]),
+            (Serve::Raw("200 OK\r\nContent-Length: 40"), Serve::Fast, vec![Some(0)]),
+            (Serve::Raw("200 OK"), Serve::Fast, vec![Some(0)]),
+            (Serve::Cut(20), Serve::Fast, vec![Some(0), Some(20)]),
+            (Serve::Cut(20), Serve::Longer, vec![Some(0), Some(20), None]),
+            (Serve::Cut(20), Serve::Changed, vec![Some(0), Some(20), None]),
+            (
+                Serve::Raw("206 X\r\nContent-Range: bytes 0-14/40\r\nContent-Length: 15"),
+                Serve::Fast,
+                vec![Some(0), None],
+            ),
+            (Serve::Refuse(500), Serve::Fast, vec![Some(0), None]),
+            (Serve::Refuse(416), Serve::Fast, vec![Some(0), None]),
+            (Serve::Raw(ENCODED), Serve::Fast, vec![Some(0), None]),
+            (Serve::Raw("206 X\r\nContent-Length: 40"), Serve::Fast, vec![Some(0), None]),
+            (Serve::Raw("206 X\r\nContent-Range: bytes 0-39/*"), Serve::Fast, vec![Some(0), None]),
+            (Serve::Raw("206 X\r\nContent-Range: bytes 5-39/40"), Serve::Fast, vec![Some(0), None]),
+            (Serve::Raw("206 X\r\nContent-Range: bytes 0-40/40"), Serve::Fast, vec![Some(0), None]),
+            (Serve::Raw("206 X\r\nContent-Range: bytes 0-49/50"), Serve::Fast, vec![Some(0), None]),
+            (
+                Serve::Raw("206 X\r\nContent-Range: bytes 0-29/40\r\nContent-Length: 40"),
+                Serve::Fast,
+                vec![Some(0), None],
+            ),
+        ] {
+            let mut ctx = in_tens();
+            (ctx.tuning.max_attempts, ctx.tuning.range_parallel_min_size) = (3, 41);
+            let plan = move |start: Option<u64>, _| if start == Some(0) { first } else { next };
+            let (ok, file, starts) = forty(ctx, true, plan).await;
+            assert!(ok, "{first:?}, {next:?}: {starts:?}");
+            assert!(file.unwrap() == *version(&body(40), next), "{first:?}, {next:?}: wrong bytes");
+            assert_eq!(starts, asked, "{first:?}, {next:?}");
+        }
+    }
+
+    /// A partial on disk asks for its rest and takes none of the first answer, and a job with a Range of its own sends
+    /// that one alone.
+    #[tokio::test]
+    async fn a_partial_or_a_range_of_its_own_takes_no_byte_of_the_first_answer() {
+        for (partial, range, want, asked) in
+            [(10, None, 0..40, vec![Some(0), Some(10)]), (0, Some("bytes=20-29"), 20..30, vec![Some(20)])]
+        {
+            let (port, starts) = origin(body(40), |_, _| Serve::Fast);
+            let dir = scratch(&format!("own-range-{partial}"));
+            let path = dir.join("file");
+            fs::write(dev_path(&path), &body(40)[..partial]).unwrap();
+            let url = format!("http://127.0.0.1:{port}/file");
+            let headers = range.iter().map(|r| ("Range".to_owned(), (*r).to_owned())).collect();
+            let seg = Segment { index: 0, url, path: path.clone(), headers, proxy: None };
+            let mut ctx = in_tens();
+            (ctx.tuning.max_attempts, ctx.tuning.range_parallel_min_size) = (1, 41);
+            assert!(single(Arc::new(ctx), vec![fetch::tests::client()], seg, true).await);
+            assert!(fs::read(&path).unwrap() == body(40)[want], "{range:?}: wrong bytes");
+            assert_eq!(*starts.lock().unwrap(), asked, "{range:?}");
+        }
+    }
+
+    /// The smallest file that gets parts fills the range of the first request: that answer is dropped.
+    #[tokio::test]
+    async fn the_first_answer_of_a_file_as_large_as_its_range_starts_the_parts() {
+        let mut ctx = in_tens();
+        ctx.tuning.range_parallel_min_size = 40;
+        let (ok, file, starts) = forty(ctx, true, |_, _| Serve::Fast).await;
+        assert!(ok && file.unwrap() == *body(40), "{starts:?}");
+        assert_eq!(starts, [Some(0), Some(0), Some(10), Some(20), Some(30)]);
+    }
+
     /// Two servers of one host give the same file their own ETag, and each whole answer is cut: one restart, then the
     /// resume goes on.
     #[tokio::test]
@@ -895,10 +973,11 @@ mod tests {
     }
 
     /// The first request of a single URL, which asks for its size, gets no answer at all: a second one goes out after
-    /// HEDGE_MIN_WAIT on another connection, and the parts follow. A server slow to answer gets no second one.
+    /// HEDGE_MIN_WAIT on another connection, and the parts follow, or its answer is the file. A server slow to answer
+    /// gets no second one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_size_request_with_no_answer_gets_a_second_one() {
-        for (hung, late) in [(true, false), (false, true)] {
+        for (hung, late, min, requests) in [(true, false, 1, 6), (false, true, 1, 5), (true, false, u64::MAX, 2)] {
             let (size, part) = (4usize << 20, 1u64 << 20);
             let data = body(size);
             let (port, starts) = origin(data.clone(), move |start, nth| match start {
@@ -908,7 +987,7 @@ mod tests {
             });
             let mut ctx = fetch::tests::ctx();
             ctx.segmented = false;
-            (ctx.tuning.range_parallel_min_size, ctx.tuning.range_parallel_min_part_size) = (1, part);
+            (ctx.tuning.range_parallel_min_size, ctx.tuning.range_parallel_min_part_size) = (min, part);
             ctx.tuning.range_parallel_part_size = part;
             if hung {
                 ctx.tuning.hedge_min_wait = 1.0;
@@ -922,7 +1001,7 @@ mod tests {
             assert!(done.is_ok_and(|ok| ok), "{:?}", starts.lock().unwrap());
             assert!(fs::read(&path).unwrap() == *data, "wrong bytes");
             let asked = starts.lock().unwrap().clone();
-            assert_eq!(asked.len(), if hung { 6 } else { 5 }, "{asked:?}");
+            assert_eq!(asked.len(), requests, "{asked:?}");
             assert!(asked.iter().all(Option::is_some), "a download with no ranges: {asked:?}");
             assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
         }

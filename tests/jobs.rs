@@ -14,30 +14,40 @@ fn body(path: &str) -> Option<&'static str> {
     match path {
         "/0" => Some("first"),
         "/1" => Some("second one"),
-        "/whole" => Some("a whole file"),
+        "/whole" | "/capped" => Some("a whole file"),
         _ => None,
     }
 }
 
 fn serve(mut stream: TcpStream, connection: usize, seen: &Seen) {
-    let mut path = String::new();
+    let (mut path, mut from) = (String::new(), 0);
     for line in BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok) {
         if let Some(rest) = line.strip_prefix("GET ") {
-            path = rest.split(' ').next().unwrap().to_owned();
+            (path, from) = (rest.split(' ').next().unwrap().to_owned(), 0);
+        }
+        if let Some(range) = line.to_lowercase().strip_prefix("range: bytes=") {
+            from = range.split('-').next().unwrap().parse().unwrap();
         }
         if !line.is_empty() {
             continue;
         }
         seen.lock().unwrap().push((connection, path.clone()));
         let (status, body) = body(&path).map_or(("404 Not Found", ""), |b| ("200 OK", b));
-        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let reply = if path == "/capped" {
+            let end = body.len().min(from + 5);
+            let range = format!("bytes {from}-{}/{}", end - 1, body.len());
+            let head = format!("206 X\r\nContent-Range: {range}\r\nTransfer-Encoding: chunked");
+            format!("HTTP/1.1 {head}\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n", end - from, &body[from..end])
+        } else {
+            format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        };
         if stream.write_all(reply.as_bytes()).is_err() {
             return;
         }
     }
 }
 
-/// A loopback HTTP/1.1 origin that keeps its connections open.
+/// A loopback HTTP/1.1 origin that keeps its connections open. It takes no range but for /capped, 5 bytes at a time.
 fn origin() -> (u16, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -66,7 +76,8 @@ fn tuning() -> Value {
 }
 
 /// A segmented batch, a single URL and a refused one go through one process, one after another. Each job gives its
-/// events and then its done event, and the second job takes a connection of the first from the clients it left.
+/// events and then its done event, and the second job takes a connection of the first from the clients it left. A single
+/// URL that may get parts costs one request too, and its total is the whole file when the server caps its ranges.
 #[test]
 fn jobs_in_events_out_and_the_next_job_keeps_the_connections() {
     let (port, seen) = origin();
@@ -83,11 +94,12 @@ fn jobs_in_events_out_and_the_next_job_keeps_the_connections() {
         .lines()
         .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
         .filter(|event| event["ev"] != "rate");
-    let mut run = |id: u64, segmented: bool, paths: &[&str]| {
+    let mut run = |id: u64, segmented: bool, ranged: bool, paths: &[&str]| {
         let segments: Vec<Value> = (paths.iter().enumerate())
             .map(|(i, p)| json!({"index": i, "url": format!("http://127.0.0.1:{port}/{p}"), "path": dir.join(p)}))
             .collect();
-        let job = json!({"workers": 1, "segmented": segmented, "tuning": tuning(), "segments": segments});
+        let job =
+            json!({"workers": 1, "segmented": segmented, "ranged": ranged, "tuning": tuning(), "segments": segments});
         writeln!(stdin, "{}", json!({"id": id, "job": job})).unwrap();
         let mut got = Vec::new();
         while got.last().is_none_or(|event: &Value| event["ev"] != "done") {
@@ -98,15 +110,19 @@ fn jobs_in_events_out_and_the_next_job_keeps_the_connections() {
 
     let file = |index: usize, written: usize| json!({"ev": "file", "index": index, "written": written});
     let done = |job: u64, ok: bool| json!({"ev": "done", "job": job, "ok": ok});
-    assert_eq!(run(7, true, &["0", "1"]), [file(0, 5), file(1, 10), done(7, true)]);
+    assert_eq!(run(7, true, false, &["0", "1"]), [file(0, 5), file(1, 10), done(7, true)]);
     let whole = [json!({"ev": "total", "n": 12}), json!({"ev": "advance", "n": 12}), file(0, 12), done(8, true)];
-    assert_eq!(run(8, false, &["whole"]), whole);
-    let refused = run(9, false, &["missing"]);
+    assert_eq!(run(8, false, true, &["whole"]), whole);
+    let refused = run(9, false, false, &["missing"]);
     let kinds: Vec<&str> = refused.iter().map(|event| event["ev"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["retry", "retry", "retry", "retry", "error", "done"]);
     assert_eq!((&refused[4]["status"], &refused[5]), (&json!(404), &done(9, false)));
 
-    for path in ["0", "1", "whole"] {
+    let advance = |n: usize| json!({"ev": "advance", "n": n});
+    let capped = [json!({"ev": "total", "n": 12}), advance(5), advance(5), advance(2), file(0, 12), done(10, true)];
+    assert_eq!(run(10, false, true, &["capped"]), capped);
+
+    for path in ["0", "1", "whole", "capped"] {
         assert_eq!(std::fs::read_to_string(dir.join(path)).unwrap(), body(&format!("/{path}")).unwrap());
     }
     assert!(!dir.join("missing").exists());

@@ -53,6 +53,7 @@ pub struct Tuning {
     pub range_parallel_min_size: u64,
     pub range_parallel_min_part_size: u64,
     pub range_parallel_part_size: u64,
+    /// Not read: probe() drains no body, but each job of this protocol has the field.
     pub probe_drain_limit: u64,
     pub hedge_factor: f64,
     pub hedge_min_wait: f64,

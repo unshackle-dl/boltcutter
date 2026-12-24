@@ -242,6 +242,8 @@ pub(crate) mod tests {
         Hang,
         /// The head after 1.5 s, then the body at once.
         Late,
+        /// This status line and these headers, then the whole file.
+        Raw(&'static str),
     }
 
     /// The file that an origin of body answers from.
@@ -313,6 +315,7 @@ pub(crate) mod tests {
                     }
                     let etag = if matches!(answer, Serve::Changed | Serve::Retagged) { "\"v2\"" } else { "\"v1\"" };
                     let head = match answer {
+                        Serve::Raw(head) => format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n"),
                         Serve::Refuse(code) => format!(
                             "HTTP/1.1 {code} X\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         ),
@@ -327,7 +330,7 @@ pub(crate) mod tests {
                     if stream.write_all(head.as_bytes()).is_err() || matches!(answer, Serve::Refuse(_)) {
                         return;
                     }
-                    let data = &body[from as usize..=to as usize];
+                    let data = if matches!(answer, Serve::Raw(_)) { &body } else { &body[from as usize..=to as usize] };
                     let fast = match answer {
                         Serve::Crawl(after) | Serve::Cut(after) => (after as usize).min(data.len()),
                         _ => data.len(),

@@ -824,6 +824,8 @@ struct Transfer<'a> {
     resume_offset: u64,
     /// The bytes on disk before this try's body; the progress of a failed try is counted from here.
     secured: u64,
+    /// The answer that probe() got to its request, which the first try takes in place of a request of its own.
+    first: Option<wreq::Response>,
 }
 
 impl<'a> Transfer<'a> {
@@ -851,6 +853,7 @@ impl<'a> Transfer<'a> {
             written: 0,
             resume_offset: 0,
             secured: 0,
+            first: None,
         }
     }
 
@@ -914,9 +917,12 @@ impl<'a> Transfer<'a> {
             set_header(&mut headers, "Range", value);
         }
         let range_value = header(&headers, "range");
-        let resp = tokio::select! {
-            r = send(self.client, self.ctx, self.seg.index, &self.seg.url, &headers) => r?,
-            () = self.stop.wait() => return Ok(Step::Stopped),
+        let resp = match self.first.take() {
+            Some(resp) => resp,
+            None => tokio::select! {
+                r = send(self.client, self.ctx, self.seg.index, &self.seg.url, &headers) => r?,
+                () = self.stop.wait() => return Ok(Step::Stopped),
+            },
         };
         if resp.version() < wreq::Version::HTTP_2 && !self.ctx.h1.load(Ordering::Relaxed) {
             self.ctx.h1.store(true, Ordering::Relaxed);
@@ -965,7 +971,7 @@ impl<'a> Transfer<'a> {
             self.etag.clone_from(&head.etag);
         }
         self.secured = self.kept();
-        self.seed(resumed, ans.length);
+        self.seed(ans.length, head.encoded());
         if let Some((watch, wake)) = self.finish.and_then(|f| f.watch) {
             watch.head.get_or_init(Instant::now);
             if self.resume_offset == 0 && head.ranges && !self.item_range {
@@ -1045,18 +1051,19 @@ impl<'a> Transfer<'a> {
     }
 
     /// The first total event of a whole file outside a batch, and the advance of the bytes a resume keeps.
-    fn seed(&mut self, resumed: bool, content_length: u64) {
+    fn seed(&mut self, content_length: u64, encoded: bool) {
         if self.ctx.segmented || self.part.is_some() || self.seeded {
             return;
         }
         self.seeded = true;
-        let total_size = if resumed && content_length > 0 {
-            self.resume_offset.saturating_add(content_length)
-        } else {
-            content_length
+        let total_size = match self.known_total {
+            // a server that caps its ranges sends less than the rest of the file; an encoded total is not its length
+            Some(total) if !encoded => total,
+            _ if content_length > 0 => self.resume_offset.saturating_add(content_length),
+            _ => 0,
         };
         emit(serde_json::json!({"ev": "total", "n": if total_size > 0 { Some(total_size) } else { None }}));
-        if resumed && self.resume_offset > 0 {
+        if self.resume_offset > 0 {
             emit(serde_json::json!({"ev": "advance", "n": self.resume_offset}));
         }
     }
@@ -1263,6 +1270,23 @@ pub async fn download(
     run(transfer).await
 }
 
+/// download() of a single URL from the answer that probe() got, or with a request of its own.
+pub async fn whole(
+    client: &Client,
+    ctx: &Ctx,
+    seg: &Segment,
+    first: Option<wreq::Response>,
+) -> Result<Option<u64>, Fail> {
+    let mut transfer = Transfer::new(client, ctx, seg, &seg.path, Stop::new(&ctx.cancel));
+    transfer.resume_offset = match start(ctx, &seg.path, &transfer.tmp)? {
+        Start::Done(n) => return Ok(Some(n)),
+        Start::At(n) => n,
+    };
+    // a partial needs its own Range
+    transfer.first = first.filter(|_| transfer.resume_offset == 0);
+    run(transfer).await
+}
+
 /// The tries of one download().
 async fn run(mut transfer: Transfer<'_>) -> Result<Option<u64>, Fail> {
     let (stop, piece) = (transfer.stop, transfer.piece);
@@ -1290,18 +1314,30 @@ async fn run(mut transfer: Transfer<'_>) -> Result<Option<u64>, Fail> {
     }
 }
 
-/// The complete length when bytes=0-0 gets a 206 with a numeric Content-Range total and no content
-/// coding. A small body is drained within the read timeout, so the connection can go back to the pool. A stop ends
-/// the probe with None, and only a fatal failure is an error.
-pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) -> Result<Option<u64>, Fail> {
+/// What probe() found: a file for ranged parts, by its complete length, or one for whole(), with the answer that holds
+/// all of it: None for a job with a Range of its own, any other answer or a stop.
+pub enum Probe {
+    Parts(u64),
+    File(Option<wreq::Response>),
+}
+
+/// The first request of a single URL. Its Range ends where a file gets ranged parts, so the answer of a smaller file
+/// is the file. One that holds less is not used: a server may cap only the requests with a Range. The body stays
+/// unread: that of a file for parts is dropped, which ends an HTTP/1 connection. Only a fatal failure is an error.
+pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) -> Result<Probe, Fail> {
+    let last = ctx.tuning.range_parallel_min_size.saturating_sub(1);
     let mut hdrs = request_headers(ctx, seg);
-    set_header(&mut hdrs, "Range", "bytes=0-0".into());
+    // this Range and those of the parts would replace it
+    if header(&hdrs, "range").is_some() {
+        return Ok(Probe::File(None));
+    }
+    set_header(&mut hdrs, "Range", format!("bytes=0-{last}"));
     let stop = Stop::new(&ctx.cancel);
     let ask = |client| send(client, ctx, seg.index, &seg.url, &hdrs);
     let probed = async {
         let mut first = Box::pin(ask(client));
         // no other request shows how fast this server answers, so a second one waits for the floor of the slow rule
-        let resp = tokio::select! {
+        tokio::select! {
             r = &mut first => r,
             () = tokio::time::sleep(Duration::from_secs_f64(ctx.tuning.hedge_min_wait)), if ctx.grants.is_none() => {
                 let mut second = Box::pin(ask(other));
@@ -1310,30 +1346,29 @@ pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) ->
                     r = &mut second => if r.is_ok() { r } else { first.await },
                 }
             }
-        };
-        let resp = match resp {
+        }
+    };
+    let resp = tokio::select! {
+        r = probed => match r {
             Ok(resp) => resp,
             Err(fail) if fail.fatal() => return Err(fail),
-            Err(_) => return Ok(None),
-        };
-        let head = Head::read(&resp);
-        let partial = head.status.as_u16() == 206;
-        let usable = partial && !head.encoded();
-        let total = head
-            .content_range
-            .filter(|_| usable)
-            .and_then(|cr| parse_content_range(&cr))
-            .and_then(|(_, _, total)| total);
-        let declared = resp.content_length().unwrap_or(0);
-        if partial && declared > 0 && declared <= ctx.tuning.probe_drain_limit {
-            let _ = tokio::time::timeout(Duration::from_secs_f64(ctx.tuning.read_timeout), resp.bytes()).await;
-        }
-        Ok(total)
+            Err(_) => return Ok(Probe::File(None)),
+        },
+        () = stop.wait() => return Ok(Probe::File(None)),
     };
-    tokio::select! {
-        total = probed => total,
-        () = stop.wait() => Ok(None),
-    }
+    let head = Head::read(&resp);
+    let range = head.content_range.as_deref().filter(|_| !head.encoded()).and_then(parse_content_range);
+    Ok(match (head.status.as_u16(), range) {
+        (200, _) => Probe::File(Some(resp)),
+        (206, Some((0, end, Some(total)))) if end <= last && end < total && head.length <= end + 1 => {
+            if total > last {
+                Probe::Parts(total)
+            } else {
+                Probe::File((end + 1 == total).then_some(resp))
+            }
+        }
+        _ => Probe::File(None),
+    })
 }
 
 #[cfg(test)]
@@ -1988,8 +2023,8 @@ pub(crate) mod tests {
         assert!(tmp.exists());
     }
 
-    /// A loopback origin that answers each request with a 206 of bytes 0-0 out of 100 and a Content-Length of 1, and
-    /// then sends no body. Gives the port and the count of heads sent.
+    /// A loopback origin that answers each request with a 206 of all 100 bytes of its file, and then sends no
+    /// body. Gives the port and the count of heads sent.
     fn stalled_probe() -> (u16, Arc<AtomicU32>) {
         use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2004,7 +2039,7 @@ pub(crate) mod tests {
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf);
                     let head =
-                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/100\r\nContent-Length: 1\r\n\r\n";
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/100\r\nContent-Length: 100\r\n\r\n";
                     let _ = stream.write_all(head);
                     sent.fetch_add(1, Ordering::SeqCst);
                     while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
@@ -2023,26 +2058,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// The answer that probe() got ends no download that its body never reaches: parts start without it, and a file
+    /// waits for it until the read timeout or the cancel.
     #[tokio::test]
     async fn a_probe_whose_body_stalls_ends_at_the_read_timeout_or_the_cancel() {
         let (port, heads) = stalled_probe();
         let url = format!("http://127.0.0.1:{port}/seg");
-        let seg = Segment { index: 0, url, path: PathBuf::new(), headers: Vec::new(), proxy: None };
+        let dir = scratch("stalled");
+        let seg = Segment { index: 0, url, path: dir.join("seg"), headers: Vec::new(), proxy: None };
         let client = client();
         let mut ctx = ctx();
-        ctx.tuning.read_timeout = 0.4;
-        let got = tokio::time::timeout(Duration::from_secs(10), probe(&client, &client, &ctx, &seg)).await;
-        assert_eq!(got.expect("the probe waits for a body that never comes").ok(), Some(Some(100)));
-        ctx.tuning.read_timeout = 600.0;
-        let ctx = Arc::new(ctx);
-        let task_ctx = ctx.clone();
-        let probed = tokio::spawn(async move { probe(&client, &client, &task_ctx, &seg).await });
-        reach(&heads, 2).await;
-        ctx.cancel.set();
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), probed).await.is_ok(),
-            "the cancel does not end the probe"
-        );
+        (ctx.tuning.read_timeout, ctx.tuning.max_attempts) = (600.0, 1);
+        ctx.tuning.range_parallel_min_size = 100;
+        let limit = Duration::from_secs(10);
+        let got = tokio::time::timeout(limit, probe(&client, &client, &ctx, &seg)).await;
+        assert!(matches!(got.expect("the probe waits for a body that never comes"), Ok(Probe::Parts(100))));
+        ctx.tuning.range_parallel_min_size = 101;
+        for read_timeout in [0.4, 600.0] {
+            ctx.tuning.read_timeout = read_timeout;
+            let Ok(Probe::File(first)) = probe(&client, &client, &ctx, &seg).await else { panic!("no file") };
+            let file = whole(&client, &ctx, &seg, first);
+            let cancel = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                ctx.cancel.set();
+            };
+            let (got, ()) = tokio::time::timeout(limit, async { tokio::join!(file, cancel) }).await.expect("a hang");
+            let want = if read_timeout < 1.0 { Err("operation timed out".to_owned()) } else { Ok(None) };
+            assert_eq!(got.map_err(|f| f.message), want);
+            ctx.cancel.clear();
+        }
+        assert_eq!(heads.load(Ordering::SeqCst), 3);
     }
 
     /// A loopback origin that holds its first connection with no answer and closes each later one at once. Gives the
@@ -2081,7 +2126,7 @@ pub(crate) mod tests {
         reach(&closed, 1).await;
         ctx.cancel.set();
         let got = tokio::time::timeout(Duration::from_secs(10), probed).await;
-        assert_eq!(got.expect("the cancel does not end the probe").unwrap().ok(), Some(None));
+        assert!(matches!(got.expect("the cancel does not end the probe").unwrap(), Ok(Probe::File(None))));
     }
 
     /// A loopback HTTPS origin whose self-signed certificate has a 2048-bit RSA key, too weak for security level 3. It
