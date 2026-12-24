@@ -41,22 +41,52 @@ jobs:
         run: |
           case "$RUNNER_OS" in
             Linux) sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libclang-dev ;;
-            Windows) choco install nasm -y --no-progress && echo "C:\Program Files\NASM" >> "$GITHUB_PATH" ;;
+            Windows) choco install nasm --version 3.2.0 -y --no-progress && echo "C:\Program Files\NASM" >> "$GITHUB_PATH" ;;
           esac
+      # the image and this file stand for what cargo does not track: the C compiler, the SDK, NASM and zig
+      - name: Name the build environment
+        id: env
+        run: echo "key=$ImageOS-$RUNNER_ARCH-$ImageVersion-rust$(rustc -V | cut -d' ' -f2)-${{ hashFiles('.github/workflows/release.yml', '.cargo/config.toml') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: cache
+        with:
+          path: &cached |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ steps.env.outputs.key }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: ${{ steps.env.outputs.key }}-
       - name: Lint
         if: matrix.os == 'ubuntu-latest'
+        # the profile of the Test step, so that the two share the build of BoringSSL
         run: |
+          export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
           cargo fmt --check
           cargo clippy --release --locked --all-targets
       - name: Test
-        run: cargo test --release --locked
+        # the zig wheel cannot use this build again, so on Linux the tests do without the slow link; the other wheels are this build
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; fi
+          cargo test --release --locked
       - name: Build the wheel
-        run: uvx --from maturin==1.14.1 ${{ matrix.zig }} maturin build --release --locked --out dist ${{ matrix.args }}
+        # zig's linker wrapper is named after the path of maturin; uvx alone gives it a new one on each run, and cargo then builds all again
+        run: |
+          uv tool install maturin==1.14.1 ${{ matrix.zig }}
+          uvx maturin build --release --locked --out dist ${{ matrix.args }}
       - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.os }}
           path: dist/*.whl
           if-no-files-found: error
+      - name: Remove boltcutter itself from target
+        if: &save github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean --release --locked --package boltcutter --target "$(rustc --print host-tuple)"
+      # the published wheel is built from this cache, so a pull request must not write it
+      - uses: actions/cache/save@v6
+        if: *save
+        with:
+          path: *cached
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   release:
     needs: build
