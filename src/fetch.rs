@@ -521,6 +521,10 @@ impl<'a> Transfer<'a> {
         if resp.version() < wreq::Version::HTTP_2 && !self.ctx.h1.load(Ordering::Relaxed) {
             self.ctx.h1.store(true, Ordering::Relaxed);
         }
+        let host = resp.uri().authority().map_or("", |a| a.as_str());
+        if self.ctx.host.get_or_init(|| host.to_owned()) != host {
+            self.ctx.spread.store(true, Ordering::Relaxed);
+        }
         let head = Head::read(&resp);
         let status = head.status.as_u16();
         let ans = range_answer(

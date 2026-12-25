@@ -117,7 +117,14 @@ impl Job {
     /// Whether a batch may run more requests than workers: only with the default worker count, and never under a speed
     /// limit or response hooks, which wait on Python for each request.
     pub fn fans(&self) -> bool {
-        self.default_workers && self.grant == 0 && !self.hooks
+        self.default_workers && self.segmented && self.grant == 0 && !self.hooks
+    }
+
+    /// Whether the segments come from more than one host or go through more than one proxy.
+    pub fn spread(&self) -> bool {
+        let same =
+            |a: &Segment, b: &Segment| a.proxy == b.proxy && a.url.split('/').take(3).eq(b.url.split('/').take(3));
+        self.segments.windows(2).any(|pair| !same(&pair[0], &pair[1]))
     }
 
     /// The batch follows the adaptive count: a speed limit already decides its speed.
@@ -220,10 +227,11 @@ pub fn build_client(
     trust: &Trust,
     jar: &Arc<wreq::cookie::Jar>,
     proxy: Option<&str>,
+    idle: usize,
 ) -> Result<Client, String> {
-    let mut routes = vec![build_route(job, trust, jar, proxy, None, trust.identity.as_ref())?];
+    let mut routes = vec![build_route(job, trust, jar, proxy, None, trust.identity.as_ref(), idle)?];
     for (cipher, own) in job.ciphers.iter().zip(&trust.suites) {
-        routes.push(build_route(job, trust, jar, proxy, Some(cipher), trust.identity.as_ref().or(own.as_ref()))?);
+        routes.push(build_route(job, trust, jar, proxy, Some(cipher), trust.identity.as_ref().or(own.as_ref()), idle)?);
     }
     Ok(Client { routes })
 }
@@ -250,6 +258,7 @@ fn build_route(
     proxy: Option<&str>,
     ciphers: Option<&Cipher>,
     identity: Option<&wreq::tls::trust::Identity>,
+    idle: usize,
 ) -> Result<Route, String> {
     let t = &job.tuning;
     // OpenSSL checks key sizes while it verifies the chain, so an unverified session has no level
@@ -257,6 +266,7 @@ fn build_route(
     let mut b = wreq::Client::builder()
         .dns_resolver(dns::DNS.clone())
         .tcp_nodelay(true)
+        .pool_max_idle_per_host(idle)
         .connect_timeout(Duration::from_secs_f64(t.connect_timeout))
         .tls_cert_verification(job.verify)
         .cookie_provider(jar.clone())
@@ -335,10 +345,34 @@ mod tests {
 
     #[test]
     fn only_a_default_worker_count_without_a_speed_limit_or_hooks_fans_out() {
-        assert!(job(r#","default_workers":true"#).fans());
+        let batch = |extra: &str| job(&format!(r#","segmented":true{extra}"#));
+        assert!(batch(r#","default_workers":true"#).fans());
         for extra in ["", r#","default_workers":true,"grant":1"#, r#","default_workers":true,"hooks":true"#] {
-            assert!(!job(extra).fans(), "{extra}");
+            assert!(!batch(extra).fans(), "{extra}");
         }
+        assert!(!job(r#","default_workers":true"#).fans(), "a single URL takes its parts from its clients");
+    }
+
+    #[test]
+    fn segments_of_two_hosts_or_two_proxies_are_spread() {
+        let spread = |segments: [(&str, Option<&str>); 3]| {
+            let mut job = job("");
+            job.segments = (segments.iter().enumerate())
+                .map(|(index, (url, proxy))| Segment {
+                    index,
+                    url: (*url).to_owned(),
+                    path: PathBuf::new(),
+                    headers: Vec::new(),
+                    proxy: proxy.map(str::to_owned),
+                })
+                .collect();
+            job.spread()
+        };
+        assert!(!spread([("https://a/v/1", None), ("https://a/v/2?t=https://b/", None), ("https://a/3", None)]));
+        for other in ["https://b/v/3", "http://a/v/3", "https://a:444/v/3"] {
+            assert!(spread([("https://a/v/1", None), ("https://a/v/2", None), (other, None)]), "{other}");
+        }
+        assert!(spread([("https://a/1", Some("http://p")), ("https://a/2", Some("http://p")), ("https://a/3", None)]));
     }
 
     #[test]
@@ -407,7 +441,7 @@ mod tests {
         assert!(!any.http1_only && !any.http2_only);
         let h1 = job(r#","http1_only":true"#);
         assert!(h1.http1_only && !h1.http2_only);
-        assert!(build_client(&h1, &Trust::default(), &Arc::default(), None).is_ok());
+        assert!(build_client(&h1, &Trust::default(), &Arc::default(), None, 1).is_ok());
     }
 
     #[test]
@@ -416,9 +450,39 @@ mod tests {
         let verified = job(r#","level":2,"ciphers":[["DEFAULT",1,null]]"#);
         let levels = |job: &Job| -> Vec<u8> {
             let trust = load_trust(job).unwrap();
-            build_client(job, &trust, &jar, None).unwrap().routes.iter().map(|r| r.level).collect()
+            build_client(job, &trust, &jar, None, 1).unwrap().routes.iter().map(|r| r.level).collect()
         };
         assert_eq!(levels(&verified), [2, 1]);
         assert_eq!(levels(&job(r#","level":2,"verify":false,"ciphers":[["DEFAULT",1,null]]"#)), [0, 0]);
+    }
+
+    /// Two requests at once on a client with an idle limit of 1 open two connections, and only one of them stays for the
+    /// next request.
+    #[tokio::test]
+    async fn a_client_keeps_no_idle_connection_above_its_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = build_client(&job(""), &Trust::default(), &Arc::default(), None, 1).unwrap();
+        let get = || async { client.routes[0].http.get(&url).send().await.unwrap().bytes().await.unwrap() };
+        let serve = async {
+            let (mut a, mut b) = (listener.accept().await.unwrap().0, listener.accept().await.unwrap().0);
+            let mut buf = [0u8; 4096];
+            for stream in [&mut a, &mut b] {
+                assert!(stream.read(&mut buf).await.unwrap() > 0);
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx").await.unwrap();
+            }
+            (a, b)
+        };
+        let (_, _, (mut a, mut b)) = tokio::join!(get(), get(), serve);
+        let (mut one, mut other) = ([0u8; 1], [0u8; 1]);
+        let closed = async {
+            tokio::select! {
+                n = a.read(&mut one) => n.unwrap(),
+                n = b.read(&mut other) => n.unwrap(),
+            }
+        };
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), closed).await;
+        assert_eq!(closed.expect("both connections stay open"), 0);
     }
 }

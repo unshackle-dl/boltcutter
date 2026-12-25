@@ -3,18 +3,22 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_boltcutter");
 
 /// The requests an origin got: the number of the connection and the path of each.
 type Seen = Arc<Mutex<Vec<(usize, String)>>>;
 
 /// The body of each path, None for a 404.
 fn body(path: &str) -> Option<&'static str> {
+    static SMALL: [u8; 16 << 10] = [b's'; 16 << 10];
     match path {
         "/0" => Some("first"),
         "/1" => Some("second one"),
         "/whole" | "/capped" => Some("a whole file"),
+        "/small" => std::str::from_utf8(&SMALL).ok(),
         _ => None,
     }
 }
@@ -79,6 +83,17 @@ fn tuning() -> Value {
     })
 }
 
+/// The binary that the command starts, its stdin and its events with no rate event.
+fn start(mut command: Command) -> (Child, ChildStdin, impl Iterator<Item = Value>) {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the built binary starts");
+    let stdin = child.stdin.take().unwrap();
+    let events = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .filter(|event| event["ev"] != "rate");
+    (child, stdin, events)
+}
+
 /// A segmented batch, a single URL and a refused one go through one process, one after another. Each job gives its
 /// events and then its done event, and the second job takes a connection of the first from the clients it left. A single
 /// URL that may get parts costs one request too, and its total is the whole file when the server caps its ranges.
@@ -88,16 +103,7 @@ fn jobs_in_events_out_and_the_next_job_keeps_the_connections() {
     let dir = std::env::temp_dir().join(format!("boltcutter-jobs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_boltcutter"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("the built binary starts");
-    let mut stdin = child.stdin.take().unwrap();
-    let mut events = BufReader::new(child.stdout.take().unwrap())
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
-        .filter(|event| event["ev"] != "rate");
+    let (mut child, mut stdin, mut events) = start(Command::new(BINARY));
     let mut run = |id: u64, segmented: bool, ranged: bool, paths: &[&str]| {
         let segments: Vec<Value> = (paths.iter().enumerate())
             .map(|(i, p)| json!({"index": i, "url": format!("http://127.0.0.1:{port}/{p}"), "path": dir.join(p)}))
@@ -235,4 +241,44 @@ fn a_redirect_with_no_location_fails_the_merge() {
         assert!(!dir.join("moved").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The connections of a batch of small segments, which fans out to 4 requests for each of its 4 workers. It has no failed
+/// request.
+fn fan_out(command: Command, name: &str) -> usize {
+    let (port, seen) = origin();
+    let dir = std::env::temp_dir().join(format!("boltcutter-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut child, mut stdin, mut events) = start(command);
+    let segments: Vec<Value> = (0..4000)
+        .map(|i| json!({"index": i, "url": format!("http://127.0.0.1:{port}/small"), "path": dir.join(i.to_string())}))
+        .collect();
+    let job = json!({"workers": 4, "default_workers": true, "ceiling": 64, "segmented": true, "tuning": tuning(),
+        "segments": segments});
+    writeln!(stdin, "{}", json!({"id": 1, "job": job})).unwrap();
+    assert_eq!(events.find(|event| event["ev"] != "file").unwrap(), json!({"ev": "done", "job": 1, "ok": true}));
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+    // the origin numbers its connections
+    let connections = seen.lock().unwrap().iter().map(|(connection, _)| connection + 1).max().unwrap();
+    connections
+}
+
+/// A fan-out over HTTP/1 holds a connection for each request that runs at once, and no more.
+#[test]
+fn a_fan_out_over_http_1_opens_one_connection_per_request_at_once() {
+    let connections = fan_out(Command::new(BINARY), "fan");
+    // on a busy machine a connection may come back to its pool too late, which costs another
+    assert!((13..=24).contains(&connections), "{connections} connections for 16 requests at once");
+}
+
+/// A soft limit of open files below the need of a batch, as macOS has with many hosts, fails no request.
+#[cfg(unix)]
+#[test]
+fn a_low_soft_limit_of_open_files_fails_no_request() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "ulimit -Sn 16 && exec \"$0\"", BINARY]);
+    assert!(fan_out(command, "files") > 0);
 }

@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The running job and its id, which a grant line names.
@@ -205,11 +205,15 @@ type Kept = HashMap<(String, Option<String>), Vec<Client>>;
 
 /// Runs one job on the kept clients, building those it lacks; true when every file downloaded and nothing cancelled it.
 async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::cookie::Jar>, kept: &mut Kept) -> bool {
-    let (fan, adapts) = (job.fans(), job.adapts());
+    let (fan, adapts, spread) = (job.fans(), job.adapts(), job.spread());
     let workers = job.workers.max(1);
     let ceiling = job.ceiling.unwrap_or(workers).max(workers);
-    // one client, so one connection pool, per worker: a shared client puts every worker on one HTTP/2 connection
-    let count = if adapts { ceiling } else { workers };
+    // one client, so one connection pool, per connection: a shared client puts every worker on one HTTP/2 connection
+    let count = match (adapts, fan) {
+        (true, _) => ceiling,
+        (_, true) if !spread => ceiling.min(workers * job.tuning.fan_max_h1.max(1)),
+        _ => workers,
+    };
     // the jar of the clients holds only the cookies of this job, and those its responses set
     jar.clear();
     let mut anywhere = Vec::new();
@@ -234,8 +238,11 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
             let id = (key.clone(), seg.proxy.clone());
             let mut clients = earlier.remove(&id).unwrap_or_default();
             while clients.len() < count {
+                // over HTTP/1 a client above the workers runs one request at a time, so the connection of a dial that lost
+                // to the pool closes; one of the first clients may run several, and keeps their connections
+                let idle = if clients.len() < workers { usize::MAX } else { 1 };
                 let trust = trust.get_or_insert_with(|| load_trust(&job).unwrap_or_else(|m| fatal(m)));
-                clients.push(build_client(&job, trust, jar, seg.proxy.as_deref()).unwrap_or_else(|m| fatal(m)));
+                clients.push(build_client(&job, trust, jar, seg.proxy.as_deref(), idle).unwrap_or_else(|m| fatal(m)));
             }
             groups.push(clients[..count].to_vec());
             kept.insert(id, clients);
@@ -270,6 +277,8 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
         ceiling,
         extra,
         h1: AtomicBool::new(false),
+        host: OnceLock::new(),
+        spread: AtomicBool::new(spread),
         heads: job.hooks.then(Heads::default),
         netrc: job.netrc,
         merge: merger.clone(),
@@ -326,6 +335,21 @@ fn main() {
     run();
 }
 
+/// Raises the soft limit of open files: a batch from several hosts holds hundreds of connections, and macOS starts a
+/// process with a limit of 256.
+#[cfg(unix)]
+fn raise_file_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls get a valid rlimit that lives through them
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            // macOS takes no soft limit above 10240, also when the hard limit is unlimited
+            limit.rlim_cur = limit.rlim_cur.max(limit.rlim_max.min(10240));
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
 #[tokio::main]
 async fn run() {
     let _ = ON_END.set(end_running);
@@ -362,6 +386,8 @@ async fn run() {
             std::process::exit(2);
         }
     }
+    #[cfg(unix)]
+    raise_file_limit();
     let (send, mut jobs) = tokio::sync::mpsc::unbounded_channel::<(u64, Job, Arc<AtomicUsize>)>();
     std::thread::spawn(move || {
         // the share of the last job read: this thread reads the job line before any share line for it

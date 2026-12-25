@@ -129,10 +129,10 @@ pub struct Shared {
     sized: tokio::sync::Notify,
     starts: Mutex<Starts>,
     durations: Mutex<Vec<f64>>,
-    /// The free slots, lowest first: slot s runs on client s modulo the clients of its group, so a fan-out of f puts at most f
-    /// requests on each client.
+    /// The free slots, lowest first: slot s runs on client s modulo the clients of its group, so over HTTP/2 a fan-out
+    /// of f puts at most f requests on each client.
     free: Mutex<BTreeSet<usize>>,
-    /// The target of the controller, for the racers: a fixed count lowers none.
+    /// The clients that take requests under the controller, for the racers: a fixed count lowers none.
     target: AtomicUsize,
     /// The clients, as (group, client), that finished a segment, so whose connection is open.
     open: Mutex<HashSet<(usize, usize)>>,
@@ -383,13 +383,26 @@ impl Coordinator {
     /// Sets the count of the controller, for the coordinator and for the racers.
     fn set_target(&mut self, target: usize) {
         self.target = target;
-        self.s.target.store(target, Ordering::Relaxed);
+        self.s.target.store(self.clients(), Ordering::Relaxed);
     }
 
     /// The most connections the batch may hold now: its workers and its share of the run budget, up to the ceiling.
     fn conns(&self) -> usize {
         let ctx = &self.s.ctx;
         ctx.ceiling.min(self.workers.saturating_add(ctx.extra.load(Ordering::Relaxed)))
+    }
+
+    /// The clients of a group that take requests. Over HTTP/1 each request has a client of its own: wreq races the pool
+    /// against a dial, and a dial that loses still opens its connection, so clients with several requests hold more
+    /// connections than requests. Not with several hosts: each client would keep a connection to each of them, mostly
+    /// idle, and a server resets the congestion window of an idle connection.
+    fn clients(&self) -> usize {
+        let ctx = &self.s.ctx;
+        if ctx.h1.load(Ordering::Relaxed) && !ctx.spread.load(Ordering::Relaxed) {
+            self.limit()
+        } else {
+            self.target
+        }
     }
 
     fn window(&self) -> usize {
@@ -413,6 +426,7 @@ impl Coordinator {
     /// Start the queued work while less runs than the limit. The window stages more work than the limit, so the free
     /// slots alone would not hold a lowered target. A segment that waits for an open client holds back nothing behind it.
     fn launch(&mut self) {
+        let h1 = self.s.ctx.h1.load(Ordering::Relaxed);
         let mut at = 0;
         while at < self.waiting.len() {
             let (slot, again) = {
@@ -425,17 +439,16 @@ impl Coordinator {
                     Some(&Work::Part(i, _) | &Work::PartRace(i, _, _)) => (i, false, false),
                     None => return,
                 };
-                // the requests go to the first target clients of each block of n slots, so that a count above the
-                // target holds no connection; a hedge goes to another client than its first racer when one is free
+                // the requests go to the first t clients of each block of n slots, so that a count above it holds no
+                // connection; a hedge goes to another client than its first racer when one is free
                 let group = self.s.client_of[i];
                 let n = self.s.groups[group].len();
-                let t = self.target.min(n);
+                let t = self.clients().min(n);
                 // requests that meet no open connection open one each, also over HTTP/2, so the first goes alone; a
                 // segment that a racer gave back waits for an open one, which over HTTP/1 only the first block has
                 let open = lock(&self.s.open);
                 let is_open = |s: usize| open.contains(&(group, s % n));
                 let again = again && (0..t).any(is_open);
-                let h1 = self.s.ctx.h1.load(Ordering::Relaxed);
                 let ready = |s: &usize| if again { is_open(*s) && (*s < n || !h1) } else { is_open(*s) || *s < n };
                 let pick = |avoid: Option<usize>| {
                     (0..self.slots)
@@ -457,6 +470,10 @@ impl Coordinator {
                 self.first_slot[i] = slot;
             }
             tokio::spawn(async move {
+                // the connection of the request that freed the slot goes back to its pool in a task of its own
+                if h1 {
+                    tokio::task::yield_now().await;
+                }
                 let end = match work {
                     Work::Race(i, hedge) => (Some(i), s.race(i, hedge, slot).await),
                     Work::Part(i, tail) => (None, s.tail_part(i, &tail, slot, None).await),
@@ -1073,6 +1090,81 @@ mod tests {
         }
     }
 
+    /// Over HTTP/1 a request lets the tasks that wait already run first: one of them puts the connection of the last
+    /// request back in the pool.
+    #[tokio::test]
+    async fn a_request_over_http_1_starts_after_the_tasks_before_it() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for h1 in [true, false] {
+            let segments = segments(1, held.local_addr().unwrap().port(), &scratch(&format!("yield-{h1}")));
+            let ctx = Arc::new(crate::fetch::tests::ctx());
+            ctx.h1.store(h1, Ordering::Relaxed);
+            let clients = vec![vec![crate::fetch::tests::client()]];
+            let mut c = coordinator(ctx.clone(), clients, vec![0], segments, 1, false, false);
+            c.submit(1);
+            let s = c.s.clone();
+            let started = tokio::spawn(async move { s.starts.lock().unwrap().at[0].is_some() });
+            assert_eq!(started.await.unwrap(), !h1);
+            ctx.cancel.set();
+        }
+    }
+
+    /// Over HTTP/1 a fan-out runs on more clients than the target of the controller: a failing try on one of them is
+    /// tried again there, and only the end of the fan-out gives its segment back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_try_of_a_fan_out_above_the_target_tries_again() {
+        let (asked, refusing) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (count, refuse) = (asked.clone(), refusing.clone());
+        let port = answering(move |_, stream| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if !refuse.swap(false, Ordering::SeqCst) {
+                let _ = std::io::Write::write_all(
+                    stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata",
+                );
+            }
+        });
+        let dir = scratch("fan-retry");
+        let mut ctx = crate::fetch::tests::ctx();
+        (ctx.ceiling, ctx.tuning.retry_wait, ctx.tuning.hedge_min_wait) = (64, 0.2, 60.0);
+        let clients = vec![(0..64).map(|_| crate::fetch::tests::client()).collect()];
+        let mut c = coordinator(Arc::new(ctx), clients, vec![0; 400], segments(400, port, &dir), 16, true, true);
+        assert!(c.run().await);
+        assert_eq!((c.target, c.fan, c.clients()), (16, 4, 64));
+        fs::remove_file(dir.join("0.mp4")).unwrap();
+        c.s.done[0].clear();
+        c.s.open.lock().unwrap().insert((0, 40));
+        asked.store(0, Ordering::SeqCst);
+        refusing.store(true, Ordering::SeqCst);
+        let began = Instant::now();
+        assert!(matches!(c.s.race(0, false, 40).await, End::Wrote(4)));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert!(began.elapsed() >= Duration::from_millis(200), "no wait before the second try");
+        assert_eq!(c.s.ctx.errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// The segments of one host redirect to another host each, or not: a fan-out over HTTP/1 with a second host stays on
+    /// the clients of the workers, which keep their connections to each host busy.
+    #[tokio::test]
+    async fn a_fan_out_from_several_hosts_stays_on_the_clients_of_its_workers() {
+        let edges = [serving_with(|_| {}), serving_with(|_| {})];
+        for (hosts, clients) in [(1, 16), (2, 4)] {
+            let front = answering(move |request, stream| {
+                let i: usize = request["get /".len()..].split(' ').next().unwrap().parse().unwrap();
+                let to = format!("Location: http://127.0.0.1:{}/{i}", edges[i % hosts]);
+                let head = format!("HTTP/1.1 302 Found\r\n{to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = std::io::Write::write_all(stream, head.as_bytes());
+            });
+            let mut ctx = crate::fetch::tests::ctx();
+            (ctx.ceiling, ctx.prepared) = (16, true); // send() follows the redirects itself
+            let dir = scratch(&format!("hosts-{hosts}"));
+            let group = vec![(0..16).map(|_| crate::fetch::tests::client()).collect()];
+            let mut c = coordinator(Arc::new(ctx), group, vec![0; 200], segments(200, front, &dir), 4, false, true);
+            assert!(c.run().await);
+            assert_eq!((c.target, c.fan, c.clients()), (4, 4, clients), "{hosts} hosts");
+        }
+    }
+
     /// The server closes each connection above 6: the requests that a climb puts above it end on the open ones, and
     /// none retries on its refused connection until it gives up.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1259,7 +1351,7 @@ mod tests {
             let dir = scratch(&format!("fan-{fan}"));
             let mut ctx = crate::fetch::tests::ctx();
             ctx.tuning.fan_bytes = 16;
-            let clients = vec![vec![crate::fetch::tests::client(); 2]];
+            let clients = vec![(0..8).map(|_| crate::fetch::tests::client()).collect()];
             assert!(run(Arc::new(ctx), clients, vec![0; 60], segments(60, port, &dir), 2, false, fan).await);
             let most = most.load(Ordering::SeqCst);
             // HTTP/1 here: 4 per worker
@@ -1314,7 +1406,7 @@ mod tests {
         }
         let mut ctx = crate::fetch::tests::ctx();
         ctx.tuning.fan_bytes = 1 << 10;
-        let clients = vec![vec![crate::fetch::tests::client(); 2]];
+        let clients = vec![vec![crate::fetch::tests::client(); 8]];
         assert!(run(Arc::new(ctx), clients, vec![0; 140], segments, 2, false, true).await);
         let most = most.load(Ordering::SeqCst);
         assert!((3..=8).contains(&most), "{most} requests at once from 2 workers");
@@ -1997,8 +2089,10 @@ mod tests {
         (c.target, c.fan) = (7, 16);
         assert_eq!(c.limit(), 112, "HTTP/2: each connection of a climb takes the fan-out");
         (c.target, c.fan) = (4, 4);
+        assert_eq!(c.clients(), 4, "HTTP/2: the fan-out shares the connections of the 4 workers");
         c.s.ctx.h1.store(true, Ordering::Relaxed);
         assert_eq!(c.limit(), 7, "HTTP/1: the 4 workers and a share of 3");
+        assert_eq!(c.clients(), 7, "HTTP/1: a client for each request");
         c.s.ctx.extra.store(100, Ordering::Relaxed);
         assert_eq!(c.limit(), 10, "the ceiling");
     }

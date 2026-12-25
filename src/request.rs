@@ -5,7 +5,7 @@ use crate::job::{emit, lock, Fail, Flag, Grants, Segment, Tuning};
 use crate::merge::Merger;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use wreq::header::HeaderMap;
 
@@ -102,6 +102,10 @@ pub struct Ctx {
     pub extra: Arc<AtomicUsize>,
     /// A response of this job came over HTTP/1, so each request in flight holds a connection of its own.
     pub h1: AtomicBool,
+    /// The host of the first response.
+    pub host: OnceLock<String>,
+    /// The segments come from more than one host, by their URLs or after a redirect, or go through several proxies.
+    pub spread: AtomicBool,
     /// The response heads that wait for the verdict of the response hooks, for a requests session that has any.
     pub heads: Option<Heads>,
     /// See Job::netrc.
@@ -754,6 +758,8 @@ pub(crate) mod tests {
             ceiling: usize::MAX,
             extra: Arc::new(AtomicUsize::new(usize::MAX)),
             h1: AtomicBool::new(false),
+            host: OnceLock::new(),
+            spread: AtomicBool::new(false),
             heads: None,
             netrc: HashMap::new(),
             merge: None,
