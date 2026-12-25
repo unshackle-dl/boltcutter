@@ -239,6 +239,9 @@ pub(crate) mod tests {
         Longer,
         /// The first bytes, then the end of the connection.
         Cut(u64),
+        /// A range of at most the first count of bytes, with no Content-Length, and the end of the connection after the
+        /// second count of them.
+        Capped(u64, u64),
         /// No answer at all on a connection it accepts.
         Hang,
         /// The head after 1.5 s, then the body at once.
@@ -313,6 +316,7 @@ pub(crate) mod tests {
                     let body = version(&body, answer);
                     let size = body.len() as u64;
                     let (from, to) = range.map_or((0, size - 1), |(a, b)| (a, b.unwrap_or(size - 1).min(size - 1)));
+                    let to = if let Serve::Capped(cap, _) = answer { (to + 1).min(from + cap) - 1 } else { to };
                     match answer {
                         Serve::Hang => return std::thread::sleep(Duration::from_secs(60)),
                         Serve::Late => std::thread::sleep(Duration::from_millis(1500)),
@@ -327,6 +331,9 @@ pub(crate) mod tests {
                         _ if range.is_none() => format!(
                             "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
                         ),
+                        Serve::Capped(..) => format!(
+                            "HTTP/1.1 206 X\r\nContent-Range: bytes {from}-{to}/{size}\r\nConnection: close\r\n\r\n"
+                        ),
                         _ => format!(
                             "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Range: bytes {from}-{to}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             to - from + 1
@@ -337,10 +344,12 @@ pub(crate) mod tests {
                     }
                     let data = if matches!(answer, Serve::Raw(_)) { &body } else { &body[from as usize..=to as usize] };
                     let fast = match answer {
-                        Serve::Crawl(after) | Serve::Cut(after) => (after as usize).min(data.len()),
+                        Serve::Crawl(after) | Serve::Cut(after) | Serve::Capped(_, after) => {
+                            (after as usize).min(data.len())
+                        }
                         _ => data.len(),
                     };
-                    if stream.write_all(&data[..fast]).is_err() || matches!(answer, Serve::Cut(_)) {
+                    if stream.write_all(&data[..fast]).is_err() || matches!(answer, Serve::Cut(_) | Serve::Capped(..)) {
                         return;
                     }
                     for piece in data[fast..].chunks(4096) {

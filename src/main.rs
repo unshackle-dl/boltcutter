@@ -631,6 +631,29 @@ mod tests {
         }
     }
 
+    /// A server caps the length of each range: the rest of a part is a new request, not a failure. One cut before the
+    /// end it named fails, and so does a range below the smallest request, whose requests would never end when empty.
+    #[tokio::test]
+    async fn a_part_goes_on_after_a_capped_range_and_fails_after_a_cut_or_tiny_one() {
+        let starts = |list: &[u64]| list.iter().copied().map(Some).collect::<Vec<_>>();
+        for (at, answer, times, attempts, asked) in [
+            (0..40, Serve::Capped(4, 4), usize::MAX, 1, starts(&[0, 0, 4, 8, 10, 14, 18, 20, 24, 28, 30, 34, 38])),
+            (10..11, Serve::Capped(4, 2), 1, 1, starts(&[0, 0, 10, 12])),
+            (0..6, Serve::Capped(3, 3), usize::MAX, 2, starts(&[0, 0, 3, 6])),
+            (10..11, Serve::Capped(0, 0), 2, 2, starts(&[0, 0, 10, 10, 10])),
+        ] {
+            let mut ctx = in_tens();
+            (ctx.tuning.max_attempts, ctx.tuning.min_request_chunk) = (attempts, 4);
+            let plan = move |start: Option<u64>, nth| match start {
+                Some(s) if at.contains(&s) && nth < times => answer,
+                _ => Serve::Fast,
+            };
+            let (ok, file, starts) = forty(ctx, true, plan).await;
+            assert!(ok && file.unwrap() == *body(40), "{answer:?}: {starts:?}");
+            assert_eq!(starts, asked, "{answer:?}");
+        }
+    }
+
     /// A failure that a retry would repeat ends the file: no sequential download follows the parts, and the partial
     /// stays for the next run. The same holds for the request that asks for the size.
     #[tokio::test]

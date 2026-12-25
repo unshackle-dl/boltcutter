@@ -635,6 +635,11 @@ impl<'a> Transfer<'a> {
         }
         if let (Some((offset, end)), Some(last)) = (self.piece.map(|p| p.range()), chunk_end) {
             let expected = end - offset + 1;
+            // a range that the server capped is no failure, except below the floor: requests of a few bytes are slower
+            // than one for the whole file, and empty ones never end
+            let answered = head.content_range.as_deref().and_then(parse_content_range).map_or(last, |(_, e, _)| e);
+            let floor = offset + self.secured + self.ctx.tuning.min_request_chunk;
+            let last = if answered + 1 >= floor { last.min(answered) } else { last };
             if written < last - offset + 1 {
                 return Err(Fail::io(format!("Failed to read part {offset}-{end}: got {written}/{expected}")));
             }
