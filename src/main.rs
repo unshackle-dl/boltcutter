@@ -274,6 +274,7 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
         mounts: job.mounts,
         errors: AtomicU32::new(0),
         limited: AtomicU32::new(0),
+        repeated: AtomicBool::new(false),
         ceiling,
         extra,
         h1: AtomicBool::new(false),

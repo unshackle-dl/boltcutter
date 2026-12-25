@@ -327,10 +327,13 @@ struct Coordinator {
     target: usize,
     /// The requests in flight per worker; the most work that runs at once is target x fan.
     fan: usize,
-    /// The largest fan-out this batch may still take: 1 when the job does not allow one or after a failure.
+    /// The largest fan-out this batch may still take: 1 when the job does not allow one, or after a 429 or a burst of
+    /// failures.
     fan_cap: usize,
     /// Segments written when the fan-out last grew.
     fan_mark: usize,
+    /// Segments written when the current round of requests began, and the failures in it.
+    fan_seen: (usize, u32),
     remaining: VecDeque<usize>,
     pending: usize,
     /// The segments that came over the network and their bytes: a kept file says nothing about the server.
@@ -561,11 +564,19 @@ impl Coordinator {
 
     /// The fan-out for the average size of the segments that came over the network: enough requests per worker to keep
     /// fan_bytes in flight, at most fan_max_h2 on an HTTP/2 connection and, over HTTP/1, fan_max_h1 per worker and the
-    /// connections of the batch in all. It doubles once per round of requests at the current fan-out, drops at once,
-    /// and stays 1 after any failure with no progress.
-    fn adjust_fan(&mut self, errors: u32) {
+    /// connections of the batch in all. It doubles once per round of requests at the current fan-out and drops at
+    /// once. A server that refuses the load ends it for the batch: a 429, a burst of failures with no progress in one
+    /// round, or a segment that failed twice in a row (repeated), whose attempts would run out against the fan-out. A
+    /// lone failure changes nothing, nor do failures while there is no fan-out.
+    fn adjust_fan(&mut self, errors: u32, limited: u32, repeated: bool) {
         let t = &self.s.ctx.tuning;
-        if errors > 0 {
+        if self.wrote >= self.fan_seen.0 + self.limit() {
+            self.fan_seen = (self.wrote, 0);
+        }
+        if self.fan > 1 {
+            self.fan_seen.1 += errors;
+        }
+        if limited > 0 || repeated || self.fan_seen.1 >= t.adaptive_error_burst {
             self.fan_cap = 1;
         }
         let cap = if self.s.ctx.h1.load(Ordering::Relaxed) {
@@ -581,6 +592,14 @@ impl Coordinator {
             self.fan = want.min(self.fan * 2);
             self.fan_mark = self.wrote;
         }
+    }
+
+    /// Whether the controller may only lower the workers. Near the end there is too little work to judge a count by. Over
+    /// HTTP/1 a fan-out and more workers both add connections, so the fan-out decides alone, except to give back the
+    /// workers that failures took.
+    fn frozen(&self) -> bool {
+        self.remaining.len() < self.limit()
+            || (self.s.ctx.h1.load(Ordering::Relaxed) && self.fan > 1 && self.target >= self.workers)
     }
 
     /// Hand the running segments whose response shows them big to ranged parts on the idle workers, when the idle
@@ -781,11 +800,10 @@ impl Coordinator {
             let ctx = &self.s.ctx;
             let (errors, limited) = (ctx.errors.swap(0, Ordering::Relaxed), ctx.limited.swap(0, Ordering::Relaxed));
             self.erred |= errors > 0;
-            self.adjust_fan(errors);
+            let repeated = ctx.repeated.swap(false, Ordering::Relaxed);
+            self.adjust_fan(errors, limited, repeated);
             let (now, bytes, conns) = (self.now(), self.s.ctx.bytes.load(Ordering::Relaxed), self.conns());
-            // near the end there is too little work to judge a count by, and over HTTP/1 a fan-out and more workers both
-            // add connections, so the fan-out decides alone
-            let frozen = self.remaining.len() < self.limit() || (self.s.ctx.h1.load(Ordering::Relaxed) && self.fan > 1);
+            let frozen = self.frozen();
             if let Some(c) = &mut self.controller {
                 if let Some(m) = c.update(now, bytes, errors, limited, conns, frozen) {
                     emit(serde_json::json!({
@@ -888,6 +906,7 @@ fn coordinator(
         fan: 1,
         fan_cap,
         fan_mark: 0,
+        fan_seen: (0, 0),
         remaining: (0..n).collect(),
         pending: 0,
         wrote: 0,
@@ -1338,29 +1357,50 @@ mod tests {
         port
     }
 
+    /// The failures come once the fan-out has grown, and the requests at once count from segment 60 on, after them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn small_segments_run_more_requests_per_worker_unless_the_worker_count_was_given() {
-        for fan in [false, true] {
-            let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-            let (count, peak) = (now.clone(), most.clone());
-            let port = serving_with(move |_| {
-                peak.fetch_max(count.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+    async fn small_segments_run_more_requests_per_worker_unless_the_count_was_given_or_the_server_refuses_them() {
+        let cases = [
+            ("no failure", true, 200, 30..30, 0, true),
+            ("a given count", false, 200, 30..30, 0, false),
+            ("a lone failure", true, 503, 30..31, 1, true),
+            ("a burst", true, 503, 30..36, 1, false),
+            ("a segment refused twice", true, 503, 30..31, 2, false),
+            ("a 429", true, 429, 30..31, 1, false),
+        ];
+        for (name, fan, status, failing, times, more) in cases {
+            let (now, most, failed) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)), Mutex::new(vec![0; 100]));
+            let peak = most.clone();
+            let port = answering(move |request, stream| {
+                let i: usize = request["get /".len()..].split(' ').next().unwrap().parse().unwrap();
+                let at_once = now.fetch_add(1, Ordering::SeqCst) + 1;
+                if i >= 60 {
+                    peak.fetch_max(at_once, Ordering::SeqCst);
+                }
                 std::thread::sleep(Duration::from_millis(20));
-                count.fetch_sub(1, Ordering::SeqCst);
+                now.fetch_sub(1, Ordering::SeqCst);
+                let fails = failing.contains(&i) && {
+                    let mut failed = lock(&failed);
+                    failed[i] += 1;
+                    failed[i] <= times
+                };
+                let status = if fails { status } else { 200 };
+                let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata");
+                let _ = std::io::Write::write_all(stream, reply.as_bytes());
             });
-            let dir = scratch(&format!("fan-{fan}"));
+            let dir = scratch("fan-out");
             let mut ctx = crate::fetch::tests::ctx();
-            ctx.tuning.fan_bytes = 16;
+            (ctx.tuning.fan_bytes, ctx.tuning.retry_wait) = (16, 0.01);
             let clients = vec![(0..8).map(|_| crate::fetch::tests::client()).collect()];
-            assert!(run(Arc::new(ctx), clients, vec![0; 60], segments(60, port, &dir), 2, false, fan).await);
+            assert!(run(Arc::new(ctx), clients, vec![0; 100], segments(100, port, &dir), 2, false, fan).await);
             let most = most.load(Ordering::SeqCst);
             // HTTP/1 here: 4 per worker
-            assert!(if fan { (3..=8).contains(&most) } else { most <= 2 }, "fan {fan}: {most} requests at once");
+            assert!(if more { (3..=8).contains(&most) } else { most <= 2 }, "{name}: {most} requests at once");
         }
     }
 
     #[tokio::test]
-    async fn the_fan_out_doubles_per_round_up_to_its_caps_and_a_failure_ends_it() {
+    async fn the_fan_out_doubles_per_round_up_to_its_caps() {
         let dir = scratch("fan-steps");
         let make = |fan| {
             let clients = vec![vec![crate::fetch::tests::client(); 4]];
@@ -1369,10 +1409,10 @@ mod tests {
         let mut c = make(true);
         let round = |c: &mut Coordinator, wrote: usize, size: u64, errors: u32| {
             (c.wrote, c.total_bytes) = (wrote, wrote as u64 * size);
-            c.adjust_fan(errors);
+            c.adjust_fan(errors, 0, false);
             c.fan
         };
-        assert_eq!(round(&mut c, 3, 64 << 10, 0), 1, "before the first round");
+        assert_eq!(round(&mut c, 3, 64 << 10, 3), 1, "before the first round, with a burst that has no say yet");
         assert_eq!(round(&mut c, 4, 64 << 10, 0), 2);
         assert_eq!(round(&mut c, 8, 64 << 10, 0), 2, "within the second round");
         assert_eq!(round(&mut c, 12, 64 << 10, 0), 4);
@@ -1382,10 +1422,51 @@ mod tests {
         assert_eq!(round(&mut c, 200, 256 << 10, 0), 4, "bigger segments");
         c.s.ctx.h1.store(true, Ordering::Relaxed);
         assert_eq!(round(&mut c, 400, 16 << 10, 0), 4, "fan_max_h1");
-        assert_eq!(round(&mut c, 400, 16 << 10, 1), 1, "a failure");
-        assert_eq!(round(&mut c, 900, 16 << 10, 0), 1, "for the rest of the batch");
+        assert_eq!(round(&mut c, 400, 16 << 10, 1), 4, "a lone failure");
         assert_eq!(round(&mut make(true), 100, 1 << 20, 0), 1, "1 MiB segments");
         assert_eq!(round(&mut make(false), 100, 1 << 10, 0), 1, "a given worker count");
+    }
+
+    /// Each step is the segments written, the failures and 429s since the step before, whether a segment failed twice
+    /// in a row, and the fan-out after it. The batch is at 16 requests on each of 4 workers, so a round is 64 segments.
+    #[tokio::test]
+    async fn a_burst_a_repeated_failure_or_a_429_ends_the_fan_out_and_lone_failures_do_not() {
+        type Steps = &'static [(usize, u32, u32, bool, usize)];
+        let cases: [(&str, Steps); 5] = [
+            ("two failures per round", &[(100, 2, 0, false, 16), (163, 0, 0, false, 16), (164, 2, 0, false, 16)]),
+            ("a burst in one call", &[(100, 3, 0, false, 1), (900, 0, 0, false, 1)]),
+            ("a burst over several calls", &[(100, 1, 0, false, 16), (110, 1, 0, false, 16), (163, 1, 0, false, 1)]),
+            ("a segment that failed twice", &[(100, 1, 0, false, 16), (110, 1, 0, true, 1), (900, 0, 0, false, 1)]),
+            ("a 429", &[(100, 1, 1, false, 1), (900, 0, 0, false, 1)]),
+        ];
+        for (name, steps) in cases {
+            let dir = scratch("fan-failures");
+            let clients = vec![vec![crate::fetch::tests::client(); 4]];
+            let ctx = Arc::new(crate::fetch::tests::ctx());
+            let mut c = coordinator(ctx, clients, vec![0; 8], segments(8, 1, &dir), 4, false, true);
+            c.fan = 16;
+            for &(wrote, errors, limited, repeated, fan) in steps {
+                (c.wrote, c.total_bytes) = (wrote, wrote as u64 * (64 << 10));
+                c.adjust_fan(errors, limited, repeated);
+                assert_eq!(c.fan, fan, "{name}, {wrote} written");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fan_out_over_http1_freezes_the_worker_count_unless_failures_lowered_it() {
+        let dir = scratch("frozen");
+        let ctx = Arc::new(crate::fetch::tests::ctx());
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        let mut c = coordinator(ctx.clone(), clients, vec![0; 99], segments(99, 1, &dir), 4, true, true);
+        c.fan = 4;
+        assert!(!c.frozen(), "HTTP/2");
+        ctx.h1.store(true, Ordering::Relaxed);
+        assert!(c.frozen(), "HTTP/1");
+        c.target = 2;
+        assert!(!c.frozen(), "after a burst of failures");
+        c.remaining.truncate(3);
+        assert!(c.frozen(), "near the end");
     }
 
     /// The files that an earlier run left finish before any answer shows whether the server speaks HTTP/1: they start

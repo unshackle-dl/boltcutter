@@ -837,6 +837,9 @@ impl<'a> Transfer<'a> {
         if action == Action::Retry {
             // only a failure with no progress counts against the adaptive worker count
             self.ctx.errors.fetch_add(1, Ordering::Relaxed);
+            if tries > 1 {
+                self.ctx.repeated.store(true, Ordering::Relaxed);
+            }
             if fail.status == Some(429) {
                 self.ctx.limited.fetch_add(1, Ordering::Relaxed);
             }

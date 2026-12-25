@@ -96,6 +96,8 @@ pub struct Ctx {
     pub errors: AtomicU32,
     /// The 429 answers among those failures.
     pub limited: AtomicU32,
+    /// A file failed twice in a row with no progress since the fan-out last read this.
+    pub repeated: AtomicBool,
     /// The most connections a batch may hold, and its share of the run budget above its workers, which a line on stdin
     /// changes while it runs.
     pub ceiling: usize,
@@ -755,6 +757,7 @@ pub(crate) mod tests {
             mounts: Vec::new(),
             errors: std::sync::atomic::AtomicU32::new(0),
             limited: std::sync::atomic::AtomicU32::new(0),
+            repeated: AtomicBool::new(false),
             ceiling: usize::MAX,
             extra: Arc::new(AtomicUsize::new(usize::MAX)),
             h1: AtomicBool::new(false),
