@@ -369,6 +369,206 @@ fn only_one_whole_gzip_member_inflates() {
     assert_eq!(inflate(&mut gz(&[0; 101]), 100), Err(()));
 }
 
+#[test]
+fn the_length_that_a_gzip_body_names_does_not_change_the_verdict() {
+    let data = noise(1, 70_000);
+    let max = data.len() as u64;
+    let names = |len: u32| {
+        let mut body = gz(&data);
+        let at = body.len() - 4;
+        body[at..].copy_from_slice(&len.to_le_bytes());
+        body
+    };
+    let mut honest = names(70_000);
+    assert_eq!(inflate(&mut honest, max), Ok(true));
+    assert!(honest == data);
+    // exact buffers of a power of two make glibc give their pages back after each segment
+    let mut power = gz(&data[..1 << 16]);
+    assert_eq!(inflate(&mut power, max), Ok(true));
+    assert!(power.capacity() > power.len());
+    let mut empty = gz(b"");
+    assert_eq!(inflate(&mut empty, max), Ok(true));
+    assert!(empty.is_empty());
+    for (name, body) in [
+        ("too small", names(10)),
+        ("zero", names(0)),
+        ("too large", names(u32::MAX)),
+        ("a long member before a short one", [gz(&data), gz(b"b")].concat()),
+        ("a short member before a long one", [gz(b"a"), gz(&data)].concat()),
+        ("junk after it", [&gz(&data)[..], b"junk"].concat()),
+        ("cut", gz(&data)[..50_000].to_vec()),
+        ("the magic only", GZIP.to_vec()),
+    ] {
+        let mut b = body.clone();
+        assert_eq!(inflate(&mut b, max), Ok(false), "{name}");
+        assert!(b == body, "{name}");
+    }
+    for body in [gz(&data), names(10), names(0), names(u32::MAX), [gz(&data), gz(b"b")].concat()] {
+        assert_eq!(inflate(&mut body.clone(), max - 1), Err(()));
+    }
+}
+
+#[test]
+fn a_gzip_body_that_does_not_fit_inflated_waits_in_its_file_as_the_server_sent_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(settled());
+    let rt = runtime();
+    let _rt = rt.enter();
+    let dir = scratch("merge-gzip-budget");
+    let segments: Vec<Segment> = (0..5).map(|i| seg(&dir, i)).collect();
+    let mut data: Vec<Vec<u8>> = [1, 0, 3000, 3000, 5].iter().enumerate().map(|(i, &n)| vec![i as u8; n]).collect();
+    // a body that gzip shortens little fits by its growth, though both copies of it would not
+    data[1] = noise(1, 3000);
+    assert!(gz(&data[1]).len() > 2000);
+    // no file can take the place of a folder, so segment 3 stays in memory
+    fs::create_dir(dev_path(&segments[3].path)).unwrap();
+    let wait = |what: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !what() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        what()
+    };
+    let mut m = merge(&dir);
+    m.memory = 4000;
+    let merger = Merger::start(m, &segments).unwrap();
+    merger.deliver(1, held(&gz(&data[1])));
+    assert!(wait(&|| merger.waiting.load(Ordering::SeqCst) == 1));
+    assert_eq!(HELD.load(Ordering::SeqCst), 3000, "the inflated body, and its claim is gone");
+    merger.deliver(2, held(&gz(&data[2])));
+    assert!(wait(&|| merger.waiting.load(Ordering::SeqCst) == 2));
+    assert_eq!(HELD.load(Ordering::SeqCst), 3000);
+    assert_eq!(fs::read(&segments[2].path).unwrap(), gz(&data[2]));
+    merger.deliver(3, held(&gz(&data[3])));
+    assert!(wait(&|| merger.waiting.load(Ordering::SeqCst) == 3));
+    assert_eq!(HELD.load(Ordering::SeqCst), 6000);
+    merger.deliver(4, Held { buf: data[4].clone(), size: 0 });
+    assert!(wait(&|| merger.waiting.load(Ordering::SeqCst) == 4));
+    assert!(!segments[4].path.exists(), "a body with no gzip needs no more room");
+    // the end of the batch before segment 0 came: the next run takes each one from its file
+    assert!(!merger.finish());
+    assert_eq!(fs::read(&segments[2].path).unwrap(), gz(&data[2]));
+
+    let mut m = merge(&dir);
+    m.memory = 1;
+    let merger = Merger::start(m, &segments).unwrap();
+    for i in [1, 2, 4] {
+        merger.landed(i, segments[i].path.clone(), false);
+    }
+    fs::write(&segments[3].path, gz(&data[3])).unwrap();
+    merger.landed(3, segments[3].path.clone(), false);
+    merger.deliver(0, Held { buf: data[0].clone(), size: 0 });
+    assert!(merger.finish(), "a full budget does not stop the writer");
+    assert!(fs::read(dir.join("out.mp4")).unwrap() == data.concat());
+    assert!(settled());
+}
+
+#[test]
+fn a_body_that_inflates_beyond_the_limit_leaves_no_file_for_the_next_run() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(settled());
+    let rt = runtime();
+    let _rt = rt.enter();
+    let dir = scratch("merge-gzip-beyond");
+    let segments: Vec<Segment> = (0..2).map(|i| seg(&dir, i)).collect();
+    let start = || {
+        let mut m = merge(&dir);
+        m.memory = 20_000;
+        Merger::start(m, &segments).unwrap()
+    };
+    let wait = |what: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !what() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        what()
+    };
+    let mut beyond = gz(&vec![0; (1 << 20) + 1]);
+    let merger = start();
+    merger.deliver(1, held(&beyond));
+    assert!(wait(&|| merger.broken()), "the verdict waits for segment 0");
+    assert!(!merger.finish());
+    assert!(!segments[1].path.exists());
+
+    // one that names a length within the limit waits in its file, and goes with its verdict
+    let at = beyond.len() - 4;
+    beyond[at..].copy_from_slice(&500_000_u32.to_le_bytes());
+    let merger = start();
+    merger.deliver(1, held(&beyond));
+    assert!(wait(&|| segments[1].path.exists()));
+    merger.deliver(0, held(b"0"));
+    assert!(!merger.finish());
+    assert!(merger.broken() && !segments[1].path.exists());
+    assert!(settled());
+}
+
+#[test]
+fn a_gzip_file_at_the_cursor_goes_past_the_budget_only_with_no_other_job_on_its_way() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(settled());
+    let rt = runtime();
+    let _rt = rt.enter();
+    let dir = scratch("merge-gzip-cursor");
+    let segment = seg(&dir, 0);
+    let mut m = merge(&dir);
+    m.memory = 2000;
+    let merger = Merger::start(m, std::slice::from_ref(&segment)).unwrap();
+    let (tx, msgs) = mpsc::channel();
+    let out = Arc::new(File::open(dir.join("out.mp4")).unwrap());
+    let c = Copies { runtime: rt.handle().clone(), threads: 4, tx, out, work: merger.work.clone() };
+    fs::write(&segment.path, gz(&[5; 3000])).unwrap();
+    let mut q = Queue { jobs: 1, ..Queue::default() };
+    assert_eq!(c.place(&mut q, 0, Piece::File(segment.path.clone(), false), 0), None);
+    assert!(q.jobs == 1 && q.ready.contains_key(&0), "it did not wait");
+    q.jobs = 0;
+    let piece = q.ready.remove(&0).unwrap();
+    assert_eq!(c.place(&mut q, 0, piece, 0), None);
+    assert!(q.jobs == 1 && q.ready.is_empty(), "nothing else can free the budget");
+    q.take(msgs.recv().unwrap(), &merger.work);
+    assert!(matches!(&q.ready[&0], Piece::Read(_, held) if held.buf == [5; 3000]));
+    drop(q);
+    assert!(!merger.finish());
+}
+
+#[test]
+fn read_ahead_counts_the_inflated_length_of_a_gzip_file() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(settled());
+    let dir = scratch("merge-gzip-ahead");
+    if !maps(&dir) {
+        return;
+    }
+    let rt = runtime();
+    let _rt = rt.enter();
+    let _at_once = Set::on(&AT_ONCE);
+    let segments: Vec<Segment> = (0..8).map(|i| seg(&dir, i)).collect();
+    // no whole number of blocks, so it goes out as it is
+    let data = [5; 16_001];
+    let mut m = merge(&dir);
+    m.memory = 20_000;
+    m.aes = vec![Some((AES_KEY.to_owned(), AES_IV.to_owned())); 8];
+    let merger = Merger::start(m, &segments).unwrap();
+    merger.deliver(0, held(b"0"));
+    while merger.cursor.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for s in &segments[2..] {
+        fs::write(&s.path, gz(&data)).unwrap();
+        merger.landed(s.index, s.path.clone(), false);
+    }
+    let mut most = 0;
+    for _ in 0..100 {
+        most = most.max(HELD.load(Ordering::SeqCst));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(most.min(16_001), 16_001, "no file was read ahead");
+    assert!(most <= 20_000, "{most} bytes held");
+    merger.deliver(1, Held { buf: b"1".to_vec(), size: 0 });
+    assert!(merger.finish());
+    assert!(copied(&dir.join("out.mp4")));
+    assert!(fs::read(dir.join("out.mp4")).unwrap() == [&b"01"[..], &data.repeat(6)].concat());
+}
+
 const AES_KEY: &str = "000102030405060708090a0b0c0d0e0f";
 const AES_IV: &str = "101112131415161718191a1b1c1d1e1f";
 const AES_PLAIN: &str = "7365676d656e74207061796c6f6164206f6620666f7274792062797465732c207061646465642121";

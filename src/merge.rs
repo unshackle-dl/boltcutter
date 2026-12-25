@@ -2,13 +2,13 @@
 //!
 //! A finished segment waits in memory until the writer reaches it. The segments in memory share one byte budget per
 //! process: a body that does not fit when its response arrives goes to its segment file, as in a batch with no merge,
-//! and the writer reads that file back at its turn. So no segment waits for memory. Before the writer, on a blocking
-//! thread, a segment whose body is one whole gzip member is inflated and then decrypted: CENC with the init of the job,
-//! which sends a kids event with the KIDs of each traf, or AES-128-CBC with its own key and IV. In a merge that does not
-//! decrypt CENC, a PIFF senc box (Smooth Streaming) becomes a senc box. The writer
-//! sends its cursor and length in a merged event about every 5 s. With keep, the bytes are on disk before that event,
-//! and a failed or cancelled batch leaves each finished segment that the output does not hold in its segment file, a
-//! decrypted one as <segment>.clear.
+//! and the writer reads that file back at its turn; a gzip body that does not fit inflated goes there too. So no
+//! segment waits for memory. Before the writer, on a blocking thread, a segment whose body is one whole gzip member is
+//! inflated and then decrypted: CENC with the init of the job, which sends a kids event with the KIDs of each traf, or
+//! AES-128-CBC with its own key and IV. In a merge that does not decrypt CENC, a PIFF senc box (Smooth Streaming)
+//! becomes a senc box. The writer sends its cursor and length in a merged event about every 5 s. With keep, the bytes
+//! are on disk before that event, and a failed or cancelled batch leaves each finished segment that the output does not
+//! hold in its segment file, a decrypted one as <segment>.clear.
 
 use crate::cenc::{children, fourcc, hex, refuse, Aes, Init, Keys, Refusal, PIFF_SENC};
 use crate::decrypt::{emit_refused, key16, moofs, unhex, HEAD_MAX};
@@ -59,6 +59,12 @@ pub struct Merge {
 static HELD: AtomicU64 = AtomicU64::new(0);
 static BUDGET: AtomicU64 = AtomicU64::new(0);
 
+/// Takes n bytes of the budget, when they fit.
+fn take(n: u64) -> bool {
+    let budget = BUDGET.load(Ordering::Relaxed);
+    HELD.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| held.checked_add(n).filter(|&h| h <= budget)).is_ok()
+}
+
 /// A segment body in memory, which holds its bytes of the budget until it drops.
 pub struct Held {
     pub buf: Vec<u8>,
@@ -68,17 +74,24 @@ pub struct Held {
 impl Held {
     /// A body of n bytes, when they fit in the budget.
     pub fn new(n: u64) -> Option<Held> {
-        let budget = BUDGET.load(Ordering::Relaxed);
-        HELD.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| held.checked_add(n).filter(|&h| h <= budget))
-            .ok()?;
-        Some(Held { buf: Vec::with_capacity(usize::try_from(n).unwrap_or_default()), size: n })
+        take(n).then(|| Held { buf: Vec::with_capacity(usize::try_from(n).unwrap_or_default()), size: n })
     }
 
-    /// The budget counts the bytes the body has now: an inflated body can go over it, which then takes no new body.
+    /// Takes n more bytes of the budget for the body; false when they do not fit.
+    fn claim(&mut self, n: u64) -> bool {
+        let fits = take(n);
+        if fits {
+            self.size += n;
+        }
+        fits
+    }
+
+    /// The budget counts the bytes the body has now: the one body that the writer waits for can go over it, which then
+    /// takes no new body.
     fn settle(&mut self) {
         let now = self.buf.len() as u64;
-        HELD.fetch_add(now, Ordering::Relaxed);
-        HELD.fetch_sub(self.size, Ordering::Relaxed);
+        // one step, so that no other body sees this one counted twice; it wraps for a body that got shorter
+        HELD.fetch_add(now.wrapping_sub(self.size), Ordering::Relaxed);
         self.size = now;
     }
 }
@@ -146,6 +159,8 @@ impl Work {
     /// Segment i as the output takes it; true when its bytes differ from the body the server sent.
     fn process(&self, i: usize, buf: &mut Vec<u8>) -> Result<bool, Stop> {
         let mut changed = inflate(buf, self.inflate_max).map_err(|()| {
+            // a file that stays fails every later run, which would not request the segment again
+            let _ = fs::remove_file(&self.paths[i]);
             Stop::Failed(Fail::io(format!("Segment {} inflates beyond {} bytes", self.name(i), self.inflate_max)))
         })?;
         changed |= self.convert(i, buf)?;
@@ -285,17 +300,45 @@ impl Work {
                 (false, true) if held.buf.starts_with(&GZIP) => continue,
                 (false, _) => self.paths[i].clone(),
             };
-            let part = dev_path(&path);
-            if fs::write(&part, &held.buf).and_then(|()| fs::rename(&part, &path)).is_err() {
-                let _ = fs::remove_file(&part);
-            }
+            store(&path, &held.buf);
         }
     }
+}
+
+/// Writes a finished segment to its file, which has its name only once it is whole; false when that failed.
+fn store(path: &Path, body: &[u8]) -> bool {
+    let part = dev_path(path);
+    let stored = fs::write(&part, body).and_then(|()| fs::rename(&part, path)).is_ok();
+    if !stored {
+        let _ = fs::remove_file(&part);
+    }
+    stored
 }
 
 /// The name of a segment once a merge or unshackle decrypted it, as segment_store.decrypted names it.
 pub fn clear_path(path: &Path) -> PathBuf {
     path.with_extension("clear")
+}
+
+/// The length that a body with the gzip magic names in its last 4 bytes, 0 for any other body and for a length over
+/// max: such a body never inflates, so it needs no memory.
+fn named(body: &[u8], max: u64) -> u64 {
+    match body.last_chunk().map(|end| u64::from(u32::from_le_bytes(*end))) {
+        Some(len) if len <= max && body.starts_with(&GZIP) => len,
+        _ => 0,
+    }
+}
+
+/// named of a segment file, 0 for one that does not read.
+fn named_in(path: &Path, max: u64) -> u64 {
+    let ends = File::open(path).and_then(|mut file| {
+        let mut ends = [0; 7];
+        file.read_exact(&mut ends[..3])?;
+        file.seek(SeekFrom::End(-4))?;
+        file.read_exact(&mut ends[3..])?;
+        Ok(ends)
+    });
+    ends.map_or(0, |ends| named(&ends, max))
 }
 
 /// Inflates in place a body that is one whole gzip member, which a CDN can send with no Content-Encoding, as
@@ -306,12 +349,18 @@ fn inflate(buf: &mut Vec<u8>, max: u64) -> Result<bool, ()> {
         return Ok(false);
     }
     let mut member = flate2::bufread::GzDecoder::new(&buf[..]);
-    let mut out = Vec::new();
-    if (&mut member).take(max.saturating_add(1)).read_to_end(&mut out).is_err() {
+    // one whole member names its length, so any byte past that only counts towards max
+    let named = named(buf, max);
+    // a power of two above the length: glibc gives the heap of exact buffers back after each segment, and then every
+    // page faults again
+    let mut out = Vec::with_capacity((usize::try_from(named).unwrap_or_default() + 1).next_power_of_two());
+    if (&mut member).take(named).read_to_end(&mut out).is_err() {
         return Ok(false);
     }
-    if out.len() as u64 > max {
-        return Err(());
+    match io::copy(&mut (&mut member).take((max - named).saturating_add(1)), &mut io::sink()) {
+        Ok(0) => {}
+        Ok(more) if more > max - named => return Err(()),
+        _ => return Ok(false),
     }
     if !member.into_inner().is_empty() {
         return Ok(false);
@@ -543,13 +592,20 @@ impl Merger {
         }
     }
 
-    /// Hands the body of segment i to the writer after it is processed on a blocking thread.
+    /// Hands the body of segment i to the writer after it is processed on a blocking thread. A gzip body that does not
+    /// fit in the budget inflated goes to its segment file, which the writer inflates at its turn.
     pub fn deliver(&self, i: usize, held: Held) {
         self.landed[i].store(true, Ordering::SeqCst);
         let Some(tx) = lock(&self.tx).clone() else { return };
         let work = self.work.clone();
         tokio::task::spawn_blocking(move || {
             let mut held = held;
+            // the body as it came is in memory beside the inflated one only while it inflates, so the growth is enough
+            let growth = named(&held.buf, work.inflate_max).saturating_sub(held.buf.len() as u64);
+            if growth > 0 && !held.claim(growth) && store(&work.paths[i], &held.buf) {
+                let _ = tx.0.send(Msg::Piece(i, Piece::File(work.paths[i].clone(), false)));
+                return;
+            }
             match work.process(i, &mut held.buf) {
                 Ok(changed) => {
                     held.settle();
@@ -714,7 +770,7 @@ impl Copies {
     }
 
     /// Gives segment i its reserved range at end of the output and a thread that copies it there: the length of the
-    /// range, or None when it waits for a thread or for its length, or failed.
+    /// range, or None when it waits for a thread, for memory or for its length, or failed.
     fn place(&self, q: &mut Queue, i: usize, piece: Piece, end: u64) -> Option<u64> {
         if q.jobs >= self.threads {
             q.ready.insert(i, piece);
@@ -733,7 +789,13 @@ impl Copies {
             }
         };
         let Some(len) = len else {
-            // the segment at the cursor goes past the budget, as one that the writer alone reads does
+            // the segment at the cursor goes past the budget, as one that the writer alone reads does, but a gzip body
+            // can be far larger inflated: only one at a time goes past it
+            let inflated = if let Piece::File(path, _) = &piece { named_in(path, self.work.inflate_max) } else { 0 };
+            if inflated > 0 && q.jobs > 0 && HELD.load(Ordering::Relaxed) + inflated > BUDGET.load(Ordering::Relaxed) {
+                q.ready.insert(i, piece);
+                return None;
+            }
             self.read(i, piece, Held { buf: Vec::new(), size: 0 });
             q.jobs += 1;
             return None;
@@ -764,7 +826,11 @@ impl Copies {
                 _ => None,
             })
             .take(free - read)
-            .map_while(|(i, path)| Some((i, Held::new(crate::job::file_len(path))?)))
+            .map_while(|(i, path)| {
+                let len = crate::job::file_len(path);
+                let mut held = Held::new(len)?;
+                held.claim(named_in(path, self.work.inflate_max).saturating_sub(len)).then_some((i, held))
+            })
             .collect();
         for (i, held) in ahead {
             if let Some(piece) = q.ready.remove(&i) {
