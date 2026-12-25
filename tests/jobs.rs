@@ -32,7 +32,10 @@ fn serve(mut stream: TcpStream, connection: usize, seen: &Seen) {
             continue;
         }
         seen.lock().unwrap().push((connection, path.clone()));
-        let (status, body) = body(&path).map_or(("404 Not Found", ""), |b| ("200 OK", b));
+        let (status, body) = match path.as_str() {
+            "/moved" => ("302 Found", "<html>moved</html>"),
+            path => body(path).map_or(("404 Not Found", ""), |b| ("200 OK", b)),
+        };
         let reply = if path == "/capped" {
             let end = body.len().min(from + 5);
             let range = format!("bytes {from}-{}/{}", end - 1, body.len());
@@ -47,7 +50,8 @@ fn serve(mut stream: TcpStream, connection: usize, seen: &Seen) {
     }
 }
 
-/// A loopback HTTP/1.1 origin that keeps its connections open. It takes no range but for /capped, 5 bytes at a time.
+/// A loopback HTTP/1.1 origin that keeps its connections open. It takes no range but for /capped, 5 bytes at a time, and
+/// /moved is a redirect with no Location.
 fn origin() -> (u16, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -172,5 +176,45 @@ fn a_request_never_goes_past_a_proxy_of_an_odd_scheme() {
         let _ = std::fs::remove_file(&path);
         assert_eq!(seen.lock().unwrap().len(), 0, "{proxy} was not used");
         assert!(failure["message"].as_str().unwrap().contains("proxy"), "{proxy}: {failure}");
+    }
+}
+
+/// The page of a redirect that names no target is no segment: the batch fails and the page stays out of the merge.
+#[test]
+fn a_redirect_with_no_location_fails_the_merge() {
+    let (port, _) = origin();
+    for prepared in [true, false] {
+        let dir = std::env::temp_dir().join(format!("boltcutter-moved-{prepared}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let segments: Vec<Value> = (["0", "moved", "1"].iter().enumerate())
+            .map(|(i, p)| json!({"index": i, "url": format!("http://127.0.0.1:{port}/{p}"), "path": dir.join(p)}))
+            .collect();
+        let out = dir.join("out");
+        let merge = json!({"output": out, "inflate_max": 1 << 20, "memory": 1 << 20});
+        let job = json!({"workers": 1, "segmented": true, "prepared": prepared, "tuning": tuning(), "segments": segments,
+            "merge": merge});
+        let mut child = Command::new(env!("CARGO_BIN_EXE_boltcutter"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the built binary starts");
+        // the end of stdin ends the process, so it stays open until the job is done
+        writeln!(child.stdin.as_mut().unwrap(), "{}", json!({"id": 1, "job": job})).unwrap();
+        let mut events = Vec::new();
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            events.push(serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+            if events.last().unwrap()["ev"] == "done" {
+                break;
+            }
+        }
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        let error = events.iter().find(|event| event["ev"] == "error").expect("no error event");
+        assert_eq!((&error["index"], &error["status"]), (&json!(1), &json!(302)));
+        assert_eq!(events.last().unwrap()["ok"], false);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "first");
+        assert!(!dir.join("moved").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

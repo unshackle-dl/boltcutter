@@ -236,7 +236,7 @@ impl Head {
         !self.codings.is_empty()
     }
 
-    /// The failure of an error status.
+    /// The failure of an error status, or of a redirect that was not followed: its body is no media.
     fn failure(&self) -> Fail {
         let canonical = self.status.canonical_reason().unwrap_or("");
         Fail {
@@ -430,7 +430,7 @@ impl<'a> Transfer<'a> {
             _ => {}
         }
         self.known_total = ans.total;
-        if status >= 400 {
+        if status >= 300 {
             return Err(head.failure());
         }
         if ans.verdict == Verdict::Reject {
