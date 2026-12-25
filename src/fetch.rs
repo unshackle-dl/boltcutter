@@ -928,7 +928,7 @@ async fn run(mut transfer: Transfer<'_>) -> Result<Option<u64>, Fail> {
 }
 
 /// What probe() found: a file for ranged parts, by its complete length, or one for whole(), with the answer that holds
-/// all of it: None for a job with a Range of its own, any other answer or a stop.
+/// all of it: None for a job with a Range of its own, any other answer, failed requests or a stop.
 pub enum Probe {
     Parts(u64),
     File(Option<wreq::Response>),
@@ -936,7 +936,9 @@ pub enum Probe {
 
 /// The first request of a single URL. Its Range ends where a file gets ranged parts, so the answer of a smaller file
 /// is the file. One that holds less is not used: a server may cap only the requests with a Range. The body stays
-/// unread: that of a file for parts is dropped, which ends an HTTP/1 connection. Only a fatal failure is an error.
+/// unread: that of a file for parts is dropped, which ends an HTTP/1 connection. After a failure one request with no
+/// Range goes out, since a server may fail each one with a Range. Its answer is the file, unless that is large enough
+/// for parts and the Range works the second time. Only a fatal failure is an error.
 pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) -> Result<Probe, Fail> {
     let last = ctx.tuning.range_parallel_min_size.saturating_sub(1);
     let mut hdrs = request_headers(ctx, seg);
@@ -947,27 +949,63 @@ pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) ->
     set_header(&mut hdrs, "Range", format!("bytes=0-{last}"));
     let stop = Stop::new(&ctx.cancel);
     let ask = |client| send(client, ctx, seg.index, &seg.url, &hdrs);
-    let probed = async {
-        let mut first = Box::pin(ask(client));
-        // no other request shows how fast this server answers, so a second one waits for the floor of the slow rule
-        tokio::select! {
-            r = &mut first => r,
-            () = tokio::time::sleep(Duration::from_secs_f64(ctx.tuning.hedge_min_wait)), if ctx.grants.is_none() => {
-                let mut second = Box::pin(ask(other));
-                tokio::select! {
-                    r = &mut first => if r.is_ok() { r } else { second.await },
-                    r = &mut second => if r.is_ok() { r } else { first.await },
+    // a later request may get another answer
+    let answered = |r: Result<wreq::Response, Fail>| match r {
+        Ok(resp) if matches!(resp.status().as_u16(), 408 | 429 | 500..) => Err(Head::read(&resp).failure()),
+        r => r,
+    };
+    let mut tries = Transfer::new(client, ctx, seg, &seg.path, stop);
+    // the partial of an earlier run is no progress of these tries
+    tries.secured = file_len(&tries.tmp);
+    let (began, mut again, mut plain) = (Instant::now(), false, None);
+    let resp = loop {
+        let probed = async {
+            let mut first = Box::pin(ask(client));
+            // no other request shows how fast this server answers, so a second one waits for the floor of the slow rule
+            tokio::select! {
+                r = &mut first => r,
+                () = tokio::time::sleep(Duration::from_secs_f64(ctx.tuning.hedge_min_wait)), if ctx.grants.is_none() => {
+                    let mut second = Box::pin(ask(other));
+                    tokio::select! {
+                        r = &mut first => if r.is_ok() { r } else { second.await },
+                        r = &mut second => if r.is_ok() { r } else { first.await },
+                    }
                 }
             }
-        }
-    };
-    let resp = tokio::select! {
-        r = probed => match r {
-            Ok(resp) => resp,
+        };
+        let got = tokio::select! {
+            r = probed => answered(r),
+            () = stop.wait() => return Ok(Probe::File(None)),
+        };
+        match got {
+            Ok(resp) => break resp,
             Err(fail) if fail.fatal() => return Err(fail),
-            Err(_) => return Ok(Probe::File(None)),
-        },
-        () = stop.wait() => return Ok(Probe::File(None)),
+            Err(_) if again => return Ok(Probe::File(plain)),
+            Err(_) => again = true,
+        }
+        let got = tokio::select! {
+            r = send(client, ctx, seg.index, &seg.url, &tries.headers) => answered(r),
+            () = stop.wait() => return Ok(Probe::File(None)),
+        };
+        let delay = match got {
+            Ok(resp) => {
+                let head = Head::read(&resp);
+                let large = head.status == 200 && !(1..=last).contains(&head.length);
+                plain = Some(resp);
+                if large {
+                    continue;
+                }
+                return Ok(Probe::File(plain));
+            }
+            Err(fail) if fail.fatal() => return Err(fail),
+            // whole() has the tries for a server that does not answer
+            Err(_) if began.elapsed().as_secs_f64() >= ctx.tuning.hedge_min_wait => return Ok(Probe::File(None)),
+            Err(fail) => tries.retry(fail),
+        };
+        match delay {
+            Ok(delay) if !stop.nap(delay).await => {}
+            _ => return Ok(Probe::File(None)),
+        }
     };
     let head = Head::read(&resp);
     let range = head.content_range.as_deref().filter(|_| !head.encoded()).and_then(parse_content_range);
@@ -980,16 +1018,17 @@ pub async fn probe(client: &Client, other: &Client, ctx: &Ctx, seg: &Segment) ->
                 Probe::File((end + 1 == total).then_some(resp))
             }
         }
-        _ => Probe::File(None),
+        _ => Probe::File(plain),
     })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::job::tests::{scratch, tuning};
+    use crate::job::tests::{body, scratch, tuning};
     use crate::job::Flag;
     use crate::part_file::Parts;
+    use crate::parts::tests::{origin, Serve};
     pub(crate) use crate::request::tests::{answer, client, ctx, routing};
     use crate::request::tests::{hooked, waiting};
     use std::sync::atomic::AtomicU32;
@@ -1643,6 +1682,36 @@ pub(crate) mod tests {
         ctx.cancel.set();
         let got = tokio::time::timeout(Duration::from_secs(10), probed).await;
         assert!(matches!(got.expect("the cancel does not end the probe").unwrap(), Ok(Probe::File(None))));
+    }
+
+    /// The request with no Range, and the wait after its failure, end with the cancel. The partial of an earlier run is
+    /// no progress of a try.
+    #[tokio::test]
+    async fn a_cancel_ends_the_second_request_of_a_probe_and_the_wait_after_it() {
+        for plain in [Serve::Refuse(503), Serve::Hang] {
+            let (port, starts) = origin(body(40), move |start, _| if start.is_some() { Serve::Close } else { plain });
+            let dir = scratch(&format!("probe-wait-{port}"));
+            let path = dir.join("file");
+            fs::write(dev_path(&path), b"partial").unwrap();
+            let url = format!("http://127.0.0.1:{port}/file");
+            let seg = Segment { index: 0, url, path, headers: Vec::new(), proxy: None };
+            let mut ctx = ctx();
+            (ctx.tuning.retry_wait, ctx.tuning.max_backoff, ctx.tuning.min_resume_progress) = (600.0, 600.0, 1);
+            let ctx = Arc::new(ctx);
+            let (task_ctx, client) = (ctx.clone(), client());
+            let probed = tokio::spawn(async move { probe(&client, &client, &task_ctx, &seg).await });
+            if plain == Serve::Hang {
+                while starts.lock().unwrap().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } else {
+                reach(&ctx.errors, 1).await;
+            }
+            ctx.cancel.set();
+            let got = tokio::time::timeout(Duration::from_secs(10), probed).await;
+            assert!(matches!(got.expect("the cancel ends nothing").unwrap(), Ok(Probe::File(None))), "{plain:?}");
+            assert_eq!(*starts.lock().unwrap(), [Some(0), None], "{plain:?}");
+        }
     }
 
     /// A loopback origin of "data" whose first answer promises 10 bytes and closes after "datada". Each later answer

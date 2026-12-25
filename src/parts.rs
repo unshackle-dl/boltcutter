@@ -284,6 +284,8 @@ pub(crate) mod tests {
         Capped(u64, u64),
         /// No answer at all on a connection it accepts.
         Hang,
+        /// The end of the connection in place of an answer.
+        Close,
         /// The head after 1.5 s, then the body at once.
         Late,
         /// This status line and these headers, then the whole file.
@@ -359,6 +361,7 @@ pub(crate) mod tests {
                     let to = if let Serve::Capped(cap, _) = answer { (to + 1).min(from + cap) - 1 } else { to };
                     match answer {
                         Serve::Hang => return std::thread::sleep(Duration::from_secs(60)),
+                        Serve::Close => return,
                         Serve::Late => std::thread::sleep(Duration::from_millis(1500)),
                         _ => {}
                     }

@@ -515,6 +515,7 @@ mod tests {
                 vec![Some(0), None],
             ),
             (Serve::Refuse(500), Serve::Fast, vec![Some(0), None]),
+            (Serve::Close, Serve::Fast, vec![Some(0), None]),
             (Serve::Refuse(416), Serve::Fast, vec![Some(0), None]),
             (Serve::Raw(ENCODED), Serve::Fast, vec![Some(0), None]),
             (Serve::Raw("206 X\r\nContent-Length: 40"), Serve::Fast, vec![Some(0), None]),
@@ -568,6 +569,81 @@ mod tests {
         let (ok, file, starts) = forty(ctx, true, |_, _| Serve::Fast).await;
         assert!(ok && file.unwrap() == *body(40), "{starts:?}");
         assert_eq!(starts, [Some(0), Some(0), Some(10), Some(20), Some(30)]);
+    }
+
+    /// A file large enough for parts gets them when its first request fails, or that and the one with no Range after
+    /// it. Only the second failure waits, for Retry-After.
+    #[tokio::test]
+    async fn a_failed_first_request_goes_out_again_and_the_parts_follow() {
+        const LIMITED: Serve = Serve::Raw("429 X\r\nRetry-After: 1\r\nContent-Length: 40");
+        for (failure, both) in [
+            (Serve::Close, false),
+            (Serve::Close, true),
+            (Serve::Refuse(503), false),
+            (Serve::Refuse(503), true),
+            (Serve::Refuse(408), false),
+            (LIMITED, false),
+            (LIMITED, true),
+        ] {
+            let plan = move |start: Option<u64>, nth| match start {
+                Some(0) if nth == 0 => failure,
+                None if both => failure,
+                _ => Serve::Fast,
+            };
+            let began = Instant::now();
+            let (ok, file, starts) = forty(in_tens(), true, plan).await;
+            assert!(ok && file.unwrap() == *body(40), "{failure:?}: {starts:?}");
+            assert_eq!(starts[..3], [Some(0), None, Some(0)], "{failure:?}");
+            assert_eq!(starts[3..], [Some(0), Some(10), Some(20), Some(30)], "{failure:?}");
+            let waited = began.elapsed() >= Duration::from_secs(1);
+            assert_eq!(waited, failure == LIMITED && both, "{failure:?}, {both}: {:?}", began.elapsed());
+        }
+    }
+
+    /// A server that fails each request with a Range gets no parts: a file large enough for them is the answer to the
+    /// one request with no Range, with no wait. A request that hung sent its second one, and a 404 is not repeated.
+    #[tokio::test]
+    async fn a_server_that_fails_every_range_sends_the_file_whole() {
+        const LIMITED: Serve = Serve::Raw("429 X\r\nRetry-After: 600\r\nContent-Length: 40");
+        for (failure, asked) in [
+            (Serve::Refuse(503), vec![Some(0), None, Some(0)]),
+            (Serve::Refuse(404), vec![Some(0), None]),
+            (Serve::Close, vec![Some(0), None, Some(0)]),
+            (LIMITED, vec![Some(0), None, Some(0)]),
+            (Serve::Hang, vec![Some(0), Some(0), None, Some(0), Some(0)]),
+        ] {
+            let mut ctx = in_tens();
+            (ctx.tuning.retry_wait, ctx.tuning.max_backoff) = (600.0, 600.0);
+            if failure == Serve::Hang {
+                (ctx.tuning.hedge_min_wait, ctx.tuning.connect_timeout, ctx.tuning.read_timeout) = (0.2, 0.3, 0.3);
+            }
+            let plan = move |start: Option<u64>, _| if start.is_some() { failure } else { Serve::Fast };
+            let got = tokio::time::timeout(Duration::from_secs(20), forty(ctx, true, plan)).await;
+            let (ok, file, starts) = got.unwrap_or_else(|_| panic!("{failure:?}: a wait"));
+            assert!(ok && file.unwrap() == *body(40), "{failure:?}: {starts:?}");
+            assert_eq!(starts, asked, "{failure:?}");
+        }
+    }
+
+    /// A server that fails every request: one repeat with a Range before the tries with none, but not for a job of one
+    /// attempt or after a request that hung.
+    #[tokio::test]
+    async fn a_server_that_fails_every_request_gets_one_more_range_at_most() {
+        for (failure, attempts, asked) in [
+            (Serve::Refuse(503), 2, vec![Some(0), None, Some(0), None, None]),
+            (Serve::Refuse(503), 1, vec![Some(0), None, None]),
+            (Serve::Hang, 1, vec![Some(0), Some(0), None, None]),
+            (Serve::Hang, 2, vec![Some(0), Some(0), None, None, None]),
+        ] {
+            let mut ctx = in_tens();
+            ctx.tuning.max_attempts = attempts;
+            if failure == Serve::Hang {
+                (ctx.tuning.hedge_min_wait, ctx.tuning.connect_timeout, ctx.tuning.read_timeout) = (0.2, 0.3, 0.3);
+            }
+            let (ok, file, starts) = forty(ctx, true, move |_, _| failure).await;
+            assert!(!ok && file.is_none(), "{failure:?}: {starts:?}");
+            assert_eq!(starts, asked, "{failure:?}, {attempts} attempts");
+        }
     }
 
     /// Two servers of one host give the same file their own ETag, and each whole answer is cut: one restart, then the
