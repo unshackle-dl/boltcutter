@@ -23,7 +23,8 @@ struct Probe {
 /// The adaptive worker count, a pure function of the time, the received bytes and the failures, decided once per tick.
 ///
 /// From the start count it doubles while a step gains enough, then holds and probes one step up or down after a wait
-/// that doubles with each probe that does not pay. A step up that loses half the speed goes back at once. Fewer workers
+/// that doubles with each probe that does not pay. A step up that loses half the speed goes back at once, and the
+/// first climb that does so is tried again when the link runs, since a dip of the link looks the same. Fewer workers
 /// replace more only when they are as fast, and never below the start. A failure burst undoes the step that led to
 /// it or halves the count, down to the start at most, since the start is what a fixed count would hold; one at the start
 /// puts off the next step. A 429 may go below the start, and locks the ceiling below the count that drew it for the
@@ -62,6 +63,9 @@ pub struct Controller {
     room: usize,
     /// No byte came since a failure burst.
     down: bool,
+    /// Set from a climb that collapsed to the next probe that pays: the speed before that step until its one retry or a
+    /// lower count, then 0.
+    retry: Option<f64>,
 }
 
 impl Controller {
@@ -95,6 +99,7 @@ impl Controller {
             up: true,
             room: cap,
             down: false,
+            retry: None,
         }
     }
 
@@ -191,20 +196,32 @@ impl Controller {
     fn lower(&mut self, to: usize, now: f64, skip: u32, reason: &'static str) -> Option<&'static str> {
         (self.target, self.skip, self.probe, self.climbing, self.held) = (to, skip, None, false, 0);
         self.next = now + self.wait;
+        // the speed before the failed step belongs to the count this one replaces
+        self.retry = self.retry.map(|_| 0.0);
         Some(reason)
     }
 
     fn try_count(&mut self, to: usize, reason: &'static str) -> Option<&'static str> {
-        self.probe = Some(Probe { from: self.target, base: self.speed, ticks: 0, sum: 0.0 });
+        // the speed right after a dip can be too low or hold the bytes the link kept back, so the retry must beat the
+        // speed before the failed step, unless the link stays under half of it
+        let before = self.retry.as_mut().map(std::mem::take);
+        let base = before.filter(|&v| v > 0.0 && self.prev >= v / 2.0).unwrap_or(self.speed);
+        self.probe = Some(Probe { from: self.target, base, ticks: 0, sum: 0.0 });
         self.target = to;
         Some(reason)
     }
 
-    /// A probe that did not pay: back to the count it came from, the other way next, after twice the wait.
+    /// A probe that did not pay: back to the count it came from, the other way next, after twice the wait. The first
+    /// climb that collapsed is tried again with no wait.
     fn back(&mut self, p: Probe, now: f64, reason: &'static str) -> Option<&'static str> {
-        let went_up = self.target > p.from;
+        let (went_up, climbed) = (self.target > p.from, self.climbing);
         self.lower(p.from, now, u32::from(went_up), reason);
-        (self.up, self.wait) = (!went_up, self.wait * 2.0);
+        self.up = !went_up;
+        if climbed && reason == "collapse" && self.retry.is_none() {
+            (self.retry, self.climbing, self.next) = (Some(p.base), true, now);
+        } else {
+            self.wait *= 2.0;
+        }
         Some(reason)
     }
 
@@ -224,6 +241,7 @@ impl Controller {
         let open = if self.up { self.target < room } else { self.target > self.start };
         (self.probe, self.speed, self.prev, self.held, self.settled, self.wait) = (None, v, v, 1, v, self.first_wait);
         self.next = if open { now } else { now + self.wait };
+        self.retry = None;
     }
 
     fn judge(&mut self, mut p: Probe, v: f64, now: f64, room: usize) -> Option<&'static str> {
@@ -272,7 +290,9 @@ impl Controller {
             self.speed = 0.7 * self.speed + 0.3 * v;
         }
         (self.prev, self.held) = (v, self.held + 1);
-        if self.climbing && now >= self.next && self.climb(room).is_some() {
+        // a speed under half of the one before the failed step is a dip that still runs: any count would beat it
+        let over = self.retry.is_none_or(|before| v >= before / 2.0);
+        if self.climbing && over && now >= self.next && self.climb(room).is_some() {
             return Some("climb");
         }
         let t = self.target;
@@ -383,9 +403,11 @@ mod tests {
         assert!(counts.iter().filter(|&&n| n > 16).count() <= 40, "{reasons:?}");
         let collapse = |_: f64, n: usize| if n <= 16 { 13e6 * n as f64 } else { 50e6 };
         let (counts, reasons) = simulate(120.0, collapse, none);
-        assert_eq!(reasons[..2], ["climb", "collapse"]);
+        assert_eq!(reasons[..5], ["climb", "collapse", "climb", "collapse", "probe_up"], "one retry at once");
         assert_eq!(*counts.last().unwrap(), 16);
         assert!(counts.iter().filter(|&&n| n > 16).count() <= 25, "{reasons:?}");
+        let (_, reasons) = simulate(40.0, |_, n| if n == 20 { 30e6 } else { 100e6 }, none);
+        assert_eq!(reasons[..5], ["climb", "plateau", "probe_up", "collapse", "probe_up"], "no retry of a small step");
     }
 
     #[test]
@@ -398,6 +420,10 @@ mod tests {
         let (counts, reasons) = simulate(120.0, |t, n| if t < 40.0 { 100e6 } else { per_request(t, n) }, none);
         assert_eq!(counts[399], 16, "{reasons:?}");
         assert!(counts[800..].iter().all(|&n| n >= 48), "{reasons:?}");
+        let (counts, reasons) = simulate(20.0, |t, n| per_request(t, n) * if t < 1.1 { 1.0 } else { 0.2 }, none);
+        assert!(counts[100..].iter().all(|&n| n >= 48), "a fall in the first step up: {reasons:?}");
+        let (counts, reasons) = simulate(60.0, |t, _| if t < 6.0 { 100e6 } else { 200e6 }, none);
+        assert!(counts.iter().filter(|&&n| n > 16).count() <= 50, "{reasons:?}");
     }
 
     #[test]
@@ -499,6 +525,66 @@ mod tests {
             assert!(counts[105..(end * 10.0) as usize].iter().all(|&n| n == 32), "{reasons:?}");
             assert!(counts[(end * 10.0) as usize + 90..].iter().all(|&n| n >= 48), "{counts:?} {reasons:?}");
         }
+    }
+
+    /// The link stands still for half a second at each of the dips, and then runs at burst times its speed for a second.
+    #[test]
+    fn a_dip_in_the_tick_of_a_step_up_costs_one_more_trial_and_not_the_wait() {
+        let received = |dips: &[f64], burst: f64| {
+            let sum = std::cell::Cell::new(0.0);
+            let speed = |t: f64, n| {
+                let after = |from, to| dips.iter().any(|dip| (dip + from..dip + to).contains(&t));
+                let v = match () {
+                    _ if after(0.0, 0.5) => 0.0,
+                    _ if after(0.5, 1.5) => burst * per_request(t, n),
+                    _ => per_request(t, n),
+                };
+                sum.set(sum.get() + v / 10.0);
+                v
+            };
+            let (_, reasons) = simulate(10.0, speed, none);
+            (sum.get(), reasons)
+        };
+        let (steady, _) = received(&[], 1.0);
+        let cases: [(&[f64], f64); 5] =
+            [(&[1.1], 1.0), (&[1.6], 1.0), (&[1.1], 2.2), (&[1.6], 2.2), (&[1.1, 3.1], 1.0)];
+        for (dips, burst) in cases {
+            let (got, reasons) = received(dips, burst);
+            assert!(got > 0.7 * steady, "{dips:?} {burst}: {got} of {steady} {reasons:?}");
+        }
+    }
+
+    /// More workers slow these links, so a retry judged against the speed of a dip would keep the higher count: a dip
+    /// that still runs at the retry, and one to 60% that ends in the retry.
+    #[test]
+    fn a_retry_is_not_judged_against_the_speed_of_a_dip() {
+        let collapse = |n| if n <= 16 { 208e6 } else { 50e6 };
+        let sqrt = |n: usize| 100e6 * (16.0 / n.max(16) as f64).sqrt();
+        let check = |starts: std::ops::Range<u32>, length: f64, share: f64, link: &dyn Fn(usize) -> f64| {
+            for start in starts {
+                let dip = f64::from(start) / 10.0;
+                let speed = |t: f64, n| link(n) * if (dip..dip + length).contains(&t) { share } else { 1.0 };
+                let (counts, reasons) = simulate(20.0, speed, none);
+                assert!(counts.iter().filter(|&&n| n > 16).count() <= 40, "{dip} {share}: {reasons:?}");
+            }
+        };
+        check(18..25, 0.5, 0.0, &collapse);
+        check(11..17, 2.0, 0.6, &sqrt);
+    }
+
+    /// The budget shrinks between the collapse and the retry, and grows again later.
+    #[test]
+    fn a_retry_ends_with_the_count_it_belongs_to() {
+        let mut c = Controller::new(&tuning(), 8, 64);
+        let (mut bytes, mut moves) = (0.0, Vec::new());
+        for step in 0..120 {
+            let t = f64::from(step) / 10.0;
+            bytes += if (2.1..2.6).contains(&t) { 0.0 } else { per_request(t, c.target) / 10.0 };
+            let room = if (3.2..8.2).contains(&t) { 12 } else { 64 };
+            moves.extend(c.update(t, bytes as u64, 0, 0, room, false).map(|m| (m.new, m.reason)));
+        }
+        let at = moves.iter().position(|m| m.1 == "collapse").unwrap();
+        assert_eq!(moves[at + 1..at + 3], [(12, "budget"), (24, "climb")], "{moves:?}");
     }
 
     #[test]
