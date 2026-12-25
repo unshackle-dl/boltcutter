@@ -2227,12 +2227,11 @@ mod tests {
 
     /// Clients of their own for each worker, as the workers have, that share the resolver dns.
     fn resolving(dns: &crate::dns::Dns, n: usize) -> Vec<Vec<Client>> {
-        let route = || crate::request::Route {
-            http: wreq::Client::builder().dns_resolver(dns.clone()).build().unwrap(),
-            level: 0,
-            checked: Arc::default(),
+        let client = |_| {
+            let dns = dns.clone();
+            crate::request::tests::over(move || wreq::Client::builder().dns_resolver(dns.clone()))
         };
-        vec![(0..n).map(|_| Client { routes: vec![route()] }).collect()]
+        vec![(0..n).map(client).collect()]
     }
 
     fn named(n: usize, port: u16, dir: &Path) -> Vec<Segment> {

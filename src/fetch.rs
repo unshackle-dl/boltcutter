@@ -5,13 +5,14 @@ use crate::job::{dev_path, emit, file_len, lock, retry_event, Fail, Segment, Sto
 use crate::merge::{Held, Merger};
 use crate::part_file::Piece;
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
-use crate::request::{header, reason, request_headers, send, set_header, Client, Ctx};
+use crate::request::{header, reason, request_headers, send, set_header, Client, Ctx, Line};
 use futures_util::StreamExt;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The attempts limits that one file may spend on 503 answers while the job gets bytes. A server with 2 requests at a
@@ -695,6 +696,7 @@ impl<'a> Transfer<'a> {
     ) -> Result<Option<Fail>, Fail> {
         let (ctx, stop) = (self.ctx, self.stop);
         let t = &ctx.tuning;
+        let line = resp.extensions().get::<Arc<Line>>().cloned();
         let mut body = resp.bytes_stream();
         let read_timeout = Duration::from_secs_f64(t.read_timeout);
         let slice = ctx.grants.as_ref().map_or(usize::MAX, |g| usize::try_from(g.size).unwrap_or(usize::MAX)).max(1);
@@ -718,10 +720,16 @@ impl<'a> Transfer<'a> {
                     break;
                 }
                 Err(_) => {
+                    if let Some(line) = &line {
+                        self.client.silent(ctx, line, read_timeout);
+                    }
                     cut = Some(Fail::io("operation timed out"));
                     break;
                 }
             };
+            if let Some(line) = &line {
+                line.hear();
+            }
             for piece in chunk.chunks(slice) {
                 let n = piece.len() as u64;
                 if let Some(grants) = &ctx.grants {
@@ -1057,7 +1065,7 @@ pub(crate) mod tests {
     use crate::part_file::Parts;
     use crate::parts::tests::{origin, Serve};
     pub(crate) use crate::request::tests::{answer, client, ctx, routing};
-    use crate::request::tests::{hooked, waiting};
+    use crate::request::tests::{h2_client, hooked, silent_h2, waiting, HALF_BODY};
     use std::sync::atomic::AtomicU32;
     use std::sync::Arc;
 
@@ -1498,6 +1506,21 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_connection_that_brings_body_bytes_is_not_silent() {
+        let dir = scratch("heard");
+        let gap = Duration::from_millis(150);
+        let (path, url) = (dir.join("seg.mp4"), format!("http://127.0.0.1:{}/seg", dripping(gap, gap).0));
+        let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
+        let (client, over_h1) = (client(), ctx());
+        let line = client.line();
+        let got = download(&client, &over_h1, &seg, &path, None, Stop::new(&over_h1.cancel), None).await;
+        assert!(got.is_ok());
+        // the head came 600 ms ago
+        client.silent(&ctx(), &line, Duration::from_millis(800));
+        assert!(Arc::ptr_eq(&client.line(), &line));
+    }
+
     /// A chunked body with no length: the first request sends "da" and stalls for stall, the next ones send "data".
     fn chunked(stall: Duration) -> (u16, Arc<AtomicU32>) {
         use std::io::Read;
@@ -1581,6 +1604,21 @@ pub(crate) mod tests {
                 "{reply}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_http2_body_that_stalls_is_fetched_again_over_a_new_connection() {
+        let mut ctx = ctx();
+        (ctx.tuning.read_timeout, ctx.tuning.retry_wait) = (0.4, 0.0);
+        let dir = scratch("h2body");
+        let path = dir.join("seg.mp4");
+        let origin = silent_h2(1, HALF_BODY);
+        let seg = Segment { index: 0, url: origin.url.clone(), path: path.clone(), headers: Vec::new(), proxy: None };
+        let got =
+            download(&h2_client(Duration::from_secs(60)), &ctx, &seg, &path, None, Stop::new(&ctx.cancel), None).await;
+        assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+        assert_eq!((origin.opened.load(Ordering::SeqCst), ctx.errors.load(Ordering::Relaxed)), (2, 1));
     }
 
     #[tokio::test]

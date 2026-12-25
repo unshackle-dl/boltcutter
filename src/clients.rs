@@ -229,11 +229,11 @@ pub fn build_client(
     proxy: Option<&str>,
     idle: usize,
 ) -> Result<Client, String> {
-    let mut routes = vec![build_route(job, trust, jar, proxy, None, trust.identity.as_ref(), idle)?];
+    let mut routes = vec![route(job, trust, jar, proxy, None, trust.identity.as_ref(), idle)?];
     for (cipher, own) in job.ciphers.iter().zip(&trust.suites) {
-        routes.push(build_route(job, trust, jar, proxy, Some(cipher), trust.identity.as_ref().or(own.as_ref()), idle)?);
+        routes.push(route(job, trust, jar, proxy, Some(cipher), trust.identity.as_ref().or(own.as_ref()), idle)?);
     }
-    Ok(Client { routes })
+    Client::new(move || routes.iter().map(|build| build()).collect())
 }
 
 /// The proxy of a URL, whose scheme is http when it has none, as in requests. wreq knows the schemes only in lower case
@@ -251,7 +251,10 @@ fn proxy_of(url: &str) -> Result<wreq::Proxy, String> {
     wreq::Proxy::all(url.as_str()).map_err(|e| format!("bad proxy: {}", reason(&e)))
 }
 
-fn build_route(
+type BuildRoute = Box<dyn Fn() -> Result<Route, String> + Send + Sync>;
+
+/// Checks the settings of a route and gives what builds it, once for each line of the client.
+fn route(
     job: &Job,
     trust: &Trust,
     jar: &Arc<wreq::cookie::Jar>,
@@ -259,68 +262,81 @@ fn build_route(
     ciphers: Option<&Cipher>,
     identity: Option<&wreq::tls::trust::Identity>,
     idle: usize,
-) -> Result<Route, String> {
-    let t = &job.tuning;
+) -> Result<BuildRoute, String> {
     // OpenSSL checks key sizes while it verifies the chain, so an unverified session has no level
     let level = if job.verify { ciphers.map_or(job.level, |c| c.level) } else { 0 };
-    let mut b = wreq::Client::builder()
-        .dns_resolver(dns::DNS.clone())
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(idle)
-        .connect_timeout(Duration::from_secs_f64(t.connect_timeout))
-        .tls_cert_verification(job.verify)
-        .cookie_provider(jar.clone())
-        .redirect(if job.prepared {
-            wreq::redirect::Policy::none()
-        } else {
-            wreq::redirect::Policy::limited(job.max_redirects)
-        })
-        .tls_info(level > 0);
-    if let Some(name) = &job.emulation {
-        let named = |kind: &str, value: &str| format!("unknown emulation {kind} {value}");
-        let profile: wreq_util::Profile =
-            serde_json::from_value(serde_json::Value::String(name.clone())).map_err(|_| named("profile", name))?;
-        let platform: wreq_util::Platform = match &job.platform {
-            Some(p) => {
-                serde_json::from_value(serde_json::Value::String(p.clone())).map_err(|_| named("platform", p))?
-            }
-            None => wreq_util::Platform::default(),
-        };
-        let emulation = wreq_util::Emulation::builder()
-            .profile(profile)
-            .platform(platform)
-            .http2(!job.skip_http2)
-            .headers(!job.skip_headers)
-            .build();
-        b = b.emulation(emulation);
-    }
-    if let Some(Cipher { list, .. }) = ciphers {
-        // the TLS 1.3 suites stay in the given order, as OpenSSL offers them
-        let options =
-            wreq::tls::TlsOptions::builder().cipher_list(list.clone()).preserve_tls13_cipher_list(true).build();
-        b = b.tls_options(options);
-    }
-    if let Some(store) = &trust.store {
-        b = b.tls_cert_store(store.clone());
-    }
-    if let Some(identity) = identity {
-        b = b.tls_identity(identity.clone());
-    }
-    if let Some(secs) = job.timeout {
-        b = b.timeout(Duration::from_secs_f64(secs));
-    }
-    if job.http1_only {
-        b = b.http1_only();
-    }
-    if job.http2_only {
-        b = b.http2_only();
-    }
-    b = match proxy {
-        Some(p) => b.proxy(proxy_of(p)?),
-        None if !job.prepared => b,
-        None => b.no_proxy(),
+    let emulation = match &job.emulation {
+        Some(name) => {
+            let named = |kind: &str, value: &str| format!("unknown emulation {kind} {value}");
+            let profile: wreq_util::Profile =
+                serde_json::from_value(serde_json::Value::String(name.clone())).map_err(|_| named("profile", name))?;
+            let platform: wreq_util::Platform = match &job.platform {
+                Some(p) => {
+                    serde_json::from_value(serde_json::Value::String(p.clone())).map_err(|_| named("platform", p))?
+                }
+                None => wreq_util::Platform::default(),
+            };
+            let emulation = wreq_util::Emulation::builder()
+                .profile(profile)
+                .platform(platform)
+                .http2(!job.skip_http2)
+                .headers(!job.skip_headers)
+                .build();
+            Some(emulation)
+        }
+        None => None,
     };
-    b.build().map(|http| Route { http, level, checked: Arc::default() }).map_err(|e| reason(&e))
+    // the TLS 1.3 suites stay in the given order, as OpenSSL offers them
+    let options = ciphers
+        .map(|c| wreq::tls::TlsOptions::builder().cipher_list(c.list.clone()).preserve_tls13_cipher_list(true).build());
+    let proxy = proxy.map(proxy_of).transpose()?;
+    let (jar, store, identity) = (jar.clone(), trust.store.clone(), identity.cloned());
+    let connect_timeout = Duration::from_secs_f64(job.tuning.connect_timeout);
+    let timeout = job.timeout.map(Duration::from_secs_f64);
+    let (verify, prepared, max_redirects) = (job.verify, job.prepared, job.max_redirects);
+    let (http1_only, http2_only) = (job.http1_only, job.http2_only);
+    Ok(Box::new(move || {
+        let mut b = wreq::Client::builder()
+            .dns_resolver(dns::DNS.clone())
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(idle)
+            .connect_timeout(connect_timeout)
+            .tls_cert_verification(verify)
+            .cookie_provider(jar.clone())
+            .redirect(if prepared {
+                wreq::redirect::Policy::none()
+            } else {
+                wreq::redirect::Policy::limited(max_redirects)
+            })
+            .tls_info(level > 0);
+        if let Some(emulation) = &emulation {
+            b = b.emulation(emulation.clone());
+        }
+        if let Some(options) = &options {
+            b = b.tls_options(options.clone());
+        }
+        if let Some(store) = &store {
+            b = b.tls_cert_store(store.clone());
+        }
+        if let Some(identity) = &identity {
+            b = b.tls_identity(identity.clone());
+        }
+        if let Some(timeout) = timeout {
+            b = b.timeout(timeout);
+        }
+        if http1_only {
+            b = b.http1_only();
+        }
+        if http2_only {
+            b = b.http2_only();
+        }
+        b = match &proxy {
+            Some(p) => b.proxy(p.clone()),
+            None if !prepared => b,
+            None => b.no_proxy(),
+        };
+        b.build().map(|http| Route { http, level, checked: Arc::default() }).map_err(|e| reason(&e))
+    }))
 }
 
 #[cfg(test)]
@@ -450,7 +466,7 @@ mod tests {
         let verified = job(r#","level":2,"ciphers":[["DEFAULT",1,null]]"#);
         let levels = |job: &Job| -> Vec<u8> {
             let trust = load_trust(job).unwrap();
-            build_client(job, &trust, &jar, None, 1).unwrap().routes.iter().map(|r| r.level).collect()
+            build_client(job, &trust, &jar, None, 1).unwrap().line().routes.iter().map(|r| r.level).collect()
         };
         assert_eq!(levels(&verified), [2, 1]);
         assert_eq!(levels(&job(r#","level":2,"verify":false,"ciphers":[["DEFAULT",1,null]]"#)), [0, 0]);
@@ -464,7 +480,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let client = build_client(&job(""), &Trust::default(), &Arc::default(), None, 1).unwrap();
-        let get = || async { client.routes[0].http.get(&url).send().await.unwrap().bytes().await.unwrap() };
+        let get = || async { client.line().routes[0].http.get(&url).send().await.unwrap().bytes().await.unwrap() };
         let serve = async {
             let (mut a, mut b) = (listener.accept().await.unwrap().0, listener.accept().await.unwrap().0);
             let mut buf = [0u8; 4096];

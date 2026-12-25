@@ -6,7 +6,7 @@ use crate::merge::Merger;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wreq::header::HeaderMap;
 
 impl Fail {
@@ -65,10 +65,96 @@ pub struct Route {
     pub checked: Arc<Mutex<Checked>>,
 }
 
-/// The clients of one worker: routes[0] for a URL with no SSLCiphers adapter, routes[i + 1] for the job cipher i.
+/// The connections of one worker: a wreq client for each route, routes[0] for a URL with no SSLCiphers adapter and
+/// routes[i + 1] for the job cipher i. A connection closes once its line is dropped and no stream uses it.
+pub struct Line {
+    pub routes: Vec<Route>,
+    /// When the last response head or body chunk came over this line.
+    heard: Mutex<Instant>,
+}
+
+impl Line {
+    fn new(routes: Vec<Route>) -> Arc<Self> {
+        Arc::new(Line { routes, heard: Mutex::new(Instant::now()) })
+    }
+
+    pub fn hear(&self) {
+        *lock(&self.heard) = Instant::now();
+    }
+}
+
+/// Builds the routes of a line.
+type Build = dyn Fn() -> Result<Vec<Route>, String> + Send + Sync;
+
+/// The client of one worker, which moves to a new line when its HTTP/2 connection goes silent.
 #[derive(Clone)]
 pub struct Client {
-    pub routes: Vec<Route>,
+    build: Arc<Build>,
+    lines: Arc<Mutex<Lines>>,
+    /// Held by the first request of a new line until its answer.
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct Lines {
+    now: Arc<Line>,
+    /// The line that the requests left, until the new one answers.
+    left: Option<Arc<Line>>,
+}
+
+impl Client {
+    pub fn new(build: impl Fn() -> Result<Vec<Route>, String> + Send + Sync + 'static) -> Result<Self, String> {
+        let lines = Lines { now: Line::new(build()?), left: None };
+        Ok(Client { build: Arc::new(build), lines: Arc::new(Mutex::new(lines)), gate: Arc::default() })
+    }
+
+    /// A request got no byte over this line for the time it waited. That ends only its stream, so over HTTP/2 the next
+    /// requests take a new line, unless another stream got bytes in the last half of that time. A worker then holds two
+    /// connections until the new one answers, or until the last stream of the old one ends. Over HTTP/1 the timeout
+    /// closed the connection, and a new line would close the idle ones.
+    pub fn silent(&self, ctx: &Ctx, line: &Arc<Line>, waited: Duration) {
+        let mut lines = lock(&self.lines);
+        if ctx.h1.load(Ordering::Relaxed) || !Arc::ptr_eq(&lines.now, line) || lock(&line.heard).elapsed() < waited / 2
+        {
+            return;
+        }
+        if let Ok(routes) = (self.build)() {
+            lines.left = Some(std::mem::replace(&mut lines.now, Line::new(routes)));
+        }
+    }
+
+    /// A response head came over this line, so the one before it can close.
+    fn answered(&self, line: &Arc<Line>) {
+        line.hear();
+        let mut lines = lock(&self.lines);
+        if Arc::ptr_eq(&lines.now, line) {
+            lines.left = None;
+        }
+    }
+
+    /// The server took no request over this line: a new one gives way to the line before it, which a server with a
+    /// connection limit still counts and may serve again.
+    fn refused(&self, line: &Arc<Line>) {
+        let mut lines = lock(&self.lines);
+        if Arc::ptr_eq(&lines.now, line) {
+            if let Some(left) = lines.left.take() {
+                lines.now = left;
+            }
+        }
+    }
+
+    /// The line for a request. The first request of a new line also gets the gate to hold until its answer, and the
+    /// others wait for it, or each would open a connection. They wait no longer than a connect may take, as the new
+    /// connection can be silent too.
+    async fn turn(&self, wait: Duration) -> (Arc<Line>, Option<tokio::sync::MutexGuard<'_, ()>>) {
+        let gate = tokio::time::timeout(wait, self.gate.lock()).await.ok();
+        let lines = lock(&self.lines);
+        (lines.now.clone(), gate.filter(|_| lines.left.is_some()))
+    }
+
+    #[cfg(test)]
+    pub fn line(&self) -> Arc<Line> {
+        lock(&self.lines).now.clone()
+    }
 }
 
 pub struct Ctx {
@@ -332,7 +418,9 @@ pub async fn send(
     let mut cookie = if ctx.prepared { cookie_header(&ctx.set, &url, header(&headers, "cookie")) } else { None };
     let mut hops = 0;
     loop {
-        let route = &client.routes[ctx.route(&url)];
+        let asked = Instant::now();
+        let (line, cold) = client.turn(Duration::from_secs_f64(t.connect_timeout)).await;
+        let route = &line.routes[ctx.route(&url)];
         let mut rb = route.http.get(if ctx.prepared { without_userinfo(&url) } else { url.as_str().into() }.as_ref());
         let sent = || {
             headers
@@ -344,15 +432,27 @@ pub async fn send(
         for (k, v) in sent() {
             rb = rb.header(k, v);
         }
-        let mut resp = tokio::time::timeout(limit, rb.send())
+        let mut resp = tokio::time::timeout(limit.saturating_sub(asked.elapsed()), rb.send())
             .await
-            .map_err(|_| Fail::io("operation timed out"))?
+            .map_err(|_| {
+                client.silent(ctx, &line, asked.elapsed());
+                Fail::io("operation timed out")
+            })?
             .map_err(|e| {
+                // the time limit of the whole request, when it is the shorter one
+                if e.is_timeout() && !e.is_connect() {
+                    client.silent(ctx, &line, asked.elapsed());
+                } else {
+                    client.refused(&line);
+                }
                 if let Some(host) = e.uri().and_then(|u| u.host()).filter(|_| e.is_connect()) {
                     crate::dns::DNS.forget(host);
                 }
                 Fail::send(e)
             })?;
+        client.answered(&line);
+        drop(cold);
+        resp.extensions_mut().insert(line.clone());
         if let Some(refused) = weak_key(&resp, route) {
             return Err(Fail::tls(format!("{}: {refused}", resp.uri().host().unwrap_or_default())));
         }
@@ -497,7 +597,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn client() -> Client {
-        Client { routes: vec![Route { http: wreq::Client::new(), level: 0, checked: Arc::default() }] }
+        over(wreq::Client::builder)
+    }
+
+    /// A client with one route, over what builder gives.
+    pub(crate) fn over(builder: impl Fn() -> wreq::ClientBuilder + Send + Sync + 'static) -> Client {
+        Client::new(move || Ok(vec![Route { http: builder().build().unwrap(), level: 0, checked: Arc::default() }]))
+            .unwrap()
     }
 
     #[test]
@@ -570,7 +676,7 @@ pub(crate) mod tests {
             let http = wreq::Client::builder().default_headers(headers).no_proxy().build().unwrap();
             Route { http, level: 0, checked: Arc::default() }
         };
-        let client = Client { routes: vec![marked("default"), marked("adapter")] };
+        let client = Client::new(move || Ok(vec![marked("default"), marked("adapter")])).unwrap();
         let resp =
             send(&client, &ctx, 0, &format!("http://127.0.0.1:{other}/a"), &[]).await.map_err(|f| f.message).unwrap();
         assert_eq!(resp.bytes().await.unwrap().as_ref(), b"data");
@@ -682,8 +788,7 @@ pub(crate) mod tests {
         let task_ctx = ctx.clone();
         let sent = tokio::spawn(async move {
             let url = format!("http://127.0.0.1:{port}/a");
-            let http = wreq::Client::builder().redirect(wreq::redirect::Policy::limited(9)).build().unwrap();
-            let client = Client { routes: vec![Route { http, level: 0, checked: Arc::default() }] };
+            let client = over(|| wreq::Client::builder().redirect(wreq::redirect::Policy::limited(9)));
             send(&client, &task_ctx, 0, &url, &[]).await.map(|r| r.uri().path().to_owned()).map_err(|f| f.message)
         });
         answer(&ctx, "go").await;
@@ -769,11 +874,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A loopback HTTPS origin whose self-signed certificate has a 2048-bit RSA key, too weak for security level 3. It
-    /// answers each request with a cookie and "data".
-    fn weak_tls() -> u16 {
+    /// The TLS of a loopback origin, with a self-signed certificate of a 2048-bit RSA key.
+    fn tls() -> btls::ssl::SslAcceptorBuilder {
         use btls::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::PKey, rsa::Rsa, ssl, x509};
-        use std::io::Read;
         let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
         let mut name = x509::X509NameBuilder::new().unwrap();
         name.append_entry_by_text("CN", "localhost").unwrap();
@@ -790,7 +893,14 @@ pub(crate) mod tests {
         let mut acceptor = ssl::SslAcceptor::mozilla_intermediate_v5(ssl::SslMethod::tls()).unwrap();
         acceptor.set_private_key(&key).unwrap();
         acceptor.set_certificate(&cert.build()).unwrap();
-        let acceptor = acceptor.build();
+        acceptor
+    }
+
+    /// A loopback HTTPS origin whose key is too weak for security level 3. It answers each request with a cookie and
+    /// "data".
+    fn weak_tls() -> u16 {
+        use std::io::Read;
+        let acceptor = tls().build();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -805,11 +915,216 @@ pub(crate) mod tests {
         port
     }
 
+    /// The answer of a silent connection of silent_h2(): no head, or the head of 4 bytes and the first 2 of them.
+    pub(crate) const NO_HEAD: &[u8] = b"";
+    pub(crate) const HALF_BODY: &[u8] = b"\0\0\x05\x01\x04\0\0\0\x01\x88\x0f\x0d\x014\0\0\x02\0\0\0\0\0\x01da";
+
+    pub(crate) struct H2Origin {
+        pub(crate) url: String,
+        pub(crate) opened: Arc<AtomicUsize>,
+        open: Arc<AtomicUsize>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    /// The first dead connections give that answer and nothing more.
+    pub(crate) fn silent_h2(dead: usize, answer: &'static [u8]) -> H2Origin {
+        h2_origin(usize::MAX, move |conn, _| (conn < dead).then_some(answer))
+    }
+
+    /// A loopback HTTP/2 origin over TLS that takes at most that many connections at once. Request n of a connection
+    /// gets what silent gives for the two, or else "data".
+    fn h2_origin(
+        most: usize,
+        silent: impl Fn(usize, usize) -> Option<&'static [u8]> + Copy + Send + 'static,
+    ) -> H2Origin {
+        use std::io::Read;
+        let mut acceptor = tls();
+        acceptor.set_alpn_select_callback(|_, _| Ok(b"h2"));
+        let acceptor = Arc::new(acceptor.build());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/seg", listener.local_addr().unwrap());
+        let origin = H2Origin { url, opened: Arc::default(), open: Arc::default(), asked: Arc::default() };
+        let (opened, open, asked) = (origin.opened.clone(), origin.open.clone(), origin.asked.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if open.load(Ordering::SeqCst) == most {
+                    continue;
+                }
+                open.fetch_add(1, Ordering::SeqCst);
+                let (acceptor, opened, open, asked) = (acceptor.clone(), opened.clone(), open.clone(), asked.clone());
+                let serve = move || -> Option<()> {
+                    let mut tls = acceptor.accept(stream.ok()?).ok()?;
+                    let conn = opened.fetch_add(1, Ordering::SeqCst);
+                    // the preface, then an empty SETTINGS
+                    tls.read_exact(&mut [0; 24]).ok()?;
+                    tls.write_all(b"\0\0\0\x04\0\0\0\0\0").ok()?;
+                    let mut requests = 0..;
+                    loop {
+                        let mut head = [0; 9];
+                        tls.read_exact(&mut head).ok()?;
+                        let mut payload = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+                        tls.read_exact(&mut payload).ok()?;
+                        // HEADERS is type 1
+                        if head[3] != 1 {
+                            continue;
+                        }
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        let stream = &head[5..];
+                        let whole: [&[u8]; 6] =
+                            [b"\0\0\x05\x01\x04", stream, b"\x88\x0f\x0d\x014", b"\0\0\x04\0\x01", stream, b"data"];
+                        tls.write_all(&silent(conn, requests.next()?).map_or_else(|| whole.concat(), <[u8]>::to_vec))
+                            .ok()?;
+                    }
+                };
+                std::thread::spawn(move || {
+                    serve();
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        origin
+    }
+
+    /// A client for h2_origin() with a time limit for each whole request.
+    pub(crate) fn h2_client(limit: Duration) -> Client {
+        over(move || wreq::Client::builder().tls_cert_verification(false).no_proxy().timeout(limit))
+    }
+
+    /// Sends 16 requests at once and gives the count of answers.
+    async fn sixteen(client: &Client, ctx: &Ctx, url: &str) -> usize {
+        let sent = futures_util::future::join_all((0..16).map(|i| send(client, ctx, i, url, &[]))).await;
+        sent.iter().filter(|r| r.is_ok()).count()
+    }
+
+    /// The second connection is silent too: its requests do not wait for each other's timeouts.
+    #[tokio::test]
+    async fn the_requests_of_a_silent_http2_connection_move_together_to_one_new_connection() {
+        let mut ctx = ctx();
+        (ctx.tuning.connect_timeout, ctx.tuning.read_timeout) = (2.0, 0.3);
+        let origin = silent_h2(2, NO_HEAD);
+        let built = Arc::new(AtomicUsize::new(0));
+        let count = built.clone();
+        let client = over(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            wreq::Client::builder().tls_cert_verification(false).no_proxy()
+        });
+        let first = async {
+            let _ = send(&client, &ctx, 0, &origin.url, &[]).await;
+        };
+        let rest = async {
+            while origin.asked.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            sixteen(&client, &ctx, &origin.url).await
+        };
+        assert_eq!(tokio::join!(first, rest).1, 0);
+        assert_eq!(built.load(Ordering::SeqCst), 2);
+        let began = Instant::now();
+        assert_eq!(sixteen(&client, &ctx, &origin.url).await, 0);
+        assert!(began.elapsed() < Duration::from_millis(3800), "{:?}", began.elapsed());
+        assert_eq!(built.load(Ordering::SeqCst), 3);
+        assert_eq!(sixteen(&client, &ctx, &origin.url).await, 16);
+        assert_eq!(origin.opened.load(Ordering::SeqCst), 3);
+        assert!(
+            client.turn(Duration::ZERO).await.1.is_none(),
+            "a request waits for a turn on a connection that answered"
+        );
+    }
+
+    /// Each connection of a slow server answers its first request only.
+    #[tokio::test]
+    async fn a_client_closes_the_connections_that_it_left() {
+        let mut ctx = ctx();
+        (ctx.tuning.connect_timeout, ctx.tuning.read_timeout) = (0.2, 0.2);
+        let origin = h2_origin(usize::MAX, |_, n| (n > 0).then_some(NO_HEAD));
+        let client = h2_client(Duration::from_secs(60));
+        for _ in 0..4 {
+            assert!(send(&client, &ctx, 0, &origin.url, &[]).await.is_ok());
+            assert!(send(&client, &ctx, 0, &origin.url, &[]).await.is_err());
+        }
+        assert!(send(&client, &ctx, 0, &origin.url, &[]).await.is_ok());
+        let closed = async {
+            while origin.open.load(Ordering::SeqCst) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(5), closed).await;
+        assert!(done.is_ok(), "{} connections stay open", origin.open.load(Ordering::SeqCst));
+        assert_eq!(origin.opened.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_client_goes_back_to_the_connection_it_left_when_the_server_takes_no_new_one() {
+        let mut ctx = ctx();
+        (ctx.tuning.connect_timeout, ctx.tuning.read_timeout) = (0.5, 0.2);
+        let origin = h2_origin(1, |_, n| (n == 0).then_some(NO_HEAD));
+        let client = h2_client(Duration::from_secs(60));
+        assert!(send(&client, &ctx, 0, &origin.url, &[]).await.is_err());
+        assert!(send(&client, &ctx, 0, &origin.url, &[]).await.is_err());
+        assert!(send(&client, &ctx, 0, &origin.url, &[]).await.is_ok());
+        assert_eq!(origin.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_answer_leaves_no_connection_that_answers_others() {
+        let mut ctx = ctx();
+        (ctx.tuning.connect_timeout, ctx.tuning.read_timeout) = (0.5, 1.0);
+        let origin = h2_origin(usize::MAX, |_, n| (n == 0).then_some(NO_HEAD));
+        let client = h2_client(Duration::from_secs(60));
+        let mut answers = 0;
+        let others = async {
+            while origin.asked.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            loop {
+                answers += usize::from(send(&client, &ctx, 0, &origin.url, &[]).await.is_ok());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            lost = send(&client, &ctx, 0, &origin.url, &[]) => assert!(lost.is_err()),
+            () = others => {}
+        }
+        assert!(answers > 0);
+        assert!(send(&client, &ctx, 0, &origin.url, &[]).await.is_ok());
+        assert_eq!(origin.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connect_timeout_leaves_no_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = over(|| wreq::Client::builder().no_proxy().connect_timeout(Duration::from_millis(200)));
+        let line = client.line();
+        let url = format!("https://{}/seg", listener.local_addr().unwrap());
+        let Err(fail) = send(&client, &ctx(), 0, &url, &[]).await else { panic!("an answer") };
+        assert_eq!((fail.kind, Arc::ptr_eq(&client.line(), &line)), ("io", true), "{}", fail.message);
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_of_a_whole_request_also_leaves_a_silent_http2_connection() {
+        let origin = silent_h2(1, NO_HEAD);
+        let (client, ctx) = (h2_client(Duration::from_secs(2)), ctx());
+        assert!(send(&client, &ctx, 0, &origin.url, &[]).await.is_err());
+        assert!(send(&client, &ctx, 0, &origin.url, &[]).await.is_ok());
+    }
+
+    #[test]
+    fn a_timeout_over_http1_keeps_the_idle_connections() {
+        let (client, ctx) = (client(), ctx());
+        let line = client.line();
+        ctx.h1.store(true, Ordering::Relaxed);
+        client.silent(&ctx, &line, Duration::ZERO);
+        assert!(Arc::ptr_eq(&client.line(), &line));
+    }
+
     #[tokio::test]
     async fn a_weak_server_key_fails_before_its_cookies_are_kept_or_its_hooks_run() {
         let url = format!("https://127.0.0.1:{}/seg", weak_tls());
-        let http = wreq::Client::builder().tls_cert_verification(false).tls_info(true).build().unwrap();
-        let client = Client { routes: vec![Route { http, level: 3, checked: Arc::default() }] };
+        let client = Client::new(|| {
+            let http = wreq::Client::builder().tls_cert_verification(false).tls_info(true).build().unwrap();
+            Ok(vec![Route { http, level: 3, checked: Arc::default() }])
+        })
+        .unwrap();
         let hooked = Ctx { heads: Some(Heads::default()), prepared: true, ..ctx() };
         let mut prepared = ctx();
         prepared.prepared = true;
