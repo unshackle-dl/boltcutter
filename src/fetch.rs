@@ -284,7 +284,8 @@ pub struct Finish<'a> {
     pub claim: &'a (dyn Fn() -> bool + Sync),
     /// The watch of a first racer, and what to wake once its response shows a size the tail boost could split.
     pub watch: Option<(&'a Watch, &'a tokio::sync::Notify)>,
-    /// The merge that takes the segment, and its index there: a whole body that fits in its budget stays in memory.
+    /// The merge that takes the segment, and its index there: a whole body or byte range that fits in its budget stays in
+    /// memory.
     pub merge: Option<(&'a Merger, usize)>,
 }
 
@@ -573,8 +574,10 @@ impl<'a> Transfer<'a> {
             }
         }
         let merge = self.finish.and_then(|f| f.merge);
-        let whole = self.piece.is_none() && !resumed && !self.item_range && !head.encoded() && ans.length > 0;
-        if let Some((merger, i)) = merge.filter(|_| whole && status == 200) {
+        let whole = self.piece.is_none() && !resumed && (self.item_range || status == 200);
+        // the client ends a body at its Content-Length; one with another length or none could outgrow the budget
+        let sized = head.length > 0 && head.length == ans.length;
+        if let Some((merger, i)) = merge.filter(|_| whole && sized) {
             if let Some(held) = Held::new(ans.length) {
                 return self.in_memory(resp, held, ans.length, merger, i).await;
             }
@@ -610,7 +613,7 @@ impl<'a> Transfer<'a> {
     }
 
     /// The body of a merged segment into memory, which goes to the merge once its claim is won. A body cut short goes
-    /// to the partial, which the next try resumes.
+    /// to the partial, which the next try resumes, or starts over for a byte-range item.
     async fn in_memory(
         &mut self,
         resp: wreq::Response,
@@ -771,6 +774,9 @@ impl<'a> Transfer<'a> {
         }
         if content_length > 0 && written < content_length {
             return Err(Fail::io(format!("Failed to read {content_length} bytes from the track URI.")));
+        }
+        if self.item_range && !head.encoded() && content_length > 0 && written > content_length {
+            return Err(Fail::io(format!("byte-range segment got {written} bytes, expected {content_length}")));
         }
         let incomplete = match self.known_total {
             Some(tot) => self.resume_offset + written < tot,
@@ -1513,6 +1519,41 @@ pub(crate) mod tests {
         assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
         assert_eq!(fs::read(&path).unwrap(), b"data");
         assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    /// A body longer than its byte range is a failure, with a Content-Length or without one. It goes to the partial and
+    /// never to memory, where it could outgrow the budget: a body in memory fails with another message.
+    #[test]
+    fn a_byte_range_body_longer_than_its_range_fails_outside_the_memory() {
+        use std::io::Read;
+        // a merge test that runs beside this one could fill the budget
+        let _serial = crate::merge::tests::SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        for reply in ["Content-Length: 5\r\n\r\nabcde", "Transfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\n0\r\n\r\n"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/file", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let mut stream = listener.accept().unwrap().0;
+                let _ = stream.read(&mut [0u8; 4096]);
+                let head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/12\r\n";
+                let _ = stream.write_all(format!("{head}{reply}").as_bytes());
+            });
+            let dir = scratch("long-item");
+            let headers = vec![("Range".to_owned(), "bytes=0-3".to_owned())];
+            let segs = [Segment { index: 0, url, path: dir.join("seg"), headers, proxy: None }];
+            let merger = Merger::start(crate::merge::tests::merge(&dir), &segs).unwrap();
+            let mut ctx = ctx();
+            ctx.tuning.max_attempts = 1;
+            let finish = Finish { to: &segs[0].path, claim: &|| false, watch: None, merge: Some((&merger, 0)) };
+            let stop = Stop::new(&ctx.cancel);
+            let client = client();
+            let get = download(&client, &ctx, &segs[0], &segs[0].path, None, stop, Some(finish));
+            let got = tokio::runtime::Runtime::new().unwrap().block_on(get);
+            assert_eq!(
+                got.map_err(|f| f.message),
+                Err("byte-range segment got 5 bytes, expected 4".to_owned()),
+                "{reply}"
+            );
+        }
     }
 
     #[tokio::test]

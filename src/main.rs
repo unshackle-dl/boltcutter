@@ -314,8 +314,20 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
     ok && !job_ctx.cancel.is_set()
 }
 
+/// glibc keeps the freed segment buffers in an arena per thread, so a process grew by hundreds of MB from job to job. Two
+/// arenas would hold less and slow the threads down. The limit counts only for threads that start after it, so it comes
+/// before the runtime.
+fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: no other thread runs yet
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 4)
+    };
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let _ = ON_END.set(end_running);
     const USAGE: &str =
         "usage: boltcutter [--protocol | --version | -V | --help | -h | decrypt], with JSON job lines (or one decrypt line) on stdin";

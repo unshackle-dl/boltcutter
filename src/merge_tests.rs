@@ -4,7 +4,7 @@ use crate::job::tests::{scratch, small_disk};
 use crate::mapped::ANY_FS;
 
 /// The budget is one per process, so the tests that set it run one at a time.
-static SERIAL: Mutex<()> = Mutex::new(());
+pub static SERIAL: Mutex<()> = Mutex::new(());
 
 /// The writer gives its segments to copy threads after its first append, on a file system that reserves blocks.
 pub static AT_ONCE: AtomicBool = AtomicBool::new(false);

@@ -1386,6 +1386,74 @@ mod tests {
         assert_eq!(*ranges.lock().unwrap(), [None, Some("bytes=4-".to_owned())]);
     }
 
+    /// A batch of three byte ranges, out of order, of one file at the origin, merged into dir/out.mp4 with its segments
+    /// in the folder at. Gives whether it ended ok, once its merge did.
+    fn merged_items(port: u16, dir: &Path, at: &Path) -> bool {
+        let mut items = segments(3, port, at);
+        for (item, range) in items.iter_mut().zip(["8-11", "0-3", "4-7"]) {
+            item.url = format!("http://127.0.0.1:{port}/file");
+            item.headers = vec![("Range".to_owned(), format!("bytes={range}"))];
+        }
+        // a merge test that runs beside this one could fill the budget
+        let _serial = crate::merge::tests::SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let merge = crate::merge::Merge { keep: false, ..crate::merge::tests::merge(dir) };
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let merger = Arc::new(crate::merge::Merger::start(merge, &items).unwrap());
+            let mut ctx = Ctx { merge: Some(merger.clone()), ..crate::fetch::tests::ctx() };
+            (ctx.tuning.retry_wait, ctx.tuning.max_attempts) = (0.0, 2);
+            let clients = vec![vec![crate::fetch::tests::client(); 1]];
+            let ok = run(Arc::new(ctx), clients, vec![0; 3], items, 1, false, false).await;
+            tokio::task::spawn_blocking(move || merger.finish()).await.unwrap() && ok
+        })
+    }
+
+    /// The 206 with the four bytes from start of "abcdefghijkl", and these headers.
+    fn item(start: usize, headers: &str) -> String {
+        let (end, body) = (start + 3, &"abcdefghijkl"[start..start + 4]);
+        format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/12\r\n{headers}Connection: close\r\n\r\n{body}")
+    }
+
+    /// The first byte that the Range of a request asks for.
+    fn first_byte(request: &str) -> usize {
+        request.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()?.parse().ok()).unwrap()
+    }
+
+    /// The segments are in a folder that does not exist, so a batch that writes one to a file fails. That is what a body
+    /// with no Content-Length does, since it could be longer than its range.
+    #[test]
+    fn a_merged_byte_range_needs_no_segment_file_when_its_length_is_known() {
+        use std::io::Write;
+        for (headers, ok) in [("Content-Length: 4\r\n", true), ("", false)] {
+            let port = answering(move |request, stream| {
+                let _ = stream.write_all(item(first_byte(request), headers).as_bytes());
+            });
+            let dir = scratch(&format!("items-{ok}"));
+            assert_eq!(merged_items(port, &dir, &dir.join("absent")), ok, "{headers}");
+            assert!(!ok || fs::read(dir.join("out.mp4")).unwrap() == b"ijklabcdefgh");
+        }
+    }
+
+    /// The body of one item is cut short and another item gets the wrong bytes first: each is fetched again whole.
+    #[test]
+    fn a_merged_byte_range_that_was_cut_or_is_another_range_is_fetched_again_whole() {
+        use std::io::Write;
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let log = starts.clone();
+        let port = answering(move |request, stream| {
+            let start = first_byte(request);
+            let first = !log.lock().unwrap().contains(&start);
+            log.lock().unwrap().push(start);
+            let reply = item(if first && start == 4 { 5 } else { start }, "Content-Length: 4\r\n");
+            let cut = if first && start == 0 { 2 } else { 0 };
+            let _ = stream.write_all(&reply.as_bytes()[..reply.len() - cut]);
+        });
+        let dir = scratch("items-again");
+        assert!(merged_items(port, &dir, &dir));
+        assert_eq!(fs::read(dir.join("out.mp4")).unwrap(), b"ijklabcdefgh");
+        assert_eq!(*starts.lock().unwrap(), [8, 0, 0, 4, 4]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "a partial or a segment file stays");
+    }
+
     /// An adaptive batch on a server that sends each response at a fixed speed runs more requests at once than its start
     /// count, since more requests are faster there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

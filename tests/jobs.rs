@@ -135,6 +135,24 @@ fn jobs_in_events_out_and_the_next_job_keeps_the_connections() {
     assert_eq!(paths[..4], ["/0", "/1", "/whole", "/missing"]);
     assert!(seen[..2].iter().any(|(connection, _)| *connection == seen[2].0), "no kept connection: {seen:?}");
 
+    // an arena starts at a multiple of 64 MiB and reserves as much; the limit of 4 counts that of the main thread too
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+    {
+        let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap();
+        let spans: Vec<(usize, usize, &str)> = (maps.lines())
+            .map(|line| {
+                let (from, rest) = line.split_once('-').unwrap();
+                let (to, rest) = rest.split_once(' ').unwrap();
+                (usize::from_str_radix(from, 16).unwrap(), usize::from_str_radix(to, 16).unwrap(), &rest[..4])
+            })
+            .collect();
+        let arena = |w: &&[(usize, usize, &str)]| {
+            (w[0].2, w[1].2) == ("rw-p", "---p") && w[0].0.is_multiple_of(64 << 20) && w[1].1 == w[0].0 + (64 << 20)
+        };
+        let arenas = spans.windows(2).filter(arena).count();
+        assert!((1..=3).contains(&arenas), "{arenas} arenas: {maps}");
+    }
+
     // the end of stdin ends the process
     drop(stdin);
     assert!(child.wait().unwrap().success());
