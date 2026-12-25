@@ -1272,6 +1272,34 @@ mod tests {
         assert_eq!(fs::read(dir.join("2.mp4")).unwrap(), b"data");
     }
 
+    /// The loser of a race stops in the middle of its gzip body: that is no failed try, and it leaves no file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_racer_that_loses_inside_a_gzip_body_leaves_no_trace() {
+        use std::io::{Read, Write};
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&body(100_000)).unwrap();
+        let (gzip, asked) = (gzip.finish().unwrap(), AtomicUsize::new(0));
+        let port = answering(move |request, stream| {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", gzip.len());
+            let _ = stream.write_all(head.as_bytes());
+            if request.starts_with("get /2 ") && asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = stream.write_all(&gzip[..gzip.len() / 2]);
+                let _ = stream.read(&mut [0]);
+                return;
+            }
+            let _ = stream.write_all(&gzip);
+        });
+        let dir = scratch("gzip-race");
+        let mut ctx = crate::fetch::tests::ctx();
+        ctx.tuning.hedge_stall_wait = 0.5;
+        let ctx = Arc::new(ctx);
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        assert!(run(ctx.clone(), clients, vec![0; 4], segments(4, port, &dir), 4, false, false).await);
+        assert_eq!(ctx.errors.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 4);
+        assert!((0..4).all(|i| fs::read(dir.join(format!("{i}.mp4"))).unwrap() == *body(100_000)));
+    }
+
     /// The segment at the merge cursor is raced while the window is still full, once finished segments wait behind it;
     /// the stall rule alone would race it only after the last segment. The output holds the segments in order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

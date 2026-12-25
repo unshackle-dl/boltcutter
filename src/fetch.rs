@@ -89,31 +89,126 @@ impl Budget {
     }
 }
 
-/// The content codings of a Content-Encoding value, without identity.
-pub fn codings(value: Option<&str>) -> Vec<String> {
+/// The content codings of a Content-Encoding value that sink() must undo. Any other name, such as the aws-chunked that a
+/// store keeps from the upload, says nothing about the bytes, and requests ignores it too.
+pub fn codings(value: &str) -> Vec<String> {
     value
-        .unwrap_or("")
-        .to_ascii_lowercase()
         .split(',')
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty() && c != "identity")
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| matches!(c.as_str(), "gzip" | "x-gzip" | "deflate" | "br" | "zstd"))
         .collect()
+}
+
+/// The writer of a body, whose finish() fails when an encoded body ended before its last byte or has a wrong checksum.
+pub trait Sink: Write {
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.flush()
+    }
+}
+
+impl Sink for BufWriter<fs::File> {}
+impl Sink for Box<dyn Write + Send + '_> {}
+
+/// A gzip body of one or more members. Bytes after a member that start no other one are padding, which curl, browsers
+/// and requests ignore too.
+struct Gzip<W: Write> {
+    /// None only while a new member takes over the writer.
+    member: Option<flate2::write::GzDecoder<W>>,
+    /// The first bytes after a member that ended, 3 at most.
+    after: Option<Vec<u8>>,
+}
+
+impl<W: Write> Gzip<W> {
+    fn new(out: W) -> Self {
+        Gzip { member: Some(flate2::write::GzDecoder::new(out)), after: None }
+    }
+
+    fn member(&mut self) -> std::io::Result<&mut flate2::write::GzDecoder<W>> {
+        self.member.as_mut().ok_or_else(|| std::io::Error::other("the gzip decoder failed before"))
+    }
+}
+
+impl<W: Write> Write for Gzip<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        const MAGIC: [u8; 3] = [0x1f, 0x8b, 8];
+        let Some(after) = &mut self.after else {
+            let n = self.member()?.write(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            self.member()?.try_finish()?;
+            self.after = Some(Vec::new());
+            return self.write(buf);
+        };
+        if after.len() == MAGIC.len() {
+            return Ok(buf.len());
+        }
+        let n = buf.len().min(MAGIC.len() - after.len());
+        after.extend(&buf[..n]);
+        if after[..] == MAGIC {
+            if let Some(ended) = self.member.take() {
+                let mut next = flate2::write::GzDecoder::new(ended.finish()?);
+                next.write_all(&MAGIC)?;
+                (self.member, self.after) = (Some(next), None);
+            }
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.member()?.flush()
+    }
+}
+
+impl<W: Write> Sink for Gzip<W> {
+    /// Some servers leave out the checksum and the length after the data, or a part of them, on every answer. The data
+    /// marks its own end, so such a body is whole; its decoder still takes the bytes that are missing.
+    fn finish(&mut self) -> std::io::Result<()> {
+        if self.after.is_none() {
+            let member = self.member()?;
+            if let Err(e) = member.try_finish() {
+                if e.kind() != std::io::ErrorKind::InvalidInput || member.write(&[0])? == 0 {
+                    return Err(e);
+                }
+            }
+        }
+        self.member()?.get_mut().flush()
+    }
+}
+
+impl<W: Write> Sink for flate2::write::ZlibDecoder<W> {
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.try_finish()?;
+        self.get_mut().flush()
+    }
+}
+
+impl<W: Write> Sink for brotli::DecompressorWriter<W> {
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.close()?;
+        self.get_mut().flush()
+    }
+}
+
+impl<W: Write> Sink for zstd::stream::write::Decoder<'_, W> {
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.do_finish()?;
+        self.get_mut().flush()
+    }
 }
 
 /// The file writer for a body: the server may encode it even when asked for identity, and the file holds the decoded
 /// bytes, so decode on the way to disk.
-pub fn sink(file: fs::File, codings: &[String], length: u64) -> Result<Box<dyn Write + Send>, Fail> {
+pub fn sink(file: fs::File, codings: &[String], length: u64) -> Result<Box<dyn Sink + Send>, Fail> {
     // a small body gets a small buffer: 256 KiB is above the malloc threshold, so each would map and unmap its own
     let size = if length == 0 { 256 << 10 } else { length.clamp(16 << 10, 256 << 10) };
     let out = BufWriter::with_capacity(usize::try_from(size).unwrap_or(256 << 10), file);
     Ok(match codings {
         [] => Box::new(out),
-        [c] if c == "gzip" || c == "x-gzip" => Box::new(flate2::write::MultiGzDecoder::new(out)),
+        [c] if c == "gzip" || c == "x-gzip" => Box::new(Gzip::new(out)),
         [c] if c == "deflate" => Box::new(flate2::write::ZlibDecoder::new(out)),
         [c] if c == "br" => Box::new(brotli::DecompressorWriter::new(out, 64 * 1024)),
-        [c] if c == "zstd" => {
-            Box::new(zstd::stream::write::Decoder::new(out).map_err(|e| Fail::io(e.to_string()))?.auto_flush())
-        }
+        [c] if c == "zstd" => Box::new(zstd::stream::write::Decoder::new(out).map_err(|e| Fail::io(e.to_string()))?),
         _ => return Err(Fail::io(format!("unsupported Content-Encoding {}", codings.join(", ")))),
     })
 }
@@ -219,7 +314,8 @@ struct Head {
 impl Head {
     fn read(resp: &wreq::Response) -> Self {
         let get = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok());
-        let codings = codings(get("content-encoding"));
+        let encodings = resp.headers().get_all("content-encoding").iter();
+        let codings: Vec<String> = encodings.filter_map(|v| v.to_str().ok()).flat_map(codings).collect();
         let length = if codings.is_empty() { resp.content_length().unwrap_or(0) } else { 0 };
         Head {
             status: resp.status(),
@@ -465,18 +561,23 @@ impl<'a> Transfer<'a> {
                 return self.in_memory(resp, held, ans.length, merger, i).await;
             }
         }
-        let mut f: Box<dyn Write + Send + '_> = match self.piece {
-            Some(p) => p.writer(p.from + self.written),
+        let mut f: Box<dyn Sink + Send + '_> = match self.piece {
+            Some(p) => Box::new(p.writer(p.from + self.written)),
             None => sink(self.open(resumed)?, &head.codings, ans.length)?,
         };
         let encoded = head.encoded();
-        let cut = self.write_body(resp, f.as_mut(), encoded).await?;
-        f.flush().map_err(|e| Fail::write(e, self.dest(), encoded))?;
+        let body = self.write_body(resp, f.as_mut(), encoded).await.and_then(|cut| {
+            // a body that was cut or stopped has no end to check
+            let end = if cut.is_some() || self.stop.now() { f.flush() } else { f.finish() };
+            end.map_err(|e| Fail::write(e, self.dest(), encoded)).map(|()| cut)
+        });
         drop(f);
-        if let Some(fail) = cut {
-            return Err(fail);
+        match body {
+            Ok(None) => self.settle(&head, ans.length, chunk_end, resume_start).await,
+            // a resume would keep the wrong bytes of a body that does not decode
+            Err(fail) if encoded && !fail.fatal() => Err(self.restart(fail.message)),
+            Ok(Some(fail)) | Err(fail) => Err(fail),
         }
-        self.settle(&head, ans.length, chunk_end, resume_start).await
     }
 
     /// Empties the partial, so that the next try gets the whole file. A partial that keeps its bytes keeps its length
@@ -925,18 +1026,192 @@ pub(crate) mod tests {
         assert!(!fail.message.contains("seg.mp4"), "{}", fail.message);
     }
 
+    /// 400,000 bytes that no coding makes much shorter, so half of an encoded body holds many of them.
+    fn noise() -> Vec<u8> {
+        let next = |x: &u32| Some(x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+        std::iter::successors(Some(1u32), next).take(400_000).map(|x| (x >> 24) as u8).collect()
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// data in each coding that sink() undoes.
+    fn encoded(data: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        let mut deflate = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        deflate.write_all(data).unwrap();
+        let mut br = Vec::new();
+        brotli::CompressorWriter::new(&mut br, 4096, 3, 22).write_all(data).unwrap();
+        vec![
+            ("gzip", gzip(data)),
+            ("x-gzip", gzip(data)),
+            ("deflate", deflate.finish().unwrap()),
+            ("br", br),
+            ("zstd", zstd::encode_all(data, 3).unwrap()),
+        ]
+    }
+
+    /// A 200 that announces length bytes of a body in this coding and sends these.
+    fn reply(coding: &str, length: usize, body: &[u8]) -> Vec<u8> {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Length: {length}\r\n\r\n");
+        [head.as_bytes(), body].concat()
+    }
+
+    /// A loopback origin that gives request i the reply i, and closes its connection after it unless hold. Gives the
+    /// port and the requests.
+    fn replying(replies: Vec<Vec<u8>>, hold: bool) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                let _ = stream.write_all(&reply);
+                while hold && matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+            }
+        });
+        (port, requests)
+    }
+
+    fn segment(port: u16, path: PathBuf) -> Segment {
+        Segment { index: 0, url: format!("http://127.0.0.1:{port}/seg"), path, headers: Vec::new(), proxy: None }
+    }
+
     #[test]
-    fn a_gzip_body_of_two_members_decodes_whole() {
-        let member = |data: &[u8]| {
-            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            e.write_all(data).unwrap();
-            e.finish().unwrap()
-        };
-        let dir = scratch("members");
-        let dest = dir.join("seg");
-        let mut f = sink(fs::File::create(&dest).unwrap(), &["gzip".into()], 0).map_err(|f| f.message).unwrap();
-        f.write_all(&[member(b"one "), member(b"two")].concat()).and_then(|()| f.flush()).unwrap();
-        assert_eq!(fs::read(&dest).unwrap(), b"one two");
+    fn only_the_codings_that_a_sink_undoes_count() {
+        assert_eq!(codings("GZIP , br"), ["gzip", "br"]);
+        assert_eq!(codings("aws-chunked, x-gzip"), ["x-gzip"]);
+        for name in ["", "identity", "aws-chunked", "utf-8", "binary", "none", "compress"] {
+            assert!(codings(name).is_empty(), "{name}");
+        }
+    }
+
+    /// Each coding must end in its body: one cut in a complete answer, or with a wrong checksum, is a failure.
+    #[tokio::test]
+    async fn an_encoded_body_is_a_file_only_when_it_came_whole() {
+        let (dir, client, data) = (scratch("encoded"), client(), noise());
+        let mut ctx = ctx();
+        ctx.tuning.max_attempts = 1;
+        let mut cases =
+            vec![("aws-chunked", data.clone(), true), ("gzip", [gzip(&data[..9]), gzip(&data[9..])].concat(), true)];
+        for (coding, body) in encoded(&data) {
+            let gz = coding.ends_with("gzip");
+            for lost in [body.len() / 2, if gz { 9 } else { 3 }] {
+                cases.push((coding, body[..body.len() - lost].to_vec(), false));
+            }
+            if gz {
+                // padding, a part of the trailer, and none of it
+                for pad in [&b"\r\n"[..], &[0; 9], &[0; 512], &[0x1f, 0x8b]] {
+                    cases.push((coding, [&body, pad].concat(), true));
+                }
+                cases.extend([3, 8].map(|lost| (coding, body[..body.len() - lost].to_vec(), true)));
+                cases.push((coding, [&body, &gzip(b"more")[..9]].concat(), false));
+            }
+            cases.push((coding, body, true));
+        }
+        let mut wrong = gzip(&data);
+        let crc = wrong.len() - 8;
+        wrong[crc] ^= 1;
+        cases.push(("gzip", wrong, false));
+        for (i, (coding, body, whole)) in cases.into_iter().enumerate() {
+            let (port, _) = replying(vec![reply(coding, body.len(), &body)], false);
+            let seg = segment(port, dir.join(i.to_string()));
+            let got = download(&client, &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel), None).await;
+            if whole {
+                assert!(got.is_ok_and(|n| n == Some(400_000)), "{i} {coding}");
+                assert!(fs::read(&seg.path).unwrap() == data, "{i} {coding}: wrong bytes");
+            } else {
+                let fail = got.err().unwrap_or_else(|| panic!("{i} {coding}: a cut body is a file"));
+                assert!(fail.message.starts_with("cannot decode the body: "), "{i} {coding}: {}", fail.message);
+                assert!(!seg.path.exists(), "{i} {coding}");
+            }
+        }
+    }
+
+    /// The name of a store and the real coding can come in two headers.
+    #[tokio::test]
+    async fn a_coding_in_a_second_header_is_undone() {
+        let (dir, client, ctx) = (scratch("two-headers"), client(), ctx());
+        let body = gzip(b"data");
+        let (port, _) = replying(vec![reply("aws-chunked\r\nContent-Encoding: gzip", body.len(), &body)], false);
+        let seg = segment(port, dir.join("seg"));
+        let got = download(&client, &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel), None).await;
+        assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
+        assert_eq!(fs::read(&seg.path).unwrap(), b"data");
+    }
+
+    /// The bytes of a body with a wrong checksum are as long as the file, so a resume would count them as complete.
+    #[tokio::test]
+    async fn a_body_that_does_not_decode_is_fetched_again_from_its_first_byte() {
+        let (dir, client, mut ctx) = (scratch("no-resume"), client(), ctx());
+        ctx.tuning.retry_wait = 0.0;
+        let good = gzip(b"data");
+        let mut wrong = good.clone();
+        let crc = wrong.len() - 8;
+        wrong[crc] ^= 1;
+        let (port, requests) = replying([wrong, good].iter().map(|b| reply("gzip", b.len(), b)).collect(), false);
+        let seg = segment(port, dir.join("seg"));
+        let got = download(&client, &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel), None).await;
+        assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
+        let requests = requests.lock().unwrap();
+        assert!(requests.len() == 2 && !requests[1].contains("range:"), "{requests:?}");
+    }
+
+    /// A full disk under a decoder stays a disk failure, which no retry follows. A small body reaches the disk only in
+    /// the flush of finish().
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_full_disk_under_an_encoded_body_is_a_disk_failure() {
+        let (dir, client, ctx) = (scratch("full-encoded"), client(), ctx());
+        let cases = encoded(b"small").into_iter().chain([("gzip", gzip(&noise()))]);
+        for (i, (coding, body)) in cases.enumerate() {
+            let (port, _) = replying(vec![reply(coding, body.len(), &body)], false);
+            let seg = segment(port, dir.join(i.to_string()));
+            std::os::unix::fs::symlink("/dev/full", dev_path(&seg.path)).unwrap();
+            let got = download(&client, &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel), None).await;
+            let fail = got.err().unwrap_or_else(|| panic!("{i} {coding}: a file on a full disk"));
+            let gave_up = Some("gave up after 1 failed attempts over 0s");
+            assert_eq!((fail.kind, fail.note.as_deref()), ("disk", gave_up), "{i} {coding}");
+        }
+    }
+
+    /// A lost connection or a stop in the middle of an encoded body is no decode failure: the partial stays for a resume.
+    #[tokio::test]
+    async fn an_encoded_body_that_was_cut_or_stopped_keeps_its_partial() {
+        let (dir, client, data) = (scratch("kept-partial"), client(), noise());
+        for (coding, body) in encoded(&data) {
+            for stopped in [false, true] {
+                let mut ctx = ctx();
+                ctx.tuning.max_attempts = 1;
+                let half = reply(coding, body.len(), &body[..body.len() / 2]);
+                let sent = (body.len() / 2) as u64;
+                let (port, _) = replying(vec![half], stopped);
+                let seg = segment(port, dir.join(format!("{coding}-{stopped}")));
+                let stop = async {
+                    while stopped && ctx.bytes.load(Ordering::Relaxed) < sent {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    if stopped {
+                        ctx.cancel.set();
+                    }
+                };
+                let get = download(&client, &ctx, &seg, &seg.path, None, Stop::new(&ctx.cancel), None);
+                let (got, ()) = tokio::join!(get, stop);
+                match got {
+                    Ok(n) => assert!(stopped && n.is_none(), "{coding}: {n:?}"),
+                    Err(fail) => assert!(!stopped && !fail.message.contains("decode"), "{coding}: {}", fail.message),
+                }
+                let partial = fs::read(dev_path(&seg.path)).unwrap();
+                assert!(!partial.is_empty() && data.starts_with(&partial), "{coding}: {} bytes", partial.len());
+            }
+        }
     }
 
     #[tokio::test]
