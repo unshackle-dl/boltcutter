@@ -116,6 +116,13 @@ impl Starts {
     }
 }
 
+/// How long each finished segment took, and the bytes per second of each that came whole over the network.
+#[derive(Default)]
+struct Paces {
+    durations: Vec<f64>,
+    speeds: Vec<f64>,
+}
+
 pub struct Shared {
     pub ctx: Arc<Ctx>,
     pub groups: Vec<Vec<Client>>,
@@ -128,7 +135,7 @@ pub struct Shared {
     /// Woken when the response of a first racer shows a size the tail boost could split.
     sized: tokio::sync::Notify,
     starts: Mutex<Starts>,
-    durations: Mutex<Vec<f64>>,
+    paces: Mutex<Paces>,
     /// The free slots, lowest first: slot s runs on client s modulo the clients of its group, so over HTTP/2 a fan-out
     /// of f puts at most f requests on each client.
     free: Mutex<BTreeSet<usize>>,
@@ -186,11 +193,25 @@ impl Shared {
         client >= target || (!open.contains(&(group, client)) && open.iter().any(|&(g, c)| g == group && c < target))
     }
 
-    fn finished(&self, i: usize) {
+    /// Notes the time of segment i, and its speed when got bytes came to its racers: none when a partial of an earlier
+    /// run was complete.
+    fn finished(&self, i: usize, got: u64) {
         let started = lock(&self.starts).at[i];
         if let Some(at) = started {
-            lock(&self.durations).push(at.elapsed().as_secs_f64());
+            let now = Instant::now();
+            let mut paces = lock(&self.paces);
+            paces.durations.push(now.saturating_duration_since(at).as_secs_f64());
+            if got > 0 {
+                paces.speeds.push(self.speed(i, got, at, now));
+            }
         }
+    }
+
+    /// The bytes per second of segment i since its response head, or since its start when that is later, as after a
+    /// rerun. The wait for the head is no part of it: the speed of a small segment would be that of the round trip.
+    fn speed(&self, i: usize, got: u64, started: Instant, now: Instant) -> f64 {
+        let from = self.watch[i].head.get().map_or(started, |&head| head.max(started));
+        got as f64 / now.saturating_duration_since(from).as_secs_f64().max(1e-3)
     }
 
     /// One racer of segment i.
@@ -234,7 +255,7 @@ impl Shared {
                 let group = self.client_of[i];
                 lock(&self.open).insert((group, worker % self.groups[group].len()));
                 if !hedge {
-                    self.finished(i);
+                    self.finished(i, self.watch[i].got.load(Ordering::Relaxed));
                 }
                 self.landed(i, &seg.path, false, n);
                 End::Wrote(n)
@@ -285,7 +306,8 @@ impl Shared {
             let _ = fs::remove_file(&parts.path);
             return End::Done;
         }
-        self.finished(i);
+        // the speed of several requests says nothing about that of one
+        self.finished(i, 0);
         if let Err(fail) = rename(&parts.path, &seg.path).await {
             return End::Failed(i, fail);
         }
@@ -357,13 +379,16 @@ struct Coordinator {
     tails: Vec<(usize, Weak<Tail>)>,
     waiting: VecDeque<Work>,
     last_hedge: Option<Instant>,
-    median: (usize, f64),
+    /// The count of finished segments with their median duration and speed: infinite before a speed is known, so that
+    /// each slow segment is raced.
+    median: (usize, f64, f64),
     /// The bytes of each racer at the last hedge check that saw them change, and when.
     progress: HashMap<usize, (u64, Instant)>,
+    /// The bytes of each racer at the start of its present speed window, when that was, and the speed over the window
+    /// before it: infinite in the first one.
+    windows: HashMap<usize, (u64, Instant, f64)>,
     /// The slot of the first racer of each segment, so that its hedge goes out on another connection.
     first_slot: Vec<usize>,
-    /// A request of this batch failed: the stall rule of the hedge is off.
-    erred: bool,
     failed: bool,
 }
 
@@ -547,6 +572,9 @@ impl Coordinator {
                 set.remove(&i);
             }
             self.progress.remove(&i);
+            self.windows.remove(&i);
+            self.s.watch[i].got.store(0, Ordering::Relaxed);
+            *lock(&self.s.watch[i].again) = None;
             lock(&self.s.starts).clear(i);
             self.s.handed[i].clear();
             self.remaining.push_front(i);
@@ -706,17 +734,22 @@ impl Coordinator {
         self.queue(Work::Race(i, true), first);
     }
 
-    /// The segments that run for longer than max(HEDGE_FACTOR x median duration, HEDGE_MIN_WAIT), or than
-    /// max(HEDGE_FACTOR x median duration, HEDGE_STALL_WAIT) when no byte of them arrived in HEDGE_STALL_WAIT: the
-    /// blocker if it is one, and the oldest others up to the free workers.
+    /// The segments that run for longer than max(HEDGE_FACTOR x median duration, HEDGE_MIN_WAIT) at less than the median
+    /// speed over HEDGE_FACTOR, or for longer than max(HEDGE_FACTOR x median duration, HEDGE_STALL_WAIT) when no byte of
+    /// them arrived in HEDGE_STALL_WAIT: the blocker if it is one, and the oldest others up to the free workers. A big
+    /// segment at full speed is not one: a second request starts at byte 0 and only takes bandwidth from it. The speed
+    /// is the lower of that since the head and that of the last window of HEDGE_MIN_WAIT / 2, which shows a crawl that
+    /// starts late.
     fn stuck(&mut self, now: Instant, blocker: Option<usize>) -> Vec<usize> {
         {
-            let durations = lock(&self.s.durations);
+            let paces = lock(&self.s.paces);
+            let Paces { durations, speeds } = &*paces;
             if durations.is_empty() {
                 return Vec::new();
             }
             if durations.len() != self.median.0 {
-                self.median = (durations.len(), median(&durations));
+                let speed = if speeds.is_empty() { f64::INFINITY } else { median(speeds) };
+                self.median = (durations.len(), median(durations), speed);
             }
         }
         let t = &self.s.ctx.tuning;
@@ -734,11 +767,20 @@ impl Coordinator {
                     now
                 }
             };
+            let since = lock(&self.s.watch[i].again).map_or(since, |again| again.max(since));
             now.saturating_duration_since(since) >= stall_wait
         };
-        // a racer may be waiting out a Retry-After, so after any failure only the slow rule applies
+        let mut windows = std::mem::take(&mut self.windows);
         let mut late = |i: usize, started: Instant| {
-            now.saturating_duration_since(started) > slow || (!self.erred && stalled(i, started))
+            let got = self.s.watch[i].got.load(Ordering::Relaxed);
+            let window = windows.entry(i).or_insert((got, now, f64::INFINITY));
+            let secs = now.saturating_duration_since(window.1).as_secs_f64();
+            if secs >= t.hedge_min_wait / 2.0 {
+                *window = (got, now, (got - window.0) as f64 / secs);
+            }
+            let speed = self.s.speed(i, got, started, now).min(window.2);
+            let slow = now.saturating_duration_since(started) > slow && speed * t.hedge_factor < self.median.2;
+            stalled(i, started) || slow
         };
         let mut starts = lock(&self.s.starts);
         let first = blocker.filter(|&i| {
@@ -749,12 +791,13 @@ impl Coordinator {
         let others = starts.stragglers(now, stall, free, gone, |i, at| !self.raceable(i) || !late(i, at));
         drop(starts);
         self.progress = progress;
+        self.windows = windows;
         first.into_iter().chain(others).collect()
     }
 
     /// The first racers with no response head after max(HEDGE_STALL_WAIT, HEDGE_FACTOR x the median time to the head
     /// of the others), oldest first and up to the free workers: a server that answers the others and not these. None
-    /// before any head or after a failure, which may be a Retry-After wait.
+    /// before any head. The time counts from the last try, since the wait before it may be a Retry-After.
     fn no_head(&self, now: Instant) -> Vec<usize> {
         let (s, t) = (&self.s, &self.s.ctx.tuning);
         let free = self.limit().saturating_sub(self.pending);
@@ -762,9 +805,12 @@ impl Coordinator {
         let late = |wait: Duration| {
             (starts.order.iter().take_while(move |&&(at, _)| now.saturating_duration_since(at) >= wait))
                 .filter(|&&(_, i)| s.watch[i].head.get().is_none() && self.raceable(i))
+                .filter(move |&&(_, i)| {
+                    lock(&s.watch[i].again).is_none_or(|again| now.saturating_duration_since(again) >= wait)
+                })
         };
         let stall = Duration::from_secs_f64(t.hedge_stall_wait);
-        if self.erred || free == 0 || late(stall).next().is_none() {
+        if free == 0 || late(stall).next().is_none() {
             return Vec::new();
         }
         let heads: Vec<f64> = (0..s.watch.len())
@@ -799,7 +845,6 @@ impl Coordinator {
             }
             let ctx = &self.s.ctx;
             let (errors, limited) = (ctx.errors.swap(0, Ordering::Relaxed), ctx.limited.swap(0, Ordering::Relaxed));
-            self.erred |= errors > 0;
             let repeated = ctx.repeated.swap(false, Ordering::Relaxed);
             self.adjust_fan(errors, limited, repeated);
             let (now, bytes, conns) = (self.now(), self.s.ctx.bytes.load(Ordering::Relaxed), self.conns());
@@ -891,7 +936,7 @@ fn coordinator(
         watch: (0..n).map(|_| Watch::default()).collect(),
         sized: tokio::sync::Notify::new(),
         starts: Mutex::new(Starts { at: vec![None; n], order: BTreeSet::new() }),
-        durations: Mutex::new(Vec::new()),
+        paces: Mutex::default(),
         free: Mutex::new((0..slots).collect()),
         target: AtomicUsize::new(usize::MAX),
         open: Mutex::default(),
@@ -923,10 +968,10 @@ fn coordinator(
         tails: Vec::new(),
         waiting: VecDeque::new(),
         last_hedge: None,
-        median: (0, 0.0),
+        median: (0, 0.0, 0.0),
         progress: HashMap::new(),
+        windows: HashMap::new(),
         first_slot: vec![usize::MAX; n],
-        erred: false,
         failed: false,
     }
 }
@@ -1509,6 +1554,9 @@ mod tests {
             }
             c.boosted.insert(0);
             c.progress.insert(0, (1, Instant::now()));
+            c.windows.insert(0, (1, Instant::now(), 1.0));
+            c.s.watch[0].got.store(1, Ordering::Relaxed);
+            *c.s.watch[0].again.lock().unwrap() = Some(Instant::now());
             c.s.starts.lock().unwrap().set(0, Instant::now());
             c.s.handed[0].set();
             let mut ends = [(Some(0), End::GaveUp(0, Fail::io("racer"))), (None, End::PartFailed(0, Fail::io("part")))];
@@ -1521,8 +1569,11 @@ mod tests {
             c.take(second);
             assert_eq!((c.failed, &c.remaining), (false, &VecDeque::from([0])), "{hedged} {part_first}");
             let starts = c.s.starts.lock().unwrap();
-            assert!(starts.at[0].is_none() && starts.order.is_empty() && c.progress.is_empty());
+            assert!(starts.at[0].is_none() && starts.order.is_empty());
+            assert!(c.progress.is_empty() && c.windows.is_empty());
             assert!(c.hedged.is_empty() && c.gave_up.is_empty() && !c.s.handed[0].is_set());
+            let watch = &c.s.watch[0];
+            assert!(watch.got.load(Ordering::Relaxed) == 0 && watch.again.lock().unwrap().is_none());
         }
     }
 
@@ -1577,7 +1628,10 @@ mod tests {
             ctx.tuning.max_attempts = 1;
             let clients = vec![vec![crate::fetch::tests::client(); 8]];
             let began = Instant::now();
-            assert!(run(Arc::new(ctx), clients, vec![0; 2], segments(2, port, &dir), 8, false, false).await);
+            let mut c = coordinator(Arc::new(ctx), clients, vec![0; 2], segments(2, port, &dir), 8, false, false);
+            assert!(c.run().await);
+            let speeds = c.s.paces.lock().unwrap().speeds.len();
+            assert_eq!(speeds, if ranges && !refused { 0 } else { 2 }, "tail parts give no speed");
             let body: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
             for i in 0..2 {
                 assert_eq!(fs::read(dir.join(format!("{i}.mp4"))).unwrap(), body, "{ranges} {refused}");
@@ -1671,6 +1725,72 @@ mod tests {
         assert_eq!(ctx.errors.load(Ordering::Relaxed), 0);
         assert_eq!(fs::read_dir(&*dir).unwrap().count(), 4);
         assert!((0..4).all(|i| fs::read(dir.join(format!("{i}.mp4"))).unwrap() == *body(100_000)));
+    }
+
+    /// A failure of one segment does not delay the race of another one that stalls. The segment that waits out its
+    /// Retry-After gets no second request during that wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_segment_does_not_delay_the_race_of_a_stalled_one_and_its_wait_is_no_stall() {
+        use crate::parts::tests::{origin, Serve};
+        let (fast, _) = origin(body(4096), |_, _| Serve::Fast);
+        let asked = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let (log, began) = (asked.clone(), Instant::now());
+        let port = answering(move |request, stream| {
+            let held = request.starts_with("get /held ");
+            let nth = {
+                let mut log = log.lock().unwrap();
+                let times = if held { &mut log.0 } else { &mut log.1 };
+                times.push(began.elapsed().as_secs_f64());
+                times.len()
+            };
+            let head: &[u8] = match (held, nth) {
+                (true, 1) => return std::thread::sleep(Duration::from_secs(20)),
+                (false, 1) => b"HTTP/1.1 429 X\r\nRetry-After: 3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                _ => b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata",
+            };
+            let _ = std::io::Write::write_all(stream, head);
+        });
+        let dir = scratch("stall-failed");
+        let mut segments = segments(4, fast, &dir);
+        segments[1].url = format!("http://127.0.0.1:{port}/held");
+        segments[2].url = format!("http://127.0.0.1:{port}/failed");
+        let mut ctx = crate::fetch::tests::ctx();
+        ctx.tuning.hedge_stall_wait = 1.0;
+        let clients = vec![vec![crate::fetch::tests::client(); 8]];
+        assert!(run(Arc::new(ctx), clients, vec![0; 4], segments, 8, false, false).await);
+        let (held, failed) = &*asked.lock().unwrap();
+        assert!(held.len() == 2 && (1.0..2.5).contains(&(held[1] - held[0])), "the stalled segment: {held:?}");
+        assert!(failed.len() == 2 && failed[1] - failed[0] > 2.9, "the waiting segment: {failed:?}");
+    }
+
+    /// A segment ten times as big as the others and as fast gets no second request, however long it runs; one that
+    /// crawls gets one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_big_segment_at_the_speed_of_the_others_is_not_raced_and_a_crawling_one_is() {
+        for (step, requests) in [(4096, 1), (256, 2)] {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = asked.clone();
+            let port = answering(move |request, stream| {
+                let big = request.starts_with("get /3 ");
+                let first = big && count.fetch_add(1, Ordering::SeqCst) == 0;
+                let data = vec![7u8; if big { 40 * 4096 } else { 4 * 4096 }];
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+                let _ = std::io::Write::write_all(stream, head.as_bytes());
+                for piece in data.chunks(if first { step } else { 4096 }) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if std::io::Write::write_all(stream, piece).is_err() {
+                        return;
+                    }
+                }
+            });
+            let dir = scratch(&format!("big-{step}"));
+            let mut ctx = crate::fetch::tests::ctx();
+            ctx.tuning.hedge_min_wait = 0.6;
+            let clients = vec![vec![crate::fetch::tests::client(); 4]];
+            assert!(run(Arc::new(ctx), clients, vec![0; 4], segments(4, port, &dir), 4, false, false).await);
+            assert_eq!(asked.load(Ordering::SeqCst), requests, "{step} bytes per 50 ms");
+            assert_eq!(fs::read(dir.join("3.mp4")).unwrap(), vec![7u8; 40 * 4096]);
+        }
     }
 
     /// The segment at the merge cursor is raced while the window is still full, once finished segments wait behind it;
@@ -2222,6 +2342,57 @@ mod tests {
         let clients = vec![vec![crate::fetch::tests::client(); 4]];
         assert!(run(Arc::new(ctx), clients, vec![0; n], segments(n, port, &dir), 4, true, false).await);
         assert!(!held.load(Ordering::SeqCst), "the last segments waited for the slow one");
+    }
+
+    #[test]
+    fn a_segment_that_got_no_bytes_has_a_duration_and_no_speed() {
+        let dir = scratch("paces");
+        let clients = vec![vec![crate::fetch::tests::client()]];
+        let ctx = Arc::new(crate::fetch::tests::ctx());
+        let c = coordinator(ctx, clients, vec![0], segments(1, 1, &dir), 1, false, false);
+        c.s.starts.lock().unwrap().set(0, Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
+        c.s.watch[0].head.set(Instant::now()).unwrap();
+        c.s.finished(0, 0);
+        c.s.finished(0, 4);
+        let paces = c.s.paces.lock().unwrap();
+        assert_eq!((paces.durations.len(), paces.speeds.len()), (2, 1));
+        assert!(paces.speeds[0] > 8.0, "the wait for the head counts: {}", paces.speeds[0]);
+    }
+
+    /// Checks one running segment twice a second while the others took 1.5 s, at 1 MB/s each.
+    #[test]
+    fn a_running_segment_is_raced_for_its_own_speed_and_not_for_its_size_or_the_wait_before_it() {
+        const MB: f64 = 1e6;
+        // the seconds from the start to the head and to a retry, the bytes after a count of seconds, and the race
+        type Case = (&'static str, bool, f64, Option<f64>, fn(f64) -> f64, Option<f64>);
+        let cases: [Case; 8] = [
+            ("full speed", true, 0.0, None, |s| s * MB, None),
+            ("half the speed", true, 0.0, None, |s| s * MB / 2.0, None),
+            ("a crawl", true, 0.0, None, |s| s * MB / 10.0, Some(5.5)),
+            ("a crawl after 20 s", true, 0.0, None, |s| s.min(20.0) * MB + s * 1e3, Some(22.5)),
+            ("a late head", true, 4.0, None, |s| (s - 4.0) * MB, None),
+            ("a head from before a rerun", true, -30.0, None, |s| s * MB, None),
+            ("an early retry", true, 0.0, Some(0.3), |s| s * MB, None),
+            ("no speed known", false, 0.0, None, |s| s * MB, Some(5.5)),
+        ];
+        let dir = scratch("own-speed");
+        for (name, known, head, again, bytes, raced) in cases {
+            let mut ctx = crate::fetch::tests::ctx();
+            (ctx.tuning.hedge_factor, ctx.tuning.hedge_min_wait, ctx.tuning.hedge_stall_wait) = (3.0, 5.0, 1.0);
+            let clients = vec![vec![crate::fetch::tests::client()]];
+            let mut c = coordinator(Arc::new(ctx), clients, vec![0], segments(1, 1, &dir), 1, false, false);
+            let began = Instant::now();
+            let after = |secs: f64| began + Duration::from_secs_f64(secs + 30.0);
+            c.s.starts.lock().unwrap().set(0, after(0.0));
+            c.s.watch[0].head.set(after(head)).unwrap();
+            *c.s.watch[0].again.lock().unwrap() = again.map(after);
+            *c.s.paces.lock().unwrap() = Paces { durations: vec![1.5], speeds: if known { vec![MB] } else { vec![] } };
+            let found = (1..80).map(|n| f64::from(n) / 2.0).find(|&secs| {
+                c.s.watch[0].got.store(bytes(secs).max(0.0) as u64, Ordering::Relaxed);
+                !c.stuck(after(secs), None).is_empty()
+            });
+            assert_eq!(found, raced, "{name}");
+        }
     }
 
     #[test]

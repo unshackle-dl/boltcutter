@@ -1,7 +1,7 @@
 //! One file: a segment, a whole file or one ranged part, with its .!dev partial and resume, the verdicts of ranges.rs
 //! on each response and the retry budget.
 
-use crate::job::{dev_path, emit, file_len, retry_event, Fail, Segment, Stop, Tuning};
+use crate::job::{dev_path, emit, file_len, lock, retry_event, Fail, Segment, Stop, Tuning};
 use crate::merge::{Held, Merger};
 use crate::part_file::Piece;
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
@@ -300,6 +300,8 @@ pub struct Watch {
     pub got: AtomicU64,
     /// When the first response head came in.
     pub head: std::sync::OnceLock<Instant>,
+    /// When the next try after a failure starts: a wait before it, such as a Retry-After, is no stall.
+    pub again: std::sync::Mutex<Option<Instant>>,
 }
 
 /// Moves the complete file at from to its final name: save, or for a racer the segment once it won the claim. A lost
@@ -846,6 +848,9 @@ impl<'a> Transfer<'a> {
         }
         // a part obeys each short Retry-After: the sequential download after it has the backoff
         let delay = retry_delay(t, &fail, tries, self.piece.is_some() || self.budget.failures == 1);
+        if let Some((watch, _)) = self.finish.and_then(|f| f.watch) {
+            *lock(&watch.again) = Some(Instant::now() + Duration::from_secs_f64(delay));
+        }
         // the .!dev file of a racer never gets its name without .!dev, so a racer names the partial
         let file = if self.finish.is_some() { &self.tmp } else { self.save };
         let counts = [tries, limit, self.budget.failures, self.budget.resumes];
