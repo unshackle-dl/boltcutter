@@ -62,8 +62,9 @@ pub struct Tuning {
     pub hedge_stall_wait: f64,
     /// Segments queued per worker of the target, submission_window(1).
     pub submission_window: usize,
-    /// The adaptive worker count: seconds per decision, the fewest workers, the failures in one tick that halve the
-    /// count, the gain that pays for a step, and the first wait between probes.
+    /// The adaptive worker count: seconds per decision, the fewest workers, which only a 429 reaches, the failures in
+    /// one tick that undo the last step or halve the count, down to the start at most, the gain that pays for a step,
+    /// and the first wait between probes.
     pub adaptive_tick: f64,
     pub adaptive_min: usize,
     pub adaptive_error_burst: u32,

@@ -287,6 +287,8 @@ pub struct Finish<'a> {
     /// The merge that takes the segment, and its index there: a whole body or byte range that fits in its budget stays in
     /// memory.
     pub merge: Option<(&'a Merger, usize)>,
+    /// Whether a racer whose try got no answer gives the segment back, for another connection.
+    pub leave: &'a (dyn Fn() -> bool + Sync),
 }
 
 /// What a batch sees of the first racer of a segment while it runs.
@@ -794,6 +796,12 @@ impl<'a> Transfer<'a> {
         complete(self.finish, &self.tmp, self.save, total_written).await
     }
 
+    /// Whether the racer hands its segment back after a try with no answer; one with a partial stays, since only it
+    /// knows the ETag of those bytes.
+    fn leaves(&self) -> bool {
+        self.resume_offset == 0 && self.finish.is_some_and(|f| (f.leave)())
+    }
+
     /// The retry decision after a failed try: the wait before the next one, or the failure with its give-up note.
     fn retry(&mut self, mut fail: Fail) -> Result<f64, Fail> {
         let t = &self.ctx.tuning;
@@ -926,8 +934,9 @@ async fn run(mut transfer: Transfer<'_>) -> Result<Option<u64>, Fail> {
         if piece.is_some_and(|p| p.give_back(&fail)) {
             return Err(Fail { given_back: transfer.budget.attempts, ..fail });
         }
+        let answered = fail.status.is_some() || fail.head.is_some();
         let delay = transfer.retry(fail)?;
-        if stop.nap(delay).await {
+        if stop.nap(delay).await || (!answered && transfer.leaves()) {
             return Ok(None);
         }
     }
@@ -1543,7 +1552,13 @@ pub(crate) mod tests {
             let merger = Merger::start(crate::merge::tests::merge(&dir), &segs).unwrap();
             let mut ctx = ctx();
             ctx.tuning.max_attempts = 1;
-            let finish = Finish { to: &segs[0].path, claim: &|| false, watch: None, merge: Some((&merger, 0)) };
+            let finish = Finish {
+                to: &segs[0].path,
+                claim: &|| false,
+                watch: None,
+                merge: Some((&merger, 0)),
+                leave: &|| false,
+            };
             let stop = Stop::new(&ctx.cancel);
             let client = client();
             let get = download(&client, &ctx, &segs[0], &segs[0].path, None, stop, Some(finish));
@@ -1562,14 +1577,24 @@ pub(crate) mod tests {
         let (partial, seg) = (dir.join("seg.mp4.p.!dev"), dir.join("seg.mp4"));
         fs::write(&partial, b"data").unwrap();
         let lost = || true;
-        let step =
-            complete(Some(Finish { to: &seg, claim: &lost, watch: None, merge: None }), &partial, &partial, 4).await;
+        let step = complete(
+            Some(Finish { to: &seg, claim: &lost, watch: None, merge: None, leave: &|| false }),
+            &partial,
+            &partial,
+            4,
+        )
+        .await;
         assert!(matches!(step, Ok(Step::Stopped)));
         assert!(!partial.exists() && !seg.exists());
         fs::write(&partial, b"data").unwrap();
         let won = || false;
-        let step =
-            complete(Some(Finish { to: &seg, claim: &won, watch: None, merge: None }), &partial, &partial, 4).await;
+        let step = complete(
+            Some(Finish { to: &seg, claim: &won, watch: None, merge: None, leave: &|| false }),
+            &partial,
+            &partial,
+            4,
+        )
+        .await;
         assert!(matches!(step, Ok(Step::Done(4))));
         assert!(!partial.exists());
         assert_eq!(fs::read(&seg).unwrap(), b"data");
@@ -1587,7 +1612,7 @@ pub(crate) mod tests {
         let segment = Segment { index: 0, url: String::new(), path: seg.clone(), headers: Vec::new(), proxy: None };
         let client = client();
         let stop = Stop { cancel: &ctx.cancel, abort: None, claimed: Some(&done) };
-        let finish = Finish { to: &seg, claim: &claim, watch: None, merge: None };
+        let finish = Finish { to: &seg, claim: &claim, watch: None, merge: None, leave: &|| false };
         let fail = download(&client, &ctx, &segment, &target, None, stop, Some(finish)).await.unwrap_err();
         assert!(fail.message.contains("seg.mp4"), "{}", fail.message);
         assert!(done.is_set());

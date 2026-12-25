@@ -897,7 +897,7 @@ fn a_racer_that_gets_its_segment_whole_in_memory_removes_its_old_partial() {
     fs::write(dev_path(&racer), b"da").unwrap();
     let (ctx, client) = (tests::ctx(), tests::client());
     let won = || false;
-    let finish = Finish { to: &segment.path, claim: &won, watch: None, merge: Some((&merger, 0)) };
+    let finish = Finish { to: &segment.path, claim: &won, watch: None, merge: Some((&merger, 0)), leave: &|| false };
     let got = rt.block_on(download(&client, &ctx, &segment, &racer, None, Stop::new(&ctx.cancel), Some(finish)));
     assert_eq!(got.map_err(|f| f.message).unwrap(), Some(4));
     assert!(!segment.path.exists(), "the body did not stay in memory");

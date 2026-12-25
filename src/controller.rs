@@ -24,8 +24,10 @@ struct Probe {
 ///
 /// From the start count it doubles while a step gains enough, then holds and probes one step up or down after a wait
 /// that doubles with each probe that does not pay. A step up that loses half the speed goes back at once. Fewer workers
-/// replace more only when they are as fast, and never below the start. A failure burst halves the count, and a 429
-/// also locks the ceiling below the count that drew it for the rest of the batch.
+/// replace more only when they are as fast, and never below the start. A failure burst undoes the step that led to
+/// it or halves the count, down to the start at most, since the start is what a fixed count would hold; one at the start
+/// puts off the next step. A 429 may go below the start, and locks the ceiling below the count that drew it for the
+/// rest of the batch.
 pub struct Controller {
     start: usize,
     cap: usize,
@@ -58,6 +60,8 @@ pub struct Controller {
     up: bool,
     /// The room of the last tick: more room than the count held at reopens the climb.
     room: usize,
+    /// No byte came since a failure burst.
+    down: bool,
 }
 
 impl Controller {
@@ -90,6 +94,7 @@ impl Controller {
             next: 0.0,
             up: true,
             room: cap,
+            down: false,
         }
     }
 
@@ -133,6 +138,7 @@ impl Controller {
         let t = self.target;
         let kept = self.kept;
         self.kept &= v == 0.0;
+        self.down &= v == 0.0;
         if room > self.room && t >= self.room {
             (self.climbing, self.next, self.wait) = (true, now, self.first_wait);
         }
@@ -145,16 +151,23 @@ impl Controller {
             return None;
         }
         // the step that led to the failures, else half the count
-        let back = match self.probe {
-            Some(p) if p.from < t => p.from,
-            _ => (t / 2).max(self.min),
-        };
+        let stepped = self.probe.map(|p| p.from).filter(|&from| from < t);
+        let back = stepped.unwrap_or((t / 2).max(self.min));
         if limited > 0 {
             self.cap = back.min(self.cap);
             return self.lower(back, now, 2, "rate_limited");
         }
         if errors >= self.burst {
-            return self.lower(back, now, 2, "errors");
+            self.down = true;
+            self.lower(back.max(self.start.min(t)), now, 2, "errors");
+            if stepped.is_some() || (v > 0.0 && t <= self.start) {
+                // the server takes no more than the count before the step, or not even the start
+                (self.up, self.wait) = (true, self.wait * 2.0);
+            } else {
+                // a burst far above the start, or an outage, says little about the count: climb again after the wait
+                self.climbing = true;
+            }
+            return Some("errors");
         }
         if kept {
             return None;
@@ -244,17 +257,22 @@ impl Controller {
     }
 
     fn hold(&mut self, v: f64, now: f64, room: usize) -> Option<&'static str> {
+        // in an outage more workers would pay on no evidence; a server that is only slow to answer, or that leaves
+        // some requests without an answer, serves more of them
+        if v == 0.0 && self.down {
+            return None;
+        }
         if self.held == 0 {
             (self.speed, self.settled) = (v, 0.0);
         } else {
             // half the square of a step from one tick to the next: a level shift counts once, not until the mean
-            // catches up
-            let step = (v - self.prev) / self.prev.max(1.0);
+            // catches up; relative to the faster tick, or a nearly empty tick would hide every gain for a minute
+            let step = (v - self.prev) / self.prev.max(v).max(1.0);
             self.var = 0.8 * self.var + 0.1 * step * step;
             self.speed = 0.7 * self.speed + 0.3 * v;
         }
         (self.prev, self.held) = (v, self.held + 1);
-        if self.climbing && self.climb(room).is_some() {
+        if self.climbing && now >= self.next && self.climb(room).is_some() {
             return Some("climb");
         }
         let t = self.target;
@@ -393,9 +411,15 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_burst_halves_the_count_and_a_shrunk_budget_lowers_it_at_once() {
-        let (counts, reasons) = simulate(20.0, |_, _| 100e6, |t, _| (if (10.0..10.1).contains(&t) { 3 } else { 0 }, 0));
-        assert_eq!(counts[105], 8, "{reasons:?}");
+    fn a_failure_burst_halves_the_count_down_to_the_start_and_a_shrunk_budget_lowers_it_at_once() {
+        let (counts, reasons) = simulate(20.0, per_request, |t, _| (if (10.0..10.1).contains(&t) { 3 } else { 0 }, 0));
+        assert_eq!((counts[99], counts[105]), (64, 32), "{reasons:?}");
+        assert!(counts[105..180].iter().all(|&n| n == 32), "no climb before the wait: {reasons:?}");
+        assert_eq!(counts[195], 64, "{reasons:?}");
+        let (counts, reasons) = simulate(60.0, per_request, |_, n| (if n > 16 { 3 } else { 1 }, 0));
+        assert!(counts.iter().all(|&n| n >= 16), "{reasons:?}");
+        let (counts, reasons) = simulate(60.0, per_request, |_, _| (3, 0));
+        assert!(counts.iter().all(|&n| n == 16), "a server that always fails some: {reasons:?}");
         let mut c = Controller::new(&tuning(), 16, 64);
         c.update(0.0, 0, 0, 0, 64, false);
         let m = c.update(0.5, 1, 0, 0, 10, false).unwrap();
@@ -408,6 +432,32 @@ mod tests {
         assert_eq!(c.target, 10);
         let m = c.update(6.0, bytes + 50_000_000, 0, 0, 64, false).unwrap();
         assert_eq!((m.old, m.new, m.reason), (10, 20, "climb"), "more room opens the climb at once");
+    }
+
+    /// No byte came yet, from a server that is slow to answer or that leaves each running request without an answer.
+    #[test]
+    fn the_count_climbs_while_no_byte_and_no_failure_comes() {
+        let (counts, reasons) = simulate(5.0, |_, _| 0.0, none);
+        assert_eq!((counts[10], counts[15]), (32, 64), "{reasons:?}");
+        let (counts, reasons) = simulate(20.0, |t, n| if t < 1.2 { 0.0 } else { per_request(t, n) }, none);
+        assert!(counts[25..].iter().all(|&n| n >= 48), "{reasons:?}");
+    }
+
+    /// The server serves some requests of the start count and refuses the others for 3 s.
+    #[test]
+    fn a_failure_burst_at_the_start_puts_off_a_small_step_and_no_climb() {
+        let (counts, reasons) = simulate(20.0, per_request, |t, _| (if t < 3.0 { 3 } else { 0 }, 0));
+        assert!(counts[..100].iter().all(|&n| n == 16), "{reasons:?}");
+        assert_eq!(reasons[0], "probe_up", "{reasons:?}");
+    }
+
+    /// The server refuses what is above 40: the count settles between the start and the limit, and tries less often.
+    #[test]
+    fn a_step_that_leads_to_failures_is_undone_and_tried_again_later_and_smaller() {
+        let (counts, reasons) = simulate(120.0, per_request, |_, n| (if n > 40 { 9 } else { 0 }, 0));
+        assert_eq!(reasons[..4], ["climb", "climb", "errors", "probe_up"], "{reasons:?}");
+        assert!(counts[30..].iter().all(|&n| n >= 32), "{reasons:?}");
+        assert!(counts.iter().filter(|&&n| n > 40).count() * 10 < counts.len(), "{reasons:?}");
     }
 
     #[test]
@@ -433,6 +483,22 @@ mod tests {
         assert_eq!(counts(&resumed, &|i| i < 8, 7)[7], 8, "a 429 among them");
         assert_eq!(counts(&network, &|i| i == 2, 99), [16, 32, 32, 32, 16, 16, 16, 16, 16, 16], "one on trial");
         assert_eq!(counts(&network, &|i| i % 2 == 1, 99)[9], 16, "every second tick");
+    }
+
+    /// The server resets every connection and answers nothing until the end of the outage, then sends a few bytes.
+    #[test]
+    fn the_count_climbs_again_soon_after_an_outage_and_not_in_it() {
+        for end in [13.3, 30.3] {
+            let speed = |t: f64, n| match t {
+                t if t < 10.0 || t > end + 0.15 => per_request(t, n),
+                t if t > end => 1e4,
+                _ => 0.0,
+            };
+            let (counts, reasons) = simulate(60.0, speed, |t, _| (if (10.0..10.1).contains(&t) { 64 } else { 0 }, 0));
+            assert_eq!(counts[99], 64, "{reasons:?}");
+            assert!(counts[105..(end * 10.0) as usize].iter().all(|&n| n == 32), "{reasons:?}");
+            assert!(counts[(end * 10.0) as usize + 90..].iter().all(|&n| n >= 48), "{counts:?} {reasons:?}");
+        }
     }
 
     #[test]

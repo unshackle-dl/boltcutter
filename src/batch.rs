@@ -40,7 +40,7 @@ enum End {
     /// A racer that gave up before it won the claim: the other racer of the segment may still finish it.
     GaveUp(usize, Fail),
     PartFailed(usize, Fail),
-    /// A racer of a segment that the tail parts took over stopped and deleted its partial.
+    /// A racer gave its segment away and deleted its partial: to the tail parts, or back to the queue.
     Yielded(usize),
 }
 
@@ -132,6 +132,10 @@ pub struct Shared {
     /// The free slots, lowest first: slot s runs on client s modulo the clients of its group, so a fan-out of f puts at most f
     /// requests on each client.
     free: Mutex<BTreeSet<usize>>,
+    /// The target of the controller, for the racers: a fixed count lowers none.
+    target: AtomicUsize,
+    /// The clients, as (group, client), that finished a segment, so whose connection is open.
+    open: Mutex<HashSet<(usize, usize)>>,
     /// The end of each task, with the segment when a racer ended.
     tx: mpsc::UnboundedSender<(Option<usize>, End)>,
 }
@@ -170,6 +174,16 @@ impl Shared {
     /// Claims segment i for the racer that finished it; true when it was claimed already.
     fn claim(&self, i: usize) -> bool {
         self.done[i].set()
+    }
+
+    /// Whether a racer of segment i whose try failed gives it back: its slot is above the lowered target, or its client
+    /// has yet to finish a segment while another one did. A server that limits the connections refuses that one again
+    /// and again, and the segment runs at once on an open connection.
+    fn leaves(&self, i: usize, worker: usize) -> bool {
+        let (group, target) = (self.client_of[i], self.target.load(Ordering::Relaxed));
+        let client = worker % self.groups[group].len();
+        let open = lock(&self.open);
+        client >= target || (!open.contains(&(group, client)) && open.iter().any(|&(g, c)| g == group && c < target))
     }
 
     fn finished(&self, i: usize) {
@@ -213,9 +227,12 @@ impl Shared {
             claim: &claim,
             watch: Some((&self.watch[i], &self.sized)),
             merge: self.ctx.merge.as_deref().map(|m| (m, i)),
+            leave: &|| self.leaves(i, worker),
         };
         match download(self.client(i, &slot), &self.ctx, seg, &target, None, stop, Some(finish)).await {
             Ok(Some(n)) => {
+                let group = self.client_of[i];
+                lock(&self.open).insert((group, worker % self.groups[group].len()));
                 if !hedge {
                     self.finished(i);
                 }
@@ -223,16 +240,16 @@ impl Shared {
                 End::Wrote(n)
             }
             Ok(None) => {
-                // the loser of a race, or the racer of a segment the tail parts took: its partial is never resumed
-                let handed = self.handed[i].is_set() && !self.ctx.cancel.is_set();
-                if self.done[i].is_set() || handed {
+                let (done, cancelled) = (self.done[i].is_set(), self.ctx.cancel.is_set());
+                if done || !cancelled {
+                    // the loser of a race, or a racer that gives the segment away: its partial is never resumed
                     let _ = fs::remove_file(dev_path(&target));
                     let _ = fs::remove_file(&target);
                 }
-                if handed {
-                    End::Yielded(i)
-                } else {
+                if done || cancelled {
                     End::Done
+                } else {
+                    End::Yielded(i)
                 }
             }
             Err(fail) if won.load(Ordering::Relaxed) => End::Failed(i, fail),
@@ -363,6 +380,12 @@ impl Coordinator {
         }
     }
 
+    /// Sets the count of the controller, for the coordinator and for the racers.
+    fn set_target(&mut self, target: usize) {
+        self.target = target;
+        self.s.target.store(target, Ordering::Relaxed);
+    }
+
     /// The most connections the batch may hold now: its workers and its share of the run budget, up to the ceiling.
     fn conns(&self) -> usize {
         let ctx = &self.s.ctx;
@@ -388,33 +411,48 @@ impl Coordinator {
     }
 
     /// Start the queued work while less runs than the limit. The window stages more work than the limit, so the free
-    /// slots alone would not hold a lowered target.
+    /// slots alone would not hold a lowered target. A segment that waits for an open client holds back nothing behind it.
     fn launch(&mut self) {
-        while !self.waiting.is_empty() {
-            let slot = {
+        let mut at = 0;
+        while at < self.waiting.len() {
+            let (slot, again) = {
                 let mut free = lock(&self.s.free);
                 if self.slots - free.len() >= self.limit() {
                     return;
                 }
-                let (i, hedge) = match self.waiting.front() {
-                    Some(&Work::Race(i, hedge)) => (i, hedge),
-                    Some(&Work::Part(i, _) | &Work::PartRace(i, _, _)) => (i, false),
+                let (i, hedge, again) = match self.waiting.get(at) {
+                    Some(&Work::Race(i, hedge)) => (i, hedge, !hedge && self.first_slot[i] != usize::MAX),
+                    Some(&Work::Part(i, _) | &Work::PartRace(i, _, _)) => (i, false, false),
                     None => return,
                 };
                 // the requests go to the first target clients of each block of n slots, so that a count above the
                 // target holds no connection; a hedge goes to another client than its first racer when one is free
-                let n = self.s.groups[self.s.client_of[i]].len();
+                let group = self.s.client_of[i];
+                let n = self.s.groups[group].len();
                 let t = self.target.min(n);
+                // requests that meet no open connection open one each, also over HTTP/2, so the first goes alone; a
+                // segment that a racer gave back waits for an open one, which over HTTP/1 only the first block has
+                let open = lock(&self.s.open);
+                let is_open = |s: usize| open.contains(&(group, s % n));
+                let again = again && (0..t).any(is_open);
+                let h1 = self.s.ctx.h1.load(Ordering::Relaxed);
+                let ready = |s: &usize| if again { is_open(*s) && (*s < n || !h1) } else { is_open(*s) || *s < n };
                 let pick = |avoid: Option<usize>| {
                     (0..self.slots)
                         .step_by(n)
-                        .find_map(|b| free.range(b..b + t).copied().find(|s| Some(s % n) != avoid))
+                        .find_map(|b| free.range(b..b + t).copied().find(|s| Some(s % n) != avoid && ready(s)))
                 };
                 let other = hedge.then(|| pick(Some(self.first_slot[i] % n))).flatten();
-                other.or_else(|| pick(None)).and_then(|slot| free.take(&slot))
+                (other.or_else(|| pick(None)).and_then(|slot| free.take(&slot)), again)
             };
-            let Some(slot) = slot else { return };
-            let (s, work) = (self.s.clone(), self.waiting.pop_front().expect("checked above"));
+            let Some(slot) = slot else {
+                if !again {
+                    return;
+                }
+                at += 1;
+                continue;
+            };
+            let (s, work) = (self.s.clone(), self.waiting.remove(at).expect("checked above"));
             if let Work::Race(i, false) = work {
                 self.first_slot[i] = slot;
             }
@@ -456,7 +494,12 @@ impl Coordinator {
                     c.kept = true;
                 }
             }
-            End::Yielded(i) => self.rerun(i),
+            End::Yielded(i) if self.boosted.contains(&i) => self.rerun(i),
+            End::Yielded(i) if self.racing[i] == 0 => self.queue(Work::Race(i, false), true),
+            // the other racer has the segment alone, so its failure is the last one
+            End::Yielded(i) => {
+                self.gave_up.insert(i);
+            }
             End::PartFailed(i, fail) if !fail.fatal() => {
                 // a server that refuses the ranges it announced may still send the whole body
                 self.skipped.insert(i);
@@ -732,7 +775,8 @@ impl Coordinator {
                         "ev": "workers", "old": m.old, "new": m.new, "speed_bps": m.speed.round(), "reason": m.reason,
                     }));
                 }
-                self.target = c.target;
+                let target = c.target;
+                self.set_target(target);
             }
             self.launch();
             self.tail_boost();
@@ -814,6 +858,8 @@ fn coordinator(
         starts: Mutex::new(Starts { at: vec![None; n], order: BTreeSet::new() }),
         durations: Mutex::new(Vec::new()),
         free: Mutex::new((0..slots).collect()),
+        target: AtomicUsize::new(usize::MAX),
+        open: Mutex::default(),
         tx,
     });
     Coordinator {
@@ -909,6 +955,161 @@ mod tests {
         c.launch();
         assert_eq!(running(&c), 6);
         ctx.cancel.set();
+    }
+
+    /// A climb over HTTP/2 with a fan-out: a client whose connection is not open yet gets one request, not one per
+    /// stream.
+    #[tokio::test]
+    async fn a_new_connection_gets_its_first_request_alone() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = scratch("first-alone");
+        let segments = segments(64, held.local_addr().unwrap().port(), &dir);
+        let ctx = Arc::new(crate::fetch::tests::ctx());
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        let mut c = coordinator(ctx.clone(), clients, vec![0; 64], segments, 2, true, true);
+        (c.target, c.fan) = (4, 4);
+        c.s.open.lock().unwrap().extend([(0, 0), (0, 1), (1, 2)]);
+        c.submit(10);
+        // the slots of each of the 4 clients: fan_max_h2
+        let on = |c: &Coordinator, n: usize| 16 - c.s.free.lock().unwrap().iter().filter(|&s| s % 4 == n).count();
+        assert_eq!([0, 1, 2, 3].map(|n| on(&c, n)), [4, 4, 1, 1]);
+        c.s.open.lock().unwrap().insert((0, 2));
+        c.submit(6);
+        assert_eq!([0, 1, 2, 3].map(|n| on(&c, n)), [5, 5, 5, 1]);
+        ctx.cancel.set();
+    }
+
+    /// A racer whose try fails on a slot above the lowered target gives the segment back, to run first on a slot below
+    /// it; with its other racer still running, that one has the segment alone. One below the target tries again.
+    #[tokio::test]
+    async fn a_failed_try_above_a_lowered_target_goes_back_to_the_queue() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let refusing = Arc::new(AtomicBool::new(false));
+        let refuse = refusing.clone();
+        let port = answering(move |_, stream| {
+            let served = count.fetch_add(1, Ordering::SeqCst) % 2 == 1;
+            if served || refuse.load(Ordering::SeqCst) {
+                let status = if served { "200 OK" } else { "503 Service Unavailable" };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata");
+                let _ = std::io::Write::write_all(stream, head.as_bytes());
+            }
+        });
+        let dir = scratch("leaves");
+        let mut ctx = crate::fetch::tests::ctx();
+        ctx.tuning.retry_wait = 0.01;
+        let clients = vec![vec![crate::fetch::tests::client(); 2]];
+        let mut c = coordinator(Arc::new(ctx), clients, vec![0; 2], segments(2, port, &dir), 1, true, false);
+        c.set_target(1);
+        assert!(matches!(c.s.race(0, false, 1).await, End::Yielded(0)));
+        assert_eq!(asked.fetch_add(1, Ordering::SeqCst), 1);
+        assert!(matches!(c.s.race(1, false, 0).await, End::Wrote(4)), "a slot below the target");
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+
+        // slot 1 is below the target, but only client 0 finished a segment
+        c.set_target(2);
+        asked.store(0, Ordering::SeqCst);
+        assert!(matches!(c.s.race(0, false, 1).await, End::Yielded(0)), "a client that finished nothing");
+
+        // an answered request has a connection, and its failures count as those of one download
+        refusing.store(true, Ordering::SeqCst);
+        asked.store(0, Ordering::SeqCst);
+        assert!(matches!(c.s.race(0, false, 1).await, End::Wrote(4)), "a 503");
+        refusing.store(false, Ordering::SeqCst);
+        fs::remove_file(dir.join("0.mp4")).unwrap();
+        c.s.done[0].clear();
+        c.s.open.lock().unwrap().remove(&(0, 1));
+
+        // bytes on disk: only this racer knows the file they came from
+        fs::write(dev_path(&racer_path(&dir.join("0.mp4"), "p")), b"da").unwrap();
+        asked.store(0, Ordering::SeqCst);
+        assert!(matches!(c.s.race(0, false, 1).await, End::Wrote(4)), "a partial");
+
+        (c.pending, c.racing[0]) = (2, 2);
+        c.hedged.insert(0);
+        c.take((Some(0), End::Yielded(0)));
+        assert_eq!((c.pending, c.failed), (1, false), "the other racer runs on");
+        (c.first_slot[0], c.first_slot[1]) = (1, 0);
+        let open = std::mem::take(&mut *c.s.open.lock().unwrap());
+        c.queue(Work::Race(1, false), true);
+        assert_eq!((c.waiting.len(), c.first_slot[1]), (0, 0), "no open client to wait for");
+        c.s.free.lock().unwrap().insert(0);
+        c.pending -= 1;
+        c.s.open.lock().unwrap().extend(open.into_iter().filter(|&o| o == (0, 0)));
+        c.s.free.lock().unwrap().remove(&0);
+        c.take((Some(0), End::Yielded(0)));
+        assert_eq!((c.pending, c.racing[0], c.waiting.len()), (1, 1, 1), "it waits for client 0, not for slot 1");
+        c.s.free.lock().unwrap().insert(0);
+        c.launch();
+        assert_eq!((c.waiting.len(), c.first_slot[0]), (0, 0), "no racer was left, so the segment runs again");
+        c.take((Some(0), End::GaveUp(0, Fail::io("gone"))));
+        assert!(c.failed, "the last racer gave up");
+    }
+
+    /// Client 0 is the only open one and is busy: a segment that a racer gave back waits for it, and the fresh segments
+    /// and the hedge behind it start. Over HTTP/1 a second request on client 0 would open a connection, over HTTP/2 not.
+    #[tokio::test]
+    async fn a_returned_segment_holds_nothing_back_and_opens_no_connection() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        for h1 in [true, false] {
+            let dir = scratch(&format!("holds-back-{h1}"));
+            let ctx = Arc::new(crate::fetch::tests::ctx());
+            ctx.h1.store(h1, Ordering::Relaxed);
+            let clients = vec![(0..5).map(|_| crate::fetch::tests::client()).collect()];
+            let mut c = coordinator(ctx.clone(), clients, vec![0; 8], segments(8, port, &dir), 5, false, true);
+            c.submit(1);
+            c.s.open.lock().unwrap().insert((0, 0));
+            c.first_slot[7] = 4;
+            c.queue(Work::Race(7, false), true);
+            assert_eq!((c.waiting.len(), c.first_slot[7]), if h1 { (1, 4) } else { (0, 5) }, "HTTP/1: {h1}");
+            c.submit(2);
+            c.start_hedge(0, false);
+            assert_eq!(c.waiting.len(), usize::from(h1), "HTTP/1: {h1}, free: {:?}", c.s.free.lock().unwrap());
+            c.s.free.lock().unwrap().insert(0);
+            c.launch();
+            assert_eq!((c.waiting.len(), c.first_slot[7]), (0, if h1 { 0 } else { 5 }), "HTTP/1: {h1}");
+            ctx.cancel.set();
+        }
+    }
+
+    /// The server closes each connection above 6: the requests that a climb puts above it end on the open ones, and
+    /// none retries on its refused connection until it gives up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_climb_past_the_connection_limit_of_a_server_fails_no_segment() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let open = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicUsize::new(0));
+        let over = refused.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, open) = (stream.unwrap(), open.clone());
+                if open.load(Ordering::SeqCst) >= 6 {
+                    over.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+                open.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while stream.read(&mut buf).is_ok_and(|n| n > 0) {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32768\r\n\r\n");
+                        for _ in 0..8 {
+                            std::thread::sleep(Duration::from_millis(10));
+                            let _ = stream.write_all(&[7u8; 4096]);
+                        }
+                    }
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        let (n, dir) = (300, scratch("limit"));
+        let mut ctx = crate::fetch::tests::ctx();
+        (ctx.tuning.adaptive_tick, ctx.tuning.hedge_min_wait, ctx.tuning.retry_wait) = (0.2, 60.0, 0.5);
+        let clients = (0..16).map(|_| crate::fetch::tests::client()).collect();
+        assert!(run(Arc::new(ctx), vec![clients], vec![0; n], segments(n, port, &dir), 3, true, false).await);
+        assert!(refused.load(Ordering::SeqCst) > 0, "the count did not climb past the limit");
     }
 
     /// A hedge still in the queue when its batch ends, and a racer that starts after it, send no request, take no file
@@ -1793,6 +1994,9 @@ mod tests {
         let mut c = coordinator(Arc::new(ctx), clients, vec![0; 8], segments(8, 1, &dir), 4, false, true);
         c.fan = 4;
         assert_eq!(c.limit(), 16, "HTTP/2: four streams on each of the 4 connections");
+        (c.target, c.fan) = (7, 16);
+        assert_eq!(c.limit(), 112, "HTTP/2: each connection of a climb takes the fan-out");
+        (c.target, c.fan) = (4, 4);
         c.s.ctx.h1.store(true, Ordering::Relaxed);
         assert_eq!(c.limit(), 7, "HTTP/1: the 4 workers and a share of 3");
         c.s.ctx.extra.store(100, Ordering::Relaxed);
