@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// The attempts limits that one file may spend on 503 answers while the job gets bytes. A server with 2 requests at a
+/// time refused one file 11 times for 16 workers.
+const CROWDED_ROUNDS: u32 = 4;
+
 /// The retry counters of one file: progress refreshes the attempts, failures never reset.
 pub struct Budget {
     attempts: u32,
@@ -47,6 +51,12 @@ impl Budget {
     pub fn refresh(&mut self) {
         self.attempts = 1;
         self.outages = 0;
+    }
+
+    /// Leaves two attempts below the limit, so that a failure of another kind still gets a retry, with the backoff as
+    /// far as it got. A limit of 1 stays reached.
+    fn spare(&mut self, t: &Tuning) {
+        self.attempts = self.attempts.min(t.max_attempts.saturating_sub(2)).max(1);
     }
 
     /// progress is the bytes the failed try added, None when it lost some. Returns the action, the limit and the try
@@ -389,6 +399,8 @@ struct Transfer<'a> {
     headers: Vec<(String, String)>,
     item_range: bool,
     budget: Budget,
+    /// The body bytes of the job at the last failure of this file.
+    job_bytes: u64,
     started: Instant,
     /// The complete length and the ETag of the file that the bytes on disk came from, which a resume must match.
     known_total: Option<u64>,
@@ -423,6 +435,7 @@ impl<'a> Transfer<'a> {
             item_range: header(&headers, "range").is_some(),
             headers,
             budget: Budget::new(),
+            job_bytes: 0,
             started: Instant::now(),
             known_total: None,
             etag: None,
@@ -783,6 +796,17 @@ impl<'a> Transfer<'a> {
         }
         let progress = if self.item_range && self.piece.is_none() { 0 } else { self.kept() };
         let gain = progress.checked_sub(self.secured);
+        let job_bytes = self.ctx.bytes.load(Ordering::Relaxed);
+        // a part that gives up leaves the file to a sequential download, which is faster than long waits
+        let waits = self.piece.is_none() || fail.retry_after.is_some_and(|w| (1.0..=t.retry_wait).contains(&w));
+        // a server that caps the requests at a time may answer 503 above its cap; one that has only this file down does too
+        let crowded = fail.status == Some(429)
+            || (fail.status == Some(503) && self.budget.failures < CROWDED_ROUNDS * t.max_attempts);
+        if waits && crowded && job_bytes > self.job_bytes {
+            // the host serves the other files of the job, so this one only lost the race for its rate limit
+            self.budget.spare(t);
+        }
+        self.job_bytes = job_bytes;
         let (action, limit, tries) = self.budget.on_failure(t, fail.outage(), gain, self.item_range, fail.fatal());
         if action == Action::GiveUp {
             fail.note = Some(format!(
@@ -964,6 +988,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::job::tests::{scratch, tuning};
     use crate::job::Flag;
+    use crate::part_file::Parts;
     pub(crate) use crate::request::tests::{answer, client, ctx, routing};
     use crate::request::tests::{hooked, waiting};
     use std::sync::atomic::AtomicU32;
@@ -1033,6 +1058,62 @@ pub(crate) mod tests {
         }
         assert_eq!(wait(Some(1.0), 3, false), 1.0);
         assert_eq!(wait(Some(600.0), 1, false), 60.0);
+    }
+
+    /// The waits of a file, or of a ranged part, whose try n fails with the status and Retry-After of fail(n) until it
+    /// gives up, 20 at most, in a job that got 1000 bytes before the first failure and more bytes before each later one.
+    fn waits(part: bool, max_attempts: u32, more: u64, fail: impl Fn(u32) -> (u16, Option<f64>)) -> Vec<f64> {
+        let (client, mut ctx, dir) = (client(), ctx(), scratch(if part { "waits-part" } else { "waits" }));
+        ctx.tuning.max_attempts = max_attempts;
+        ctx.bytes.store(1000, Ordering::Relaxed);
+        let seg = Segment { index: 0, url: String::new(), path: dir.join("file"), headers: Vec::new(), proxy: None };
+        let parts =
+            part.then(|| Parts::create(dir.join("parts"), 20, vec![(0, 9), (10, 19)], 2, &ctx.tuning).ok().unwrap());
+        let mut transfer = Transfer::new(&client, &ctx, &seg, &seg.path, Stop::new(&ctx.cancel));
+        transfer.piece = parts.as_ref().map(|parts| Piece { parts, i: 0, from: 0, race: false });
+        let tries = (0..20).map_while(|n| {
+            let (status, retry_after) = fail(n);
+            let wait = transfer.retry(Fail { kind: "status", status: Some(status), retry_after, ..Default::default() });
+            ctx.bytes.fetch_add(more, Ordering::Relaxed);
+            wait.ok()
+        });
+        tries.collect()
+    }
+
+    #[test]
+    fn a_rate_limited_file_lives_and_backs_off_while_the_job_gets_bytes() {
+        let fed = waits(false, 5, 1, |_| (429, None));
+        assert_eq!(fed.len(), 20);
+        assert!(fed[2..].iter().all(|wait| (8.0..=8.8).contains(wait)), "{fed:?}");
+        assert_eq!(waits(false, 5, 0, |_| (429, None)).len(), 4, "a host that refuses every request ends the job");
+        assert_eq!(waits(false, 5, 1, |_| (500, None)).len(), 4);
+        assert_eq!(
+            waits(false, 5, 1, |_| (503, None)).len(),
+            20,
+            "a server may refuse with a 503 what is above its cap"
+        );
+        assert_eq!(waits(false, 2, 1, |_| (503, None)).len(), 8, "a file that is down ends the job");
+        assert_eq!(waits(false, 5, 0, |_| (503, None)).len(), 4);
+        assert_eq!(waits(false, 1, 1, |_| (429, None)).len(), 0, "a job with one attempt has no retry");
+        let short = waits(false, 2, 1, |_| (429, Some(0.0)));
+        assert!(short[0] == 0.0 && short[1..].iter().all(|&wait| wait >= 2.0), "{short:?}");
+    }
+
+    #[test]
+    fn a_rate_limited_file_has_a_retry_left_for_a_failure_of_another_kind() {
+        let one = waits(false, 5, 1, |n| (if n == 9 { 500 } else { 429 }, Some(1.0)));
+        assert_eq!(one.len(), 20, "{one:?}");
+        let down = waits(false, 5, 1, |n| (if n < 9 { 429 } else { 500 }, Some(1.0)));
+        assert_eq!(down.len(), 10, "{down:?}");
+    }
+
+    #[test]
+    fn a_rate_limited_part_lives_only_on_a_short_retry_after() {
+        assert_eq!(waits(true, 5, 1, |_| (429, Some(1.0))).len(), 20);
+        for retry_after in [None, Some(0.0), Some(10.0)] {
+            assert_eq!(waits(true, 5, 1, |_| (429, retry_after)).len(), 4, "{retry_after:?}");
+        }
+        assert_eq!(waits(true, 5, 1, |_| (429, Some(0.0))), [0.0; 4], "a part leaves the file to its fallback at once");
     }
 
     #[test]
