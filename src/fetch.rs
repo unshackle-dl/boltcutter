@@ -558,7 +558,10 @@ impl<'a> Transfer<'a> {
             return Err(head.failure());
         }
         if ans.verdict == Verdict::Reject {
-            return Err(Fail::io(ans.reason));
+            let fail = Fail::io(ans.reason);
+            // a server that ignores the Range of a tail part ignores that of a retry too, and sends the segment whole
+            let tail = self.piece.is_some() && self.ctx.segmented;
+            return if tail { Ok(Step::Fatal(fail)) } else { Err(fail) };
         }
         let total = head.content_range.as_deref().and_then(parse_content_range).and_then(|(_, _, total)| total);
         if self.piece.is_some_and(|p| !p.same(head.etag.as_deref(), total)) {

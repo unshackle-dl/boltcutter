@@ -1578,8 +1578,9 @@ mod tests {
     }
 
     /// A segment of 64 KiB whose whole body trickles at 1 KiB per 20 ms and whose ranged parts, with ranges, come at
-    /// once; refused gives each part a 500. Gives the port and the Range of each request.
-    fn trickling(ranges: bool, refused: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+    /// once; with refused each part gets this status, and with a 200 the whole body. Gives the port and the Range of each
+    /// request.
+    fn trickling(ranges: bool, refused: Option<u16>) -> (u16, Arc<Mutex<Vec<String>>>) {
         use std::io::Write;
         let body: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -1591,7 +1592,8 @@ mod tests {
             let range = request.lines().find_map(|l| l.strip_prefix("range: bytes=")).map(str::to_owned);
             log.lock().unwrap().push(range.clone().unwrap_or_default());
             let accept = if ranges { "Accept-Ranges: bytes\r\n" } else { "" };
-            let Some((start, end)) = range.as_deref().and_then(|r| r.split_once('-')) else {
+            let Some((start, end)) = range.as_deref().and_then(|r| r.split_once('-')).filter(|_| refused != Some(200))
+            else {
                 let head = format!("HTTP/1.1 200 OK\r\n{accept}Content-Length: 65536\r\nConnection: close\r\n\r\n");
                 let _ = stream.write_all(head.as_bytes());
                 for chunk in body.chunks(1024) {
@@ -1602,7 +1604,7 @@ mod tests {
                 }
                 return;
             };
-            if refused {
+            if refused.is_some() {
                 let _ = stream.write_all(b"HTTP/1.1 500 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 return;
             }
@@ -1617,31 +1619,37 @@ mod tests {
     }
 
     /// The tail boost runs without the adaptive worker count, splits only a segment whose server takes ranges, and a
-    /// part that fails puts its segment back whole. No partial stays behind.
+    /// part that fails puts its segment back whole, at once when the server ignores its Range. No partial stays behind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_last_big_segments_go_to_ranged_parts_on_the_idle_workers() {
-        for (ranges, refused) in [(true, false), (false, false), (true, true)] {
+        for (ranges, refused) in [(true, None), (false, None), (true, Some(500)), (true, Some(200))] {
             let (port, asked) = trickling(ranges, refused);
-            let dir = scratch(&format!("boost-{ranges}-{refused}"));
+            let dir = scratch(&format!("boost-{ranges}-{refused:?}"));
             let mut ctx = crate::fetch::tests::ctx();
             (ctx.tuning.tail_boost_min_segment_size, ctx.tuning.tail_boost_part_size) = (16 << 10, 16 << 10);
-            ctx.tuning.max_attempts = 1;
+            ctx.tuning.max_attempts = if refused == Some(200) { 5 } else { 1 };
             let clients = vec![vec![crate::fetch::tests::client(); 8]];
             let began = Instant::now();
             let mut c = coordinator(Arc::new(ctx), clients, vec![0; 2], segments(2, port, &dir), 8, false, false);
             assert!(c.run().await);
             let speeds = c.s.paces.lock().unwrap().speeds.len();
-            assert_eq!(speeds, if ranges && !refused { 0 } else { 2 }, "tail parts give no speed");
+            assert_eq!(speeds, if ranges && refused.is_none() { 0 } else { 2 }, "tail parts give no speed");
             let body: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
             for i in 0..2 {
-                assert_eq!(fs::read(dir.join(format!("{i}.mp4"))).unwrap(), body, "{ranges} {refused}");
+                assert_eq!(fs::read(dir.join(format!("{i}.mp4"))).unwrap(), body, "{ranges} {refused:?}");
             }
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "a partial stayed: {ranges} {refused}");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "a partial stayed: {ranges} {refused:?}");
             let parts = asked.lock().unwrap().iter().filter(|r| !r.is_empty()).count();
             match (ranges, refused) {
-                (true, false) => assert!(parts >= 4 && began.elapsed() < Duration::from_millis(1000), "{parts}"),
+                (true, None) => assert!(parts >= 4 && began.elapsed() < Duration::from_millis(1000), "{parts}"),
                 (false, _) => assert_eq!(parts, 0),
-                (true, true) => assert!(parts >= 2 && asked.lock().unwrap().len() >= parts + 4, "{asked:?}"),
+                (true, Some(200)) => {
+                    let asked = asked.lock().unwrap();
+                    let once: HashSet<_> = asked.iter().filter(|r| !r.is_empty()).collect();
+                    assert!(parts >= 2 && began.elapsed() < Duration::from_secs(5), "{:?} {asked:?}", began.elapsed());
+                    assert!(parts <= 2 * once.len(), "a part was asked again: {asked:?}");
+                }
+                (true, _) => assert!(parts >= 2 && asked.lock().unwrap().len() >= parts + 4, "{asked:?}"),
             }
         }
     }
