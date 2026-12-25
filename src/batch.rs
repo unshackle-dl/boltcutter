@@ -246,10 +246,9 @@ impl Shared {
         let seg = &self.segments[i];
         let client = self.client(i, &slot);
         let failure = match race {
-            Some(part) => tail.parts.take(part, true, client, &self.ctx, seg).await,
-            None => tail.parts.run(client, &self.ctx, seg, false).await,
-        }
-        .err();
+            Some(part) => tail.parts.take(part, true, 0, client, &self.ctx, seg).await.err(),
+            None => tail.parts.run(client, &self.ctx, seg, false).await.err(),
+        };
         drop(slot);
         let last = tail.left.fetch_sub(1, Ordering::SeqCst) == 1;
         let parts = &tail.parts;

@@ -105,6 +105,8 @@ pub struct Fail {
     pub note: Option<String>,
     /// The head event whose response hook failed this try.
     pub head: Option<u64>,
+    /// The tries in a row that failed when the runner of a part gave it back after this one, else 0.
+    pub given_back: u32,
 }
 
 impl Fail {
@@ -153,6 +155,24 @@ pub fn report(index: usize, fail: &Fail) {
     emit(serde_json::json!({
         "ev": "error", "index": index, "kind": fail.kind, "message": fail.message,
         "status": fail.status, "errno": fail.errno, "note": fail.note, "head": fail.head,
+    }));
+}
+
+/// The retry event of a failed try of file, with the try number and the limit of its kind of failure, and the failures
+/// and resumes of the file so far.
+pub fn retry_event(
+    index: usize,
+    file: &Path,
+    resume: bool,
+    fail: &Fail,
+    delay: f64,
+    [tries, limit, failures, resumes]: [u32; 4],
+) {
+    emit(serde_json::json!({
+        "ev": "retry", "index": index, "file": file.file_name().map(|n| n.to_string_lossy()),
+        "action": if resume { "resume" } else { "retry" }, "kind": fail.kind, "status": fail.status,
+        "message": fail.message, "tries": tries, "limit": limit, "delay": delay, "failures": failures,
+        "resumes": resumes, "head": fail.head,
     }));
 }
 

@@ -1,7 +1,7 @@
 //! One file: a segment, a whole file or one ranged part, with its .!dev partial and resume, the verdicts of ranges.rs
 //! on each response and the retry budget.
 
-use crate::job::{dev_path, emit, file_len, Fail, Segment, Stop, Tuning};
+use crate::job::{dev_path, emit, file_len, retry_event, Fail, Segment, Stop, Tuning};
 use crate::merge::{Held, Merger};
 use crate::part_file::Piece;
 use crate::ranges::{parse_content_range, range_answer, Mode, Verdict};
@@ -827,12 +827,8 @@ impl<'a> Transfer<'a> {
         let delay = retry_delay(t, &fail, tries, self.piece.is_some() || self.budget.failures == 1);
         // the .!dev file of a racer never gets its name without .!dev, so a racer names the partial
         let file = if self.finish.is_some() { &self.tmp } else { self.save };
-        emit(serde_json::json!({
-            "ev": "retry", "index": self.seg.index, "file": file.file_name().map(|n| n.to_string_lossy()),
-            "action": if action == Action::Resume { "resume" } else { "retry" }, "kind": fail.kind,
-            "status": fail.status, "message": fail.message, "tries": tries, "limit": limit, "delay": delay,
-            "failures": self.budget.failures, "resumes": self.budget.resumes, "head": fail.head,
-        }));
+        let counts = [tries, limit, self.budget.failures, self.budget.resumes];
+        retry_event(self.seg.index, file, action == Action::Resume, &fail, delay, counts);
         Ok(delay)
     }
 }
@@ -853,8 +849,9 @@ pub async fn resume(client: &Client, ctx: &Ctx, seg: &Segment, left: Partial) ->
 }
 
 /// download(): the file at save, or with piece the bytes of a ranged part written at their offset in the pre-sized
-/// save path, with only advance events; a racer gives up at its first failure. Some(bytes) once it is complete, None when stop
-/// ends it first. With finish, the complete file goes to finish.to instead of save, and only after its claim is won.
+/// save path, with only advance events; a racer gives up at its first failure, and a runner at a refusal of a part it can
+/// give back. Some(bytes) once it is complete, None when stop ends it first. With finish, the complete file goes to
+/// finish.to instead of save, and only after its claim is won.
 pub async fn download(
     client: &Client,
     ctx: &Ctx,
@@ -866,6 +863,7 @@ pub async fn download(
 ) -> Result<Option<u64>, Fail> {
     let mut transfer = Transfer::new(client, ctx, seg, save, stop);
     (transfer.piece, transfer.finish) = (piece, finish);
+    transfer.budget.attempts += piece.map_or(0, |p| p.tried);
     if piece.is_none() {
         transfer.resume_offset = match start(ctx, save, &transfer.tmp)? {
             Start::Done(n) if finish.is_none() => return Ok(Some(n)),
@@ -918,6 +916,9 @@ async fn run(mut transfer: Transfer<'_>) -> Result<Option<u64>, Fail> {
         }
         if piece.is_some_and(|p| p.race) {
             return Err(fail);
+        }
+        if piece.is_some_and(|p| p.give_back(&fail)) {
+            return Err(Fail { given_back: transfer.budget.attempts, ..fail });
         }
         let delay = transfer.retry(fail)?;
         if stop.nap(delay).await {
@@ -1070,7 +1071,7 @@ pub(crate) mod tests {
         let parts =
             part.then(|| Parts::create(dir.join("parts"), 20, vec![(0, 9), (10, 19)], 2, &ctx.tuning).ok().unwrap());
         let mut transfer = Transfer::new(&client, &ctx, &seg, &seg.path, Stop::new(&ctx.cancel));
-        transfer.piece = parts.as_ref().map(|parts| Piece { parts, i: 0, from: 0, race: false });
+        transfer.piece = parts.as_ref().map(|parts| Piece { parts, i: 0, from: 0, race: false, tried: 0 });
         let tries = (0..20).map_while(|n| {
             let (status, retry_after) = fail(n);
             let wait = transfer.retry(Fail { kind: "status", status: Some(status), retry_after, ..Default::default() });

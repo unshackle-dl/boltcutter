@@ -1,7 +1,7 @@
 //! The ranged parts of one file. A single URL and the tail boost of a batch both download theirs with one runner.
 
-use crate::fetch::download;
-use crate::job::{lock, Fail, Segment, Stop};
+use crate::fetch::{download, retry_delay};
+use crate::job::{lock, retry_event, Fail, Segment, Stop};
 use crate::part_file::{Part, Parts, Piece, Racer};
 use crate::request::{Client, Ctx};
 use std::sync::atomic::Ordering;
@@ -32,40 +32,73 @@ impl Parts {
         gap.map_or(self.size, |p| *lock(&p.front))
     }
 
-    /// Downloads the next part not taken yet until none is left, then, with wait, races slow parts while one is open; a
-    /// stop ends it, and a failed part aborts the other runners. A batch races its parts on workers of its own.
+    /// Downloads the next waiting part until none is left, then, with wait, races slow parts while one is open; a stop
+    /// ends it, and a failed part aborts the other runners. A batch races its parts on workers of its own. With wait, a
+    /// runner that the server refuses gives its part back and pauses, and ends after max_attempts tries in a row.
     pub async fn run(&self, client: &Client, ctx: &Ctx, seg: &Segment, wait: bool) -> Result<(), PartFail> {
+        let (mut tried, mut holds) = (0, false);
         while !ctx.cancel.is_set() && !self.abort.is_set() {
-            let next = self.next.fetch_add(1, Ordering::Relaxed);
-            let (i, race) = match self.parts.get(next) {
-                Some(part) => {
-                    part.began.get_or_init(Instant::now);
-                    (next, false)
-                }
-                None if wait => match self.idle(ctx).await {
-                    Some(i) => (i, true),
-                    None => break,
-                },
-                None => break,
+            let next = match self.next(wait, holds) {
+                Some(i) => Some((i, false)),
+                None if wait => self.idle(ctx).await,
+                None => None,
             };
-            self.take(i, race, client, ctx, seg).await?;
+            let Some((i, race)) = next else { break };
+            let refused = self.take(i, race, tried, client, ctx, seg).await?;
+            holds = wait && !race && refused.is_none();
+            let Some(fail) = refused else {
+                tried = if race { tried } else { 0 };
+                continue;
+            };
+            tried = fail.given_back;
+            let limit = ctx.tuning.max_attempts;
+            if tried >= limit {
+                break;
+            }
+            // no sequential download follows a part given back, so only the first try obeys a short Retry-After
+            let delay = retry_delay(&ctx.tuning, &fail, tried, tried == 1);
+            retry_event(seg.index, &self.path, false, &fail, delay, [tried, limit, tried, 0]);
+            let stop = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.complete) };
+            if stop.nap(delay).await {
+                break;
+            }
         }
         Ok(())
     }
 
+    /// Takes the next waiting part, which counts as held with hold. With ended, the runner ended the part it held.
+    fn next(&self, hold: bool, ended: bool) -> Option<usize> {
+        let mut queue = lock(&self.queue);
+        queue.held -= usize::from(ended);
+        let i = queue.waiting.pop_front()?;
+        queue.held += usize::from(hold);
+        let part = &self.parts[i];
+        *lock(&part.began) = Some((Instant::now(), part.seen.load(Ordering::Relaxed)));
+        Some(i)
+    }
+
     /// Downloads part i, or races it from its front until slowest() puts another racer in its place. A failed race
     /// fails nothing while the first runner goes on, and a first runner that fails leaves the part to its racer: the
-    /// part fails only when no runner of it is left. A racer that finds the part written to its end completes it.
-    pub async fn take(&self, i: usize, race: bool, client: &Client, ctx: &Ctx, seg: &Segment) -> Result<(), PartFail> {
+    /// part fails only when no runner of it is left. A runner that finds the part written to its end completes it. Gives
+    /// the refusal after which the runner gave the part back.
+    pub async fn take(
+        &self,
+        i: usize,
+        race: bool,
+        tried: u32,
+        client: &Client,
+        ctx: &Ctx,
+        seg: &Segment,
+    ) -> Result<Option<Fail>, PartFail> {
         let part = &self.parts[i];
         let replaced = if race { lock(&part.race).as_ref().map(|r| r.stop.clone()) } else { None };
-        let from = if race { *lock(&part.front) } else { part.range.0 };
+        let from = *lock(&part.front);
         let mut failed = None;
         if from > part.range.1 {
             self.finish(part);
         } else if !race || replaced.is_some() {
             let stop = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&part.done) };
-            let piece = Piece { parts: self, i, from, race };
+            let piece = Piece { parts: self, i, from, race, tried };
             let fetch = download(client, ctx, seg, &self.path, Some(piece), stop, None);
             let fetched = match &replaced {
                 Some(replaced) => tokio::select! {
@@ -77,6 +110,7 @@ impl Parts {
             match fetched {
                 Ok(Some(_)) => self.finish(part),
                 Ok(None) => {}
+                Err(fail) if fail.given_back > 0 => return Ok(Some(fail)),
                 Err(fail) => failed = Some(fail),
             }
         }
@@ -85,14 +119,14 @@ impl Parts {
         if own {
             *racer = None;
         }
-        let Some(fail) = failed.filter(|_| !part.done.is_set()) else { return Ok(()) };
+        let Some(fail) = failed.filter(|_| !part.done.is_set()) else { return Ok(None) };
         if race && !(own && part.left.load(Ordering::SeqCst)) {
             self.refused.store(true, Ordering::SeqCst);
-            return Ok(());
+            return Ok(None);
         }
         if !race && racer.is_some() && !fail.fatal() {
             part.left.store(true, Ordering::SeqCst);
-            return Ok(());
+            return Ok(None);
         }
         Err(PartFail { first: !self.abort.set(), fail })
     }
@@ -101,16 +135,18 @@ impl Parts {
         if part.done.set() {
             return;
         }
-        let secs = part.began.get().map_or(0.0, |at| at.elapsed().as_secs_f64());
-        lock(&self.speeds).push((part.range.1 - part.range.0 + 1) as f64 / secs);
+        // an earlier runner may have got all of a part that it gave back
+        if let Some((at, seen)) = lock(&part.began).filter(|&(_, seen)| seen <= part.range.1) {
+            lock(&self.speeds).push((part.range.1 - seen + 1) as f64 / at.elapsed().as_secs_f64());
+        }
         if self.open.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.complete.set();
         }
     }
 
-    /// The part this runner races, None when it is not needed: no part is open, a stop, a speed limit, a failed race,
-    /// or more runners wait than there are parts to race.
-    async fn idle(&self, ctx: &Ctx) -> Option<usize> {
+    /// The part this runner races, with true, or one that another runner gave back, with false. None when it is not
+    /// needed: no part is open, a stop, a speed limit, a failed race, or more runners wait than there are parts to race.
+    async fn idle(&self, ctx: &Ctx) -> Option<(usize, bool)> {
         let wait = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.complete) };
         self.idle.fetch_add(1, Ordering::SeqCst);
         while !wait.now() && ctx.grants.is_none() && !self.refused.load(Ordering::SeqCst) {
@@ -126,7 +162,8 @@ impl Parts {
             if leave && self.idle.compare_exchange(waiting, waiting - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                 return None;
             }
-            let picked = self.slowest(ctx, || true);
+            let picked =
+                self.next(true, false).map(|i| (i, false)).or_else(|| Some((self.slowest(ctx, || true)?, true)));
             if picked.is_some() || wait.nap(RACE_CHECK).await {
                 self.idle.fetch_sub(1, Ordering::SeqCst);
                 return picked;
@@ -143,7 +180,7 @@ impl Parts {
     /// in the slot always runs, so a first runner that gives up can leave its part to it.
     pub fn slowest(&self, ctx: &Ctx, reserve: impl FnOnce() -> bool) -> Option<usize> {
         let t = &ctx.tuning;
-        let queued = self.next.load(Ordering::Relaxed) < self.parts.len();
+        let queued = !lock(&self.queue).waiting.is_empty();
         let stopped = ctx.cancel.is_set() || self.abort.is_set() || self.complete.is_set();
         if queued || stopped || ctx.grants.is_some() || self.refused.load(Ordering::SeqCst) {
             return None;
@@ -165,7 +202,10 @@ impl Parts {
             .filter_map(|(i, p)| {
                 let races = p.races.load(Ordering::SeqCst);
                 let (since, from, wait) = match lock(&p.race).as_ref() {
-                    None if races == 0 => (*p.began.get()?, p.range.0, t.hedge_stall_wait),
+                    None if races == 0 => {
+                        let (at, seen) = (*lock(&p.began))?;
+                        (at, seen, t.hedge_stall_wait)
+                    }
                     Some(r) if races < PART_RACES => (r.began, r.seen, t.hedge_stall_wait * (1 << (races - 1)) as f64),
                     _ => return None,
                 };
@@ -508,13 +548,69 @@ pub(crate) mod tests {
         assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64);
     }
 
+    /// A server that takes one request at a time refuses the runners above it: each gives its part back, waits, asks
+    /// again and ends after max_attempts, and the runner that the server takes downloads their parts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_runner_that_the_server_refuses_leaves_its_part_to_the_others() {
+        let part = 64u64 << 10;
+        let data = body(8 * part as usize);
+        for code in [403, 429, 503] {
+            let began = Instant::now();
+            // the part at 0 takes 1.2 s
+            let plan = move |start: Option<u64>, _| match start {
+                Some(0) => Serve::Crawl(16 << 10),
+                _ if began.elapsed() < Duration::from_millis(800) => Serve::Refuse(code),
+                _ => Serve::Fast,
+            };
+            let few = |ctx: &mut Ctx| (ctx.tuning.max_attempts, ctx.tuning.retry_wait) = (2, 0.01);
+            let (ok, file, starts, ctx) = race(data.clone(), part, 4, few, plan).await;
+            assert!(ok && file == *data, "{code}: {starts:?}");
+            assert_eq!(starts.len(), 3 * 2 + 8, "{code}: {starts:?}");
+            assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64, "{code}");
+        }
+    }
+
+    /// A server that refuses every part fails the file, and each runner sends max_attempts requests at most, on whichever
+    /// part: the last runner that holds a part gives none back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_server_that_refuses_every_part_fails_the_file() {
+        let part = 64u64 << 10;
+        for _ in 0..10 {
+            let few = |ctx: &mut Ctx| (ctx.tuning.max_attempts, ctx.tuning.retry_wait) = (5, 0.01);
+            let (ok, _, starts, _) = race(body(4 * part as usize), part, 4, few, |_, _| Serve::Refuse(403)).await;
+            assert!(!ok && starts.len() <= 4 * 5, "{starts:?}");
+        }
+    }
+
+    /// A part that a refusal ends in its middle goes on from there on another runner.
+    #[tokio::test]
+    async fn a_part_given_back_goes_on_from_its_front() {
+        let (port, starts) = origin(body(20), |start, _| match start {
+            Some(10) => Serve::Cut(5),
+            Some(15) => Serve::Refuse(403),
+            _ => Serve::Fast,
+        });
+        let mut ctx = crate::fetch::tests::ctx();
+        ctx.tuning.retry_wait = 0.0;
+        let (_dir, seg, parts) = twenty(&ctx, "given-back", &format!("http://127.0.0.1:{port}/file"));
+        assert_eq!((parts.next(true, false), parts.next(true, false)), (Some(0), Some(1)));
+        let refused = parts.take(1, false, 0, &crate::fetch::tests::client(), &ctx, &seg).await.ok().flatten();
+        assert_eq!(refused.unwrap().status, Some(403));
+        assert_eq!((lock(&parts.queue).held, *lock(&parts.parts[1].front)), (1, 15));
+        assert_eq!((parts.next(true, false), *starts.lock().unwrap() == [Some(10), Some(15)]), (Some(1), true));
+        *lock(&parts.parts[1].began) = Some((Instant::now() - Duration::from_secs(5), 15));
+        parts.finish(&parts.parts[1]);
+        let speed = lock(&parts.speeds)[0];
+        assert!((0.9..=1.0).contains(&speed), "{speed}: the 5 bytes of the earlier runner count");
+    }
+
     /// An answer whose complete length is not the size of the file is refused for every part, and one with another
     /// ETag only for a racer; an unknown length is no refusal.
     #[test]
     fn a_part_answer_of_another_length_is_refused_and_of_another_etag_only_for_a_racer() {
         let ctx = crate::fetch::tests::ctx();
         let (_dir, _, parts) = twenty(&ctx, "same", "");
-        let piece = |race| Piece { parts: &parts, i: 1, from: 10, race };
+        let piece = |race| Piece { parts: &parts, i: 1, from: 10, race, tried: 0 };
         assert!(!piece(false).same(Some("v0"), Some(21)), "an answer of another length was taken");
         assert!(piece(true).same(Some("v1"), Some(20)), "a refused answer set the ETag");
         assert!(piece(false).same(Some("v2"), Some(20)));
@@ -553,8 +649,9 @@ pub(crate) mod tests {
         let parts = Parts::create(dir.join("file"), 20, split_ranges(20, None, 10), 3, &ctx.tuning)
             .map_err(|f| f.message)
             .unwrap();
-        parts.parts[0].began.get_or_init(Instant::now);
-        parts.parts[1].began.get_or_init(Instant::now);
+        lock(&parts.queue).waiting.clear();
+        *lock(&parts.parts[0].began) = Some((Instant::now(), 0));
+        *lock(&parts.parts[1].began) = Some((Instant::now(), 10));
         parts.finish(&parts.parts[1]);
         let left = AtomicUsize::new(0);
         let wait = || async {
@@ -638,12 +735,12 @@ pub(crate) mod tests {
         for reserved in [false, true] {
             let (_dir, seg, parts) =
                 twenty(&ctx, &format!("reserve-{reserved}"), &format!("http://127.0.0.1:{refused}/f"));
-            parts.next.store(2, Ordering::Relaxed);
-            parts.parts[0].began.get_or_init(Instant::now);
+            lock(&parts.queue).waiting.clear();
+            *lock(&parts.parts[0].began) = Some((Instant::now(), 0));
             parts.finish(&parts.parts[0]);
-            parts.parts[1].began.get_or_init(|| Instant::now() - Duration::from_secs(60));
+            *lock(&parts.parts[1].began) = Some((Instant::now() - Duration::from_secs(60), 10));
             assert_eq!(parts.slowest(&ctx, || reserved), reserved.then_some(1));
-            let taken = parts.take(1, false, &client, &ctx, &seg).await;
+            let taken = parts.take(1, false, 0, &client, &ctx, &seg).await;
             assert_eq!(taken.is_ok(), reserved, "reserved {reserved}");
             assert_eq!(parts.abort.is_set(), !reserved, "reserved {reserved}");
         }
@@ -667,7 +764,7 @@ pub(crate) mod tests {
         let part = &parts.parts[1];
         *lock(&part.front) = 20;
         *lock(&part.race) = Some(Racer { began: Instant::now(), seen: 20, stop: Arc::default() });
-        assert!(parts.take(1, true, &crate::fetch::tests::client(), &ctx, &seg).await.is_ok());
+        assert!(parts.take(1, true, 0, &crate::fetch::tests::client(), &ctx, &seg).await.is_ok());
         assert!(part.done.is_set() && lock(&part.race).is_none());
     }
 

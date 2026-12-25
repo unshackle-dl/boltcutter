@@ -3,6 +3,7 @@
 use crate::job::{lock, Fail, Flag, Tuning};
 #[cfg(target_os = "linux")]
 use crate::mapped::{reserve, reserves, Mapped};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Seek, Write};
 use std::path::PathBuf;
@@ -151,7 +152,8 @@ pub struct Part {
     pub front: Mutex<u64>,
     /// The first byte that no runner has received, so that a byte two runners get counts once.
     pub seen: AtomicU64,
-    pub began: OnceLock<Instant>,
+    /// When a runner last took the part from the queue, and the first byte that no runner had received then.
+    pub began: Mutex<Option<(Instant, u64)>>,
     /// The racer that runs, if one does.
     pub race: Mutex<Option<Racer>>,
     /// The racers started, parts::PART_RACES at most.
@@ -168,6 +170,13 @@ pub struct Racer {
     pub stop: Arc<Flag>,
 }
 
+/// The parts that wait for a runner, and the count of the parts that a runner of a single file took from here and did
+/// not end or give back. A batch counts none, so its runners give no part back.
+pub struct Queue {
+    pub waiting: VecDeque<usize>,
+    pub held: usize,
+}
+
 /// A pre-sized file and its parts, each written at its offset by whichever runner takes it next. A runner with no part
 /// left races the slowest open part from its front on its own connection, and the first to finish completes the part.
 pub struct Parts {
@@ -175,7 +184,7 @@ pub struct Parts {
     pub size: u64,
     out: Out,
     pub parts: Vec<Part>,
-    pub next: AtomicUsize,
+    pub queue: Mutex<Queue>,
     /// The bytes per second of each complete part.
     pub speeds: Mutex<Vec<f64>>,
     /// The ETag of the first answer, which the answer to a racer must match.
@@ -203,7 +212,7 @@ impl Parts {
                 range,
                 front: Mutex::new(range.0),
                 seen: AtomicU64::new(range.0),
-                began: OnceLock::new(),
+                began: Mutex::default(),
                 race: Mutex::default(),
                 races: AtomicUsize::new(0),
                 left: AtomicBool::new(false),
@@ -214,7 +223,7 @@ impl Parts {
             path,
             size,
             out,
-            next: AtomicUsize::new(0),
+            queue: Mutex::new(Queue { waiting: (0..parts.len()).collect(), held: 0 }),
             speeds: Mutex::default(),
             etag: OnceLock::new(),
             refused: AtomicBool::new(false),
@@ -235,6 +244,8 @@ pub struct Piece<'a> {
     pub i: usize,
     pub from: u64,
     pub race: bool,
+    /// The failed tries in a row of the runner on the parts it gave back, which count as tries of this one.
+    pub tried: u32,
 }
 
 impl<'a> Piece<'a> {
@@ -244,6 +255,18 @@ impl<'a> Piece<'a> {
 
     pub fn range(&self) -> (u64, u64) {
         (self.from, self.part().range.1)
+    }
+
+    /// Whether the runner gives the part back after this failure: the server refused the request, and another runner
+    /// that holds a part comes back for this one. A server that caps the requests at a time refuses each one above.
+    pub fn give_back(&self, fail: &Fail) -> bool {
+        let mut queue = lock(&self.parts.queue);
+        let back = !self.race && matches!(fail.status, Some(403 | 429 | 503)) && queue.held > 1;
+        if back {
+            queue.held -= 1;
+            queue.waiting.push_front(self.i);
+        }
+        back
     }
 
     /// A writer from pos to the end of the part.
