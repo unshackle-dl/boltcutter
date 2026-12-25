@@ -213,10 +213,15 @@ pub fn sink(file: fs::File, codings: &[String], length: u64) -> Result<Box<dyn S
     })
 }
 
-/// The wait before a retry: Retry-After seconds when the failure carries one, else exponential backoff with 10% jitter.
-pub fn retry_delay(t: &Tuning, fail: &Fail, tries: u32) -> f64 {
+/// The wait before a retry: Retry-After, else exponential backoff with 10% jitter. A Retry-After below 1 s, or a date in
+/// the past, would spend every attempt in milliseconds: without short, the backoff replaces it, one step back because
+/// the first retry did not use it.
+pub fn retry_delay(t: &Tuning, fail: &Fail, mut tries: u32, short: bool) -> f64 {
     if let Some(wait) = fail.retry_after {
-        return wait.clamp(0.0, t.max_backoff);
+        if wait >= 1.0 || short {
+            return wait.clamp(0.0, t.max_backoff);
+        }
+        tries = tries.saturating_sub(1).max(1);
     }
     let backoff = t.retry_wait * 2f64.powi(i32::try_from(tries).unwrap_or(i32::MAX) - 1);
     let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -794,7 +799,8 @@ impl<'a> Transfer<'a> {
                 self.ctx.limited.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let delay = retry_delay(t, &fail, tries);
+        // a part obeys each short Retry-After: the sequential download after it has the backoff
+        let delay = retry_delay(t, &fail, tries, self.piece.is_some() || self.budget.failures == 1);
         // the .!dev file of a racer never gets its name without .!dev, so a racer names the partial
         let file = if self.finish.is_some() { &self.tmp } else { self.save };
         emit(serde_json::json!({
@@ -1010,6 +1016,23 @@ pub(crate) mod tests {
         assert!(wait > 28.0 && wait <= 30.0, "{wait}");
         assert_eq!(retry_after_secs("soon"), None);
         assert_eq!(retry_after_secs("inf"), None);
+    }
+
+    #[test]
+    fn a_retry_after_below_one_second_counts_for_the_first_retry_only() {
+        let t = tuning();
+        let wait =
+            |retry_after, tries, short| retry_delay(&t, &Fail { retry_after, ..Default::default() }, tries, short);
+        for (value, secs) in [("0", 0.0), ("0.5", 0.5), ("-3", 0.0), ("Wed, 21 Oct 2015 07:28:00 GMT", 0.0)] {
+            let after = retry_after_secs(value);
+            assert_eq!(wait(after, 1, true), secs, "{value}");
+            for (tries, backoff) in [(1, 2.0), (2, 2.0), (3, 4.0)] {
+                let secs = wait(after, tries, false);
+                assert!((backoff..=backoff * 1.1).contains(&secs), "{value} at try {tries}: {secs}");
+            }
+        }
+        assert_eq!(wait(Some(1.0), 3, false), 1.0);
+        assert_eq!(wait(Some(600.0), 1, false), 60.0);
     }
 
     #[test]
