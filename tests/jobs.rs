@@ -136,3 +136,41 @@ fn jobs_in_events_out_and_the_next_job_keeps_the_connections() {
     assert!(child.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Nothing listens on port 1, so a request that arrives at the origin went past its proxy.
+#[test]
+fn a_request_never_goes_past_a_proxy_of_an_odd_scheme() {
+    let (port, seen) = origin();
+    let mut tuning = tuning();
+    tuning["outage_attempts"] = json!(1);
+    for proxy in [
+        "socks5://127.0.0.1:1",
+        "SOCKS5://127.0.0.1:1",
+        "Socks5h://127.0.0.1:1",
+        "socks://127.0.0.1:1",
+        "socks5://127.0.0.1:99999",
+        "socks5://proxy.invalid:",
+    ] {
+        let path = std::env::temp_dir().join(format!("boltcutter-proxy-{}", std::process::id()));
+        let segment = json!({"index": 0, "url": format!("http://127.0.0.1:{port}/0"), "path": path, "proxy": proxy});
+        let mut child = Command::new(env!("CARGO_BIN_EXE_boltcutter"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the built binary starts");
+        // stdin stays open, because its end cancels the job
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{}", json!({"id": 1, "job": {"workers": 1, "tuning": tuning, "segments": [segment]}}))
+            .unwrap();
+        let failure = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+            .find(|event| ["error", "fatal", "done"].contains(&event["ev"].as_str().unwrap()))
+            .expect("an event that ends the job");
+        drop(stdin);
+        child.wait().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(seen.lock().unwrap().len(), 0, "{proxy} was not used");
+        assert!(failure["message"].as_str().unwrap().contains("proxy"), "{proxy}: {failure}");
+    }
+}

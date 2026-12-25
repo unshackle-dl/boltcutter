@@ -228,6 +228,21 @@ pub fn build_client(
     Ok(Client { routes })
 }
 
+/// The proxy of a URL, whose scheme is http when it has none, as in requests. wreq knows the schemes only in lower case
+/// and goes past a proxy of any other scheme.
+fn proxy_of(url: &str) -> Result<wreq::Proxy, String> {
+    let url = url.trim();
+    // a ':' before the "://" is a login with no scheme, which no message may show
+    let (scheme, rest) = url.split_once("://").filter(|(s, _)| !s.contains(':')).unwrap_or(("http", url));
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h") {
+        return Err(format!("unsupported proxy scheme {scheme}"));
+    }
+    // wreq also goes past a SOCKS proxy whose port is empty or not a number; Url drops the first and refuses the second
+    let url = url::Url::parse(&format!("{scheme}://{rest}")).map_err(|e| format!("bad proxy: {e}"))?;
+    wreq::Proxy::all(url.as_str()).map_err(|e| format!("bad proxy: {}", reason(&e)))
+}
+
 fn build_route(
     job: &Job,
     trust: &Trust,
@@ -291,7 +306,7 @@ fn build_route(
         b = b.http2_only();
     }
     b = match proxy {
-        Some(p) => b.proxy(wreq::Proxy::all(p).map_err(|e| format!("bad proxy: {}", reason(&e)))?),
+        Some(p) => b.proxy(proxy_of(p)?),
         None if !job.prepared => b,
         None => b.no_proxy(),
     };
@@ -352,6 +367,38 @@ mod tests {
             fs::write(dir.join(format!("0a1b2c3d.{i}")), format!("{i}")).unwrap();
         }
         assert_eq!(ca_folder(&dir).unwrap(), b"0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    }
+
+    #[test]
+    fn a_proxy_scheme_is_read_in_any_case_and_an_unknown_one_is_refused() {
+        let known = [
+            "http://p:1",
+            "HTTP://p:1",
+            "https://p:1",
+            "socks4://p:1",
+            "SOCKS4a://p:1",
+            "SOCKS5://u:secret@p:1",
+            " Socks5h://p:1 ",
+            "socks5h://p",
+            "socks5h://p:",
+            "p:1",
+            "u:secret@p:1",
+        ];
+        for url in known {
+            assert!(proxy_of(url).is_ok(), "{url}");
+        }
+        let refused = [
+            "quux://u:secret@p:1",
+            "socks://u:secret@p:1",
+            "https5://p:1",
+            "u:secret://x@p:1",
+            "socks5://p:99999",
+            "socks5h://u:secret/x@p:1",
+        ];
+        for url in refused {
+            let message = proxy_of(url).err().unwrap();
+            assert!(message.contains("proxy") && !message.contains("secret"), "{message}");
+        }
     }
 
     #[test]
