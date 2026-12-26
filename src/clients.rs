@@ -114,10 +114,10 @@ pub struct Job {
 const MAX_SECS: f64 = 1e9;
 
 impl Job {
-    /// Whether a batch may run more requests than workers: only with the default worker count, and never under a speed
-    /// limit or response hooks, which wait on Python for each request.
+    /// Whether a batch may run more requests than workers: only with the default worker count, and not with
+    /// hooks and a request timeout: the wait for the hooks, which run one at a time, counts into it.
     pub fn fans(&self) -> bool {
-        self.default_workers && self.segmented && self.grant == 0 && !self.hooks
+        self.default_workers && self.segmented && !(self.hooks && self.timeout.is_some())
     }
 
     /// Whether the segments come from more than one host or go through more than one proxy.
@@ -360,12 +360,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_default_worker_count_without_a_speed_limit_or_hooks_fans_out() {
-        let batch = |extra: &str| job(&format!(r#","segmented":true{extra}"#));
-        assert!(batch(r#","default_workers":true"#).fans());
-        for extra in ["", r#","default_workers":true,"grant":1"#, r#","default_workers":true,"hooks":true"#] {
-            assert!(!batch(extra).fans(), "{extra}");
+    fn only_a_default_worker_count_fans_out_and_a_speed_limit_stops_only_the_adaptive_count() {
+        let batch = |extra: &str| job(&format!(r#","segmented":true,"adaptive":true{extra}"#));
+        for (extra, adapts) in [("", true), (r#","hooks":true"#, true), (r#","grant":1"#, false)] {
+            let (given, default) = (batch(extra), batch(&format!(r#","default_workers":true{extra}"#)));
+            assert_eq!((given.fans(), given.adapts()), (false, adapts), "{extra}");
+            assert_eq!((default.fans(), default.adapts()), (true, adapts), "{extra}");
         }
+        let limited = |extra: &str| batch(&format!(r#","default_workers":true,"timeout":5{extra}"#)).fans();
+        assert!(limited("") && !limited(r#","hooks":true"#), "a wait for the hooks counts into the timeout");
         assert!(!job(r#","default_workers":true"#).fans(), "a single URL takes its parts from its clients");
     }
 

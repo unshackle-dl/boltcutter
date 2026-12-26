@@ -182,7 +182,8 @@ pub struct Ctx {
     pub errors: AtomicU32,
     /// The 429 answers among those failures.
     pub limited: AtomicU32,
-    /// A file failed twice in a row with no progress since the fan-out last read this.
+    /// A file failed twice in a row with no progress, or a response waited long for its hooks, since the fan-out last
+    /// read this.
     pub repeated: AtomicBool,
     /// The most connections a batch may hold, and its share of the run budget above its workers, which a line on stdin
     /// changes while it runs.
@@ -241,10 +242,11 @@ impl Heads {
         url: &str,
         sent: &[(&str, &str)],
         resp: &mut wreq::Response,
-        read_timeout: Duration,
+        ctx: &Ctx,
     ) -> Result<(), Fail> {
+        let t = &ctx.tuning;
         let status = resp.status().as_u16();
-        let body = if status >= 400 { error_body(resp, read_timeout).await? } else { None };
+        let body = if status >= 400 { error_body(resp, Duration::from_secs_f64(t.read_timeout)).await? } else { None };
         // Latin-1, as http.client reads header values: each byte is one char, so Python gets the bytes back
         let latin1 = |b: &[u8]| b.iter().map(|&c| char::from(c)).collect::<String>();
         let headers: Vec<(&str, String)> =
@@ -256,7 +258,12 @@ impl Heads {
             "ev": "head", "n": n, "index": index, "url": url, "request_headers": sent, "status": status,
             "headers": headers, "body": body.as_deref().map(latin1),
         }));
+        let asked = Instant::now();
         let (verdict, retry_after) = rx.await.unwrap_or_default();
+        // the hooks run one at a time, so more requests only make this wait longer, until a hedge or a timeout
+        if asked.elapsed().as_secs_f64() >= t.hedge_stall_wait {
+            ctx.repeated.store(true, Ordering::Relaxed);
+        }
         if verdict == "go" {
             return Ok(());
         }
@@ -478,7 +485,7 @@ pub async fn send(
             let sent: Vec<_> = sent().collect();
             // an rnet client follows the redirects itself, so its hooks see only the final response and its URL
             let at = if ctx.prepared { url.clone() } else { resp.uri().to_string() };
-            heads.ask(index, &at, &sent, &mut resp, Duration::from_secs_f64(t.read_timeout)).await?;
+            heads.ask(index, &at, &sent, &mut resp, ctx).await?;
         }
         if ctx.prepared {
             keep(&resp);
@@ -795,6 +802,21 @@ pub(crate) mod tests {
         assert_eq!(sent.await.unwrap().unwrap(), "/b");
         assert_eq!(ctx.heads.as_ref().unwrap().next.load(Ordering::Relaxed), 1);
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_long_wait_for_the_hooks_ends_the_fan_out() {
+        let (port, _) = keep_alive();
+        for (stall_wait, verdict, ends) in [(0.0, "go", true), (0.0, "retry", true), (1e6, "go", false)] {
+            let mut ctx = hooked();
+            Arc::get_mut(&mut ctx).unwrap().tuning.hedge_stall_wait = stall_wait;
+            let task_ctx = ctx.clone();
+            let url = format!("http://127.0.0.1:{port}/seg");
+            let sent = tokio::spawn(async move { send(&client(), &task_ctx, 0, &url, &[]).await.is_ok() });
+            answer(&ctx, verdict).await;
+            assert_eq!(sent.await.unwrap(), verdict == "go");
+            assert_eq!(ctx.repeated.load(Ordering::Relaxed), ends, "{stall_wait} s, {verdict}");
+        }
     }
 
     /// A loopback HTTP/1.1 origin that keeps each connection open and answers each request with a 403 and a short body.

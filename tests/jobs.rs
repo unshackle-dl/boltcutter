@@ -244,8 +244,8 @@ fn a_redirect_with_no_location_fails_the_merge() {
 }
 
 /// The connections of a batch of small segments, which fans out to 4 requests for each of its 4 workers. It has no failed
-/// request.
-fn fan_out(command: Command, name: &str) -> usize {
+/// request. Each want and head event gets its answer.
+fn fan_out(command: Command, name: &str, hooks: bool, grant: u64) -> usize {
     let (port, seen) = origin();
     let dir = std::env::temp_dir().join(format!("boltcutter-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -255,9 +255,18 @@ fn fan_out(command: Command, name: &str) -> usize {
         .map(|i| json!({"index": i, "url": format!("http://127.0.0.1:{port}/small"), "path": dir.join(i.to_string())}))
         .collect();
     let job = json!({"workers": 4, "default_workers": true, "ceiling": 64, "segmented": true, "tuning": tuning(),
-        "segments": segments});
+        "segments": segments, "hooks": hooks, "grant": grant});
     writeln!(stdin, "{}", json!({"id": 1, "job": job})).unwrap();
-    assert_eq!(events.find(|event| event["ev"] != "file").unwrap(), json!({"ev": "done", "job": 1, "ok": true}));
+    let end = events.find(|event| {
+        let answer = match event["ev"].as_str().unwrap() {
+            "want" => json!({"id": 1, "grant": event["n"]}),
+            "head" => json!({"id": 1, "head": event["n"], "verdict": "go"}),
+            kind => return kind != "file",
+        };
+        writeln!(stdin, "{answer}").unwrap();
+        false
+    });
+    assert_eq!(end.unwrap(), json!({"ev": "done", "job": 1, "ok": true}));
     drop(stdin);
     assert!(child.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&dir);
@@ -266,12 +275,15 @@ fn fan_out(command: Command, name: &str) -> usize {
     connections
 }
 
-/// A fan-out over HTTP/1 holds a connection for each request that runs at once, and no more.
+/// A fan-out over HTTP/1 holds a connection for each request that runs at once, and no more, also with response hooks or
+/// under a speed limit.
 #[test]
 fn a_fan_out_over_http_1_opens_one_connection_per_request_at_once() {
-    let connections = fan_out(Command::new(BINARY), "fan");
-    // on a busy machine a connection may come back to its pool too late, which costs another
-    assert!((13..=24).contains(&connections), "{connections} connections for 16 requests at once");
+    for (name, hooks, grant) in [("plain", false, 0), ("hooks", true, 0), ("grant", false, 65536)] {
+        let connections = fan_out(Command::new(BINARY), &format!("fan-{name}"), hooks, grant);
+        // on a busy machine a connection may come back to its pool too late, which costs another
+        assert!((13..=24).contains(&connections), "{name}: {connections} connections for 16 requests at once");
+    }
 }
 
 /// A soft limit of open files below the need of a batch, as macOS has with many hosts, fails no request.
@@ -280,5 +292,5 @@ fn a_fan_out_over_http_1_opens_one_connection_per_request_at_once() {
 fn a_low_soft_limit_of_open_files_fails_no_request() {
     let mut command = Command::new("sh");
     command.args(["-c", "ulimit -Sn 16 && exec \"$0\"", BINARY]);
-    assert!(fan_out(command, "files") > 0);
+    assert!(fan_out(command, "files", false, 0) > 0);
 }
