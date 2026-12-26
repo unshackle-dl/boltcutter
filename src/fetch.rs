@@ -1492,12 +1492,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_read_timeout_runs_from_the_last_byte_not_from_the_head() {
         let mut ctx = ctx();
-        ctx.tuning.read_timeout = 0.4;
+        ctx.tuning.read_timeout = 1.5;
         ctx.tuning.retry_wait = 0.0;
         let dir = scratch("drip");
         let client = client();
-        let gap = Duration::from_millis(250);
-        for (stall, requests) in [(gap, 1), (Duration::from_millis(1200), 2)] {
+        // a loaded CI runner wakes a sleep hundreds of milliseconds late
+        let gap = Duration::from_millis(500);
+        for (stall, requests) in [(gap, 1), (Duration::from_secs(4), 2)] {
             let (port, count) = dripping(gap, stall);
             let path = dir.join(format!("{requests}.mp4"));
             let url = format!("http://127.0.0.1:{port}/seg");

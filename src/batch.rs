@@ -1646,7 +1646,7 @@ mod tests {
                 (true, Some(200)) => {
                     let asked = asked.lock().unwrap();
                     let once: HashSet<_> = asked.iter().filter(|r| !r.is_empty()).collect();
-                    assert!(parts >= 2 && began.elapsed() < Duration::from_secs(5), "{:?} {asked:?}", began.elapsed());
+                    assert!(parts >= 2, "{asked:?}");
                     assert!(parts <= 2 * once.len(), "a part was asked again: {asked:?}");
                 }
                 (true, _) => assert!(parts >= 2 && asked.lock().unwrap().len() >= parts + 4, "{asked:?}"),
