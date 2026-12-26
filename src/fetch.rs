@@ -594,12 +594,12 @@ impl<'a> Transfer<'a> {
                 return self.in_memory(resp, held, ans.length, merger, i).await;
             }
         }
-        let mut f: Box<dyn Sink + Send + '_> = match self.piece {
-            Some(p) => Box::new(p.writer(p.from + self.written)),
+        let mut f: Box<dyn Sink + Send + '_> = match self.piece.zip(chunk_end) {
+            Some((p, last)) => Box::new(p.writer(p.from + self.written, last)),
             None => sink(self.open(resumed)?, &head.codings, ans.length)?,
         };
         let encoded = head.encoded();
-        let body = self.write_body(resp, f.as_mut(), encoded).await.and_then(|cut| {
+        let body = self.write_body(resp, f.as_mut(), encoded, chunk_end).await.and_then(|cut| {
             // a body that was cut or stopped has no end to check
             let end = if cut.is_some() || self.stop.now() { f.flush() } else { f.finish() };
             end.map_err(|e| Fail::write(e, self.dest(), encoded)).map(|()| cut)
@@ -634,7 +634,7 @@ impl<'a> Transfer<'a> {
         merger: &Merger,
         i: usize,
     ) -> Result<Step, Fail> {
-        let cut = self.write_body(resp, &mut held.buf, false).await?;
+        let cut = self.write_body(resp, &mut held.buf, false, None).await?;
         let n = held.buf.len() as u64;
         if cut.is_none() && n == length {
             if self.finish.is_some_and(|f| (f.claim)()) {
@@ -690,12 +690,14 @@ impl<'a> Transfer<'a> {
     }
 
     /// The write loop: the body into f, one grant at a time in a speed-limited batch, with the advance events of a
-    /// whole file. Gives the failure that cut the body short; a stop ends it with none.
+    /// whole file. Gives the failure that cut the body short; a stop ends it with none, and so does the end of a part
+    /// that moved below asked, the last byte of its request.
     async fn write_body(
         &mut self,
         resp: wreq::Response,
         f: &mut (dyn Write + Send),
         encoded: bool,
+        asked: Option<u64>,
     ) -> Result<Option<Fail>, Fail> {
         let (ctx, stop) = (self.ctx, self.stop);
         let t = &ctx.tuning;
@@ -749,6 +751,12 @@ impl<'a> Transfer<'a> {
                     watch.got.fetch_add(n, Ordering::Relaxed);
                 }
             }
+            if let Some((from, end)) = self.piece.map(|p| p.range()).filter(|&(_, end)| asked > Some(end)) {
+                self.written = self.written.min(end + 1 - from);
+                if from + self.written > end {
+                    break;
+                }
+            }
             if !ctx.segmented && last.elapsed().as_secs_f64() > t.progress_window {
                 emit(serde_json::json!({"ev": "advance", "n": since}));
                 since = 0;
@@ -776,6 +784,8 @@ impl<'a> Transfer<'a> {
         }
         if let (Some((offset, end)), Some(last)) = (self.piece.map(|p| p.range()), chunk_end) {
             let expected = end - offset + 1;
+            // an idle runner may have taken the end of the part since the request
+            let last = last.min(end);
             // a range that the server capped is no failure, except below the floor: requests of a few bytes are slower
             // than one for the whole file, and empty ones never end
             let answered = head.content_range.as_deref().and_then(parse_content_range).map_or(last, |(_, e, _)| e);
@@ -887,8 +897,8 @@ pub async fn resume(client: &Client, ctx: &Ctx, seg: &Segment, left: Partial) ->
 
 /// download(): the file at save, or with piece the bytes of a ranged part written at their offset in the pre-sized
 /// save path, with only advance events; a racer gives up at its first failure, and a runner at a refusal of a part it can
-/// give back. Some(bytes) once it is complete, None when stop ends it first. With finish, the complete file goes to
-/// finish.to instead of save, and only after its claim is won.
+/// give back. Some(bytes) once it is complete, None when stop ends it first or its share rejoined the part before it.
+/// With finish, the complete file goes to finish.to instead of save, and only after its claim is won.
 pub async fn download(
     client: &Client,
     ctx: &Ctx,
@@ -953,6 +963,9 @@ async fn run(mut transfer: Transfer<'_>) -> Result<Option<u64>, Fail> {
         }
         if piece.is_some_and(|p| p.race) {
             return Err(fail);
+        }
+        if piece.is_some_and(|p| p.parts.rejoin(p.i)) {
+            return Ok(None);
         }
         if piece.is_some_and(|p| p.give_back(&fail)) {
             return Err(Fail { given_back: transfer.budget.attempts, ..fail });
@@ -1147,8 +1160,16 @@ pub(crate) mod tests {
         let seg = Segment { index: 0, url: String::new(), path: dir.join("file"), headers: Vec::new(), proxy: None };
         let parts =
             part.then(|| Parts::create(dir.join("parts"), 20, vec![(0, 9), (10, 19)], 2, &ctx.tuning).ok().unwrap());
+        let first = parts.as_ref().map(|parts| parts.part(0));
         let mut transfer = Transfer::new(&client, &ctx, &seg, &seg.path, Stop::new(&ctx.cancel));
-        transfer.piece = parts.as_ref().map(|parts| Piece { parts, i: 0, from: 0, race: false, tried: 0 });
+        transfer.piece = parts.as_ref().zip(first.as_deref()).map(|(parts, part)| Piece {
+            parts,
+            i: 0,
+            part,
+            from: 0,
+            race: false,
+            tried: 0,
+        });
         let tries = (0..20).map_while(|n| {
             let (status, retry_after) = fail(n);
             let wait = transfer.retry(Fail { kind: "status", status: Some(status), retry_after, ..Default::default() });

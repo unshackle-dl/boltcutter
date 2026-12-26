@@ -44,31 +44,32 @@ impl Out {
         Ok(Out::Own(path.clone()))
     }
 
-    /// A writer from pos to the inclusive end of a part whose front is front; a body that runs past end fails it.
-    pub fn writer<'a>(&'a self, pos: u64, end: u64, front: &'a Mutex<u64>) -> Box<dyn Write + Send + 'a> {
-        Box::new(At { out: self, front, pos, end, buf: Vec::new(), own: None })
+    /// A writer of part from pos, for an answer to a request up to last: a body that runs past last fails it, and the
+    /// bytes past the end of the part, which moved down after the request, go nowhere.
+    pub fn writer<'a>(&'a self, pos: u64, last: u64, part: &'a Part) -> Box<dyn Write + Send + 'a> {
+        Box::new(At { out: self, part, pos, last, buf: Vec::new(), own: None })
     }
 }
 
 /// Writes from pos, once per 256 KiB through the gate or its own handle, not once per network read.
 struct At<'a> {
     out: &'a Out,
-    front: &'a Mutex<u64>,
+    part: &'a Part,
     pos: u64,
-    end: u64,
+    last: u64,
     buf: Vec<u8>,
     own: Option<fs::File>,
 }
 
-/// Puts the bytes of data at pos that are past the front, under its lock, then moves the front past data. Two runners
-/// of one part never write the same byte, and the front never passes a byte that is not written.
-fn past_front(
-    front: &Mutex<u64>,
-    pos: u64,
-    data: &[u8],
-    put: impl FnOnce(u64, &[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut front = lock(front);
+/// Puts the bytes of data at pos that are past the front and in the part, under the lock of the front, then moves the
+/// front past them. Two runners never write the same byte, and the front never passes a byte that is not written.
+fn past_front(part: &Part, pos: u64, data: &[u8], put: impl FnOnce(u64, &[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut front = lock(&part.front);
+    let end = part.end();
+    if pos > end {
+        return Ok(());
+    }
+    let data = usize::try_from(end + 1 - pos).ok().and_then(|n| data.get(..n)).unwrap_or(data);
     if *front < pos {
         return Err(io::Error::other(format!("no byte written at {} before the part write at {pos}", *front)));
     }
@@ -82,7 +83,7 @@ fn past_front(
 
 impl Write for At<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.pos + (self.buf.len() + data.len()) as u64 > self.end + 1 {
+        if self.pos + (self.buf.len() + data.len()) as u64 > self.last + 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the server sent more bytes than the part asked for",
@@ -91,7 +92,7 @@ impl Write for At<'_> {
         match self.out {
             #[cfg(target_os = "linux")]
             Out::Map(map) => {
-                past_front(self.front, self.pos, data, |at, rest| {
+                past_front(self.part, self.pos, data, |at, rest| {
                     // SAFETY: past_front gives these bytes to this writer alone, under the lock of the front
                     unsafe { map.slice(at, rest.len()) }.copy_from_slice(rest);
                     Ok(())
@@ -123,14 +124,14 @@ impl Write for At<'_> {
             Out::Map(_) => return Ok(()),
             #[cfg(target_os = "linux")]
             Out::File(file) => {
-                past_front(self.front, self.pos, &self.buf, |at, bytes| write(&mut lock(file), at, bytes))?
+                past_front(self.part, self.pos, &self.buf, |at, bytes| write(&mut lock(file), at, bytes))?
             }
             Out::Own(path) => {
                 if self.own.is_none() {
                     self.own = Some(fs::OpenOptions::new().write(true).open(path)?);
                 }
                 let own = self.own.as_mut().expect("opened above");
-                past_front(self.front, self.pos, &self.buf, |at, bytes| write(own, at, bytes))?;
+                past_front(self.part, self.pos, &self.buf, |at, bytes| write(own, at, bytes))?;
             }
         }
         self.pos += self.buf.len() as u64;
@@ -147,13 +148,15 @@ impl Drop for At<'_> {
 
 /// One part of the file.
 pub struct Part {
-    pub range: (u64, u64),
+    pub start: u64,
+    /// The last byte. It moves, under the lock of front, when an idle runner takes a share of the part or gives it back.
+    pub end: AtomicU64,
     /// The first byte that no runner has written. It only grows, so each byte is written once.
     pub front: Mutex<u64>,
     /// The first byte that no runner has received, so that a byte two runners get counts once.
     pub seen: AtomicU64,
-    /// When a runner last took the part from the queue, and the first byte that no runner had received then.
-    pub began: Mutex<Option<(Instant, u64)>>,
+    /// The run of the last runner that took the part from the queue.
+    pub run: Mutex<Option<Run>>,
     /// The racer that runs, if one does.
     pub race: Mutex<Option<Racer>>,
     /// The racers started, parts::PART_RACES at most.
@@ -161,6 +164,48 @@ pub struct Part {
     /// The first runner gave up and left the part to its racer. Read and set under the lock of race.
     pub left: AtomicBool,
     pub done: Flag,
+}
+
+impl Part {
+    pub fn new((start, end): (u64, u64)) -> Self {
+        Part {
+            start,
+            end: AtomicU64::new(end),
+            front: Mutex::new(start),
+            seen: AtomicU64::new(start),
+            run: Mutex::default(),
+            race: Mutex::default(),
+            races: AtomicUsize::new(0),
+            left: AtomicBool::new(false),
+            done: Flag::default(),
+        }
+    }
+
+    pub fn end(&self) -> u64 {
+        self.end.load(Ordering::SeqCst)
+    }
+
+    /// The bytes that no runner has received.
+    pub fn rest(&self) -> u64 {
+        // the end may move up, and more bytes come, between the two reads
+        let seen = self.seen.load(Ordering::Relaxed);
+        self.end() + 1 - seen
+    }
+}
+
+/// When a runner took a part, the first byte that no runner had received then, and the seconds to its first byte, once
+/// that came.
+#[derive(Clone, Copy)]
+pub struct Run {
+    pub at: Instant,
+    pub seen: u64,
+    pub wait: Option<f64>,
+}
+
+impl Run {
+    pub fn new(at: Instant, seen: u64) -> Self {
+        Run { at, seen, wait: None }
+    }
 }
 
 /// When a racer of a part began, the bytes of the part seen then, and what stops it.
@@ -177,23 +222,27 @@ pub struct Queue {
     pub held: usize,
 }
 
-/// A pre-sized file and its parts, each written at its offset by whichever runner takes it next. A runner with no part
-/// left races the slowest open part from its front on its own connection, and the first to finish completes the part.
+/// A pre-sized file and its parts, each written at its offset by whichever runner takes it next. A runner of a single
+/// file with no part left takes the end of the open part with the most time left as a new part. It races a slow part too
+/// small to split from its front on its own connection, and the first to finish completes the part.
 pub struct Parts {
     pub path: PathBuf,
     pub size: u64,
     out: Out,
-    pub parts: Vec<Part>,
+    /// Only grows, so that an index stays the same part. A split adds its parts at the end, out of order.
+    pub parts: Mutex<Vec<Arc<Part>>>,
+    /// The count of the parts that create() made; each later one is a share of a part that was split.
+    pub planned: usize,
     pub queue: Mutex<Queue>,
     /// The bytes per second of each complete part.
     pub speeds: Mutex<Vec<f64>>,
     /// The ETag of the first answer, which the answer to a racer must match.
     pub etag: OnceLock<Option<String>>,
-    /// A race failed, so no other race starts against this host.
+    /// A race or the first request for a share of a part failed, so no other one starts against this host.
     pub refused: AtomicBool,
-    /// The runners that look for a part to race.
+    /// The runners that look for a part to split or to race.
     pub idle: AtomicUsize,
-    /// Held while slowest() picks, so that two runners never race one part at once.
+    /// Held while split() or slowest() picks, so that two runners never take one part at once.
     pub picking: Mutex<()>,
     /// The parts not complete, and the flag set once none is left.
     pub open: AtomicUsize,
@@ -206,19 +255,7 @@ impl Parts {
     /// Pre-sizes the file at path for the given parts and the count of runners that download them.
     pub fn create(path: PathBuf, size: u64, ranges: Vec<(u64, u64)>, runners: usize, t: &Tuning) -> Result<Self, Fail> {
         let out = Out::create(&path, size, runners >= t.shared_writer_min_runners)?;
-        let parts: Vec<Part> = ranges
-            .into_iter()
-            .map(|range| Part {
-                range,
-                front: Mutex::new(range.0),
-                seen: AtomicU64::new(range.0),
-                began: Mutex::default(),
-                race: Mutex::default(),
-                races: AtomicUsize::new(0),
-                left: AtomicBool::new(false),
-                done: Flag::default(),
-            })
-            .collect();
+        let parts: Vec<_> = ranges.into_iter().map(|range| Arc::new(Part::new(range))).collect();
         Ok(Parts {
             path,
             size,
@@ -231,7 +268,8 @@ impl Parts {
             picking: Mutex::default(),
             open: AtomicUsize::new(parts.len()),
             complete: Flag::default(),
-            parts,
+            planned: parts.len(),
+            parts: Mutex::new(parts),
             abort: Flag::default(),
         })
     }
@@ -242,6 +280,7 @@ impl Parts {
 pub struct Piece<'a> {
     pub parts: &'a Parts,
     pub i: usize,
+    pub part: &'a Part,
     pub from: u64,
     pub race: bool,
     /// The failed tries in a row of the runner on the parts it gave back, which count as tries of this one.
@@ -249,12 +288,8 @@ pub struct Piece<'a> {
 }
 
 impl<'a> Piece<'a> {
-    fn part(&self) -> &'a Part {
-        &self.parts.parts[self.i]
-    }
-
     pub fn range(&self) -> (u64, u64) {
-        (self.from, self.part().range.1)
+        (self.from, self.part.end())
     }
 
     /// Whether the runner gives the part back after this failure: the server refused the request, and another runner
@@ -269,16 +304,23 @@ impl<'a> Piece<'a> {
         back
     }
 
-    /// A writer from pos to the end of the part.
-    pub fn writer(&self, pos: u64) -> Box<dyn Write + Send + 'a> {
-        let part = self.part();
-        self.parts.out.writer(pos, part.range.1, &part.front)
+    /// A writer from pos for the answer to a request up to last.
+    pub fn writer(&self, pos: u64, last: u64) -> Box<dyn Write + Send + 'a> {
+        self.parts.out.writer(pos, last, self.part)
     }
 
-    /// Of n bytes received at pos, those that no runner of the part received before.
+    /// Of n bytes received at pos, those in the part that no runner of it received before.
     pub fn fresh(&self, pos: u64, n: u64) -> u64 {
-        let old = self.part().seen.fetch_max(pos + n, Ordering::Relaxed);
-        (pos + n).saturating_sub(old.max(pos))
+        // a split moves the end under this lock, so no byte counts for the two parts
+        let _end = lock(&self.part.front);
+        let to = (pos + n).min(self.part.end() + 1);
+        let new = to.saturating_sub(self.part.seen.fetch_max(to, Ordering::Relaxed).max(pos));
+        if pos == self.from {
+            if let Some(run) = lock(&self.part.run).as_mut() {
+                run.wait.get_or_insert(run.at.elapsed().as_secs_f64());
+            }
+        }
+        new
     }
 
     /// Whether an answer with this ETag and complete length is of the same file. A known length must be the size; the
@@ -296,6 +338,17 @@ mod tests {
     use super::*;
     use crate::job::tests::body;
 
+    /// A new file of the "shared", "gated" or "own" kind of writer.
+    fn out(kind: &str, path: &PathBuf, size: u64) -> Out {
+        #[cfg(target_os = "linux")]
+        if kind == "gated" {
+            let file = fs::File::create(path).unwrap();
+            file.set_len(size).unwrap();
+            return Out::File(Mutex::new(file));
+        }
+        Out::create(path, size, kind != "own").map_err(|f| f.message).unwrap()
+    }
+
     #[test]
     fn two_writers_of_one_part_write_each_byte_once_and_none_once_it_is_complete() {
         let dir = crate::job::tests::scratch("writers");
@@ -303,21 +356,16 @@ mod tests {
         let data = body(1 << 20);
         for kind in ["shared", "gated", "own"] {
             for round in 0..20 {
-                let out = Out::create(&path, data.len() as u64, kind != "own").map_err(|f| f.message).unwrap();
-                #[cfg(target_os = "linux")]
-                let out = if kind == "gated" {
-                    Out::File(Mutex::new(fs::OpenOptions::new().write(true).open(&path).unwrap()))
-                } else {
-                    out
-                };
-                let (front, end) = (Mutex::new(0), data.len() as u64 - 1);
+                let out = out(kind, &path, data.len() as u64);
+                let end = data.len() as u64 - 1;
+                let part = Part::new((0, end));
                 std::thread::scope(|s| {
                     for step in [1000 + round, 4096 * 3 + 7] {
-                        let (out, front, data) = (&out, &front, &data);
+                        let (out, part, data) = (&out, &part, &data);
                         s.spawn(move || {
                             // the second writer starts where the front is, as a racer does
-                            let from = if step == 1000 + round { 0 } else { *lock(front) };
-                            let mut w = out.writer(from, end, front);
+                            let from = if step == 1000 + round { 0 } else { *lock(&part.front) };
+                            let mut w = out.writer(from, end, part);
                             for chunk in data[from as usize..].chunks(step) {
                                 w.write_all(chunk).unwrap();
                             }
@@ -325,8 +373,8 @@ mod tests {
                         });
                     }
                 });
-                assert_eq!(*lock(&front), end + 1);
-                let mut late = out.writer(0, end, &front);
+                assert_eq!(*lock(&part.front), end + 1);
+                let mut late = out.writer(0, end, &part);
                 late.write_all(&vec![0xff; data.len()]).unwrap();
                 late.flush().unwrap();
                 drop(late);
@@ -341,25 +389,41 @@ mod tests {
         let dir = crate::job::tests::scratch("out");
         let path = dir.join("file");
         for kind in ["shared", "gated", "own"] {
-            let out = Out::create(&path, 10, kind != "own").map_err(|f| f.message).unwrap();
-            #[cfg(target_os = "linux")]
-            let out = if kind == "gated" {
-                Out::File(Mutex::new(fs::OpenOptions::new().write(true).open(&path).unwrap()))
-            } else {
-                out
-            };
-            let fronts = [Mutex::new(0), Mutex::new(5)];
-            for ((pos, end, bytes), front) in [(0, 4, b"abcde"), (5, 9, b"fghij")].into_iter().zip(&fronts) {
-                let mut w = out.writer(pos, end, front);
+            let out = out(kind, &path, 10);
+            let parts = [Part::new((0, 4)), Part::new((5, 9))];
+            for (part, bytes) in parts.iter().zip([b"abcde", b"fghij"]) {
+                let mut w = out.writer(part.start, part.end(), part);
                 w.write_all(&bytes[..2]).unwrap();
                 w.write_all(&bytes[2..]).unwrap();
                 w.flush().unwrap();
             }
-            let mut w = out.writer(8, 9, &fronts[1]);
+            let mut w = out.writer(8, 9, &parts[1]);
             assert!(w.write_all(b"xyz").is_err(), "a write past the part end was taken");
             drop(w);
             drop(out);
             assert_eq!(fs::read(&path).unwrap(), b"abcdefghij");
+        }
+    }
+
+    /// The end of a part moves down while its answer comes: the bytes past it are not written, and more bytes than the
+    /// request asked for still fail.
+    #[test]
+    fn a_writer_drops_the_bytes_past_an_end_that_moved() {
+        let dir = crate::job::tests::scratch("moved");
+        let path = dir.join("file");
+        for kind in ["shared", "gated", "own"] {
+            let out = out(kind, &path, 10);
+            let part = Part::new((0, 9));
+            let mut w = out.writer(0, 9, &part);
+            w.write_all(b"abcd").unwrap();
+            part.end.store(5, Ordering::SeqCst);
+            w.write_all(b"efg").unwrap();
+            w.write_all(b"hij").unwrap();
+            assert!(w.write_all(b"k").is_err(), "{kind}: a byte past the request was taken");
+            drop(w);
+            drop(out);
+            assert_eq!(*lock(&part.front), 6, "{kind}");
+            assert_eq!(fs::read(&path).unwrap(), b"abcdef\0\0\0\0", "{kind}");
         }
     }
 

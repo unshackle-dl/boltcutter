@@ -88,14 +88,19 @@ async fn ranged(
     fs::write(&control, b"").map_err(|e| (Fail::file(e, &control), None))?;
     let target =
         t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(clients.len() as u64)));
-    let ranges = split_ranges(size, None, target);
+    let mut ranges = split_ranges(size, None, target);
+    if ranges.len() > clients.len() {
+        // a last round with fewer parts would leave connections idle
+        let count = ranges.len().next_multiple_of(clients.len());
+        ranges = split_ranges(size, Some(count as u64), 1);
+    }
     let runners = clients.len().min(ranges.len());
     let parts = Parts::create(save.clone(), size, ranges, runners, t).map_err(|fail| (fail, None))?;
     let parts = Arc::new(parts);
     emit(serde_json::json!({"ev": "total", "n": size}));
     let tasks: Vec<_> = clients
         .into_iter()
-        .take(parts.count())
+        .take(runners)
         .map(|client| {
             let (ctx, seg, parts) = (ctx.clone(), seg.clone(), parts.clone());
             tokio::spawn(async move { parts.run(&client, &ctx, &seg, true).await })
@@ -499,9 +504,19 @@ mod tests {
         ctx
     }
 
-    /// Runs single() with one client on a file of 40 bytes, from an origin that answers by plan. Gives whether it went
-    /// well, the file and the range start of each request.
+    /// forty_on() with one client.
     async fn forty(
+        ctx: Ctx,
+        ranged: bool,
+        plan: impl Fn(Option<u64>, usize) -> Serve + Send + Sync + 'static,
+    ) -> (bool, Option<Vec<u8>>, Vec<Option<u64>>) {
+        forty_on(1, ctx, ranged, plan).await
+    }
+
+    /// Runs single() with that many clients on a file of 40 bytes, from an origin that answers by plan. Gives whether it
+    /// went well, the file and the range start of each request.
+    async fn forty_on(
+        clients: usize,
         ctx: Ctx,
         ranged: bool,
         plan: impl Fn(Option<u64>, usize) -> Serve + Send + Sync + 'static,
@@ -511,7 +526,7 @@ mod tests {
         let path = dir.join("file");
         let url = format!("http://127.0.0.1:{port}/file");
         let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
-        let ok = single(Arc::new(ctx), vec![fetch::tests::client()], seg, ranged).await;
+        let ok = single(Arc::new(ctx), vec![fetch::tests::client(); clients], seg, ranged).await;
         let starts = starts.lock().unwrap().clone();
         (ok, fs::read(&path).ok(), starts)
     }
@@ -825,6 +840,16 @@ mod tests {
         assert!(done.is_ok_and(|ok| ok), "the crawling part held the file: {:?}", starts.lock().unwrap());
         assert!(fs::read(&path).unwrap() == *data, "wrong bytes");
         assert_eq!(ctx.bytes.load(Ordering::Relaxed), size as u64);
+    }
+
+    /// A file of 4 parts on 3 connections gets 6 parts, so that its last round has work for each connection.
+    #[tokio::test]
+    async fn the_last_round_of_parts_has_one_for_each_connection() {
+        let (ok, file, mut starts) = forty_on(3, in_tens(), true, |_, _| Serve::Fast).await;
+        assert!(ok && file.unwrap() == *body(40), "{starts:?}");
+        let mut asked = starts.split_off(1);
+        asked.sort_unstable();
+        assert_eq!(asked, [0, 7, 14, 21, 28, 35].map(Some));
     }
 
     /// The first request of a single URL, which asks for its size, gets no answer at all: a second one goes out after

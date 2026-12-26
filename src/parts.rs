@@ -2,17 +2,28 @@
 
 use crate::fetch::{download, retry_delay};
 use crate::job::{lock, retry_event, Fail, Segment, Stop};
-use crate::part_file::{Part, Parts, Piece, Racer};
+use crate::part_file::{Part, Parts, Piece, Racer, Run};
 use crate::request::{Client, Ctx};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// How often a runner with no part left looks for a part to race, in seconds.
+/// How often a runner with no part left looks for a part to split or to race, in seconds.
 const RACE_CHECK: f64 = 0.1;
 
 /// The most racers one part has, one after the other, so that a host that answers nothing gets no storm of connections.
 const PART_RACES: usize = 3;
+
+/// The fewest bytes that an idle runner takes from an open part, and the fewest seconds that such a part has left.
+const SPLIT_BYTES: u64 = 1 << 20;
+const SPLIT_SECS: f64 = 0.5;
+
+/// The median waits for the first byte that a part has left at least when it is split: a new connection at a high
+/// latency needs that long to reach its speed, so a split of less gains nothing.
+const SPLIT_WAITS: f64 = 10.0;
+
+/// The seconds of body after which the speed of a part is known.
+const SPEED_SECS: f64 = 0.2;
 
 /// A failed part, and whether it was the first to fail.
 pub struct PartFail {
@@ -20,21 +31,30 @@ pub struct PartFail {
     pub first: bool,
 }
 
+impl Part {
+    /// Whether an idle runner may take the end of the part: it is open, large enough for two, and was never raced.
+    fn splits(&self) -> bool {
+        !self.done.is_set() && self.races.load(Ordering::SeqCst) == 0 && self.rest() >= 2 * SPLIT_BYTES
+    }
+}
+
 impl Parts {
-    pub fn count(&self) -> usize {
-        self.parts.len()
+    pub fn part(&self, i: usize) -> Arc<Part> {
+        lock(&self.parts)[i].clone()
     }
 
-    /// The bytes from the start of the file with no gap: the complete parts and the front of the first open one.
-    /// Only once every runner ended: until then a front still grows.
+    /// The bytes from the start of the file with no gap: up to the lowest front of an open part. Only once every runner
+    /// ended: until then a front still grows.
     pub fn whole(&self) -> u64 {
-        let gap = self.parts.iter().find(|p| !p.done.is_set());
-        gap.map_or(self.size, |p| *lock(&p.front))
+        let parts = lock(&self.parts);
+        let fronts = parts.iter().filter(|p| !p.done.is_set()).map(|p| *lock(&p.front));
+        fronts.min().unwrap_or(self.size)
     }
 
-    /// Downloads the next waiting part until none is left, then, with wait, races slow parts while one is open; a stop
-    /// ends it, and a failed part aborts the other runners. A batch races its parts on workers of its own. With wait, a
-    /// runner that the server refuses gives its part back and pauses, and ends after max_attempts tries in a row.
+    /// Downloads the next waiting part until none is left, then, with wait, splits or races slow parts while one is
+    /// open; a stop ends it, and a failed part aborts the other runners. A batch races its parts on workers of its own.
+    /// With wait, a runner that the server refuses gives its part back and pauses, and ends after max_attempts tries in
+    /// a row.
     pub async fn run(&self, client: &Client, ctx: &Ctx, seg: &Segment, wait: bool) -> Result<(), PartFail> {
         let (mut tried, mut holds) = (0, false);
         while !ctx.cancel.is_set() && !self.abort.is_set() {
@@ -72,8 +92,8 @@ impl Parts {
         queue.held -= usize::from(ended);
         let i = queue.waiting.pop_front()?;
         queue.held += usize::from(hold);
-        let part = &self.parts[i];
-        *lock(&part.began) = Some((Instant::now(), part.seen.load(Ordering::Relaxed)));
+        let part = self.part(i);
+        *lock(&part.run) = Some(Run::new(Instant::now(), part.seen.load(Ordering::Relaxed)));
         Some(i)
     }
 
@@ -90,15 +110,15 @@ impl Parts {
         ctx: &Ctx,
         seg: &Segment,
     ) -> Result<Option<Fail>, PartFail> {
-        let part = &self.parts[i];
+        let part = &*self.part(i);
         let replaced = if race { lock(&part.race).as_ref().map(|r| r.stop.clone()) } else { None };
         let from = *lock(&part.front);
         let mut failed = None;
-        if from > part.range.1 {
+        if from > part.end() {
             self.finish(part);
         } else if !race || replaced.is_some() {
             let stop = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&part.done) };
-            let piece = Piece { parts: self, i, from, race, tried };
+            let piece = Piece { parts: self, i, part, from, race, tried };
             let fetch = download(client, ctx, seg, &self.path, Some(piece), stop, None);
             let fetched = match &replaced {
                 Some(replaced) => tokio::select! {
@@ -136,34 +156,35 @@ impl Parts {
             return;
         }
         // an earlier runner may have got all of a part that it gave back
-        if let Some((at, seen)) = lock(&part.began).filter(|&(_, seen)| seen <= part.range.1) {
-            lock(&self.speeds).push((part.range.1 - seen + 1) as f64 / at.elapsed().as_secs_f64());
+        if let Some(run) = lock(&part.run).filter(|run| run.seen <= part.end()) {
+            lock(&self.speeds).push((part.end() - run.seen + 1) as f64 / run.at.elapsed().as_secs_f64());
         }
         if self.open.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.complete.set();
         }
     }
 
-    /// The part this runner races, with true, or one that another runner gave back, with false. None when it is not
-    /// needed: no part is open, a stop, a speed limit, a failed race, or more runners wait than there are parts to race.
+    /// The part this runner races, with true, or one that waits, with false: another runner gave it back, or it is the
+    /// end of a part that is split. None when it is not needed: no part is open, a stop, a speed limit, a failed race, or
+    /// no part is large enough to split and more runners wait than there are parts to race.
     async fn idle(&self, ctx: &Ctx) -> Option<(usize, bool)> {
         let wait = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.complete) };
         self.idle.fetch_add(1, Ordering::SeqCst);
         while !wait.now() && ctx.grants.is_none() && !self.refused.load(Ordering::SeqCst) {
             // a part keeps a runner for its next racer while its racer runs, so a racer that hangs can give way
-            let open: usize = self
-                .parts
-                .iter()
-                .filter(|p| !p.done.is_set())
-                .map(|p| (PART_RACES - p.races.load(Ordering::SeqCst)).min(2))
-                .sum();
+            let (mut open, mut splits) = (0, false);
+            for part in lock(&self.parts).iter().filter(|p| !p.done.is_set()) {
+                open += (PART_RACES - part.races.load(Ordering::SeqCst)).min(2);
+                splits |= part.splits();
+            }
             let waiting = self.idle.load(Ordering::SeqCst);
-            let leave = waiting > open;
+            let leave = waiting > open && !splits;
             if leave && self.idle.compare_exchange(waiting, waiting - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                 return None;
             }
-            let picked =
-                self.next(true, false).map(|i| (i, false)).or_else(|| Some((self.slowest(ctx, || true)?, true)));
+            let next = || self.next(true, false);
+            let taken = next().or_else(|| if splits && self.split() { next() } else { None });
+            let picked = taken.map(|i| (i, false)).or_else(|| Some((self.slowest(ctx, || true)?, true)));
             if picked.is_some() || wait.nap(RACE_CHECK).await {
                 self.idle.fetch_sub(1, Ordering::SeqCst);
                 return picked;
@@ -180,22 +201,16 @@ impl Parts {
     /// in the slot always runs, so a first runner that gives up can leave its part to it.
     pub fn slowest(&self, ctx: &Ctx, reserve: impl FnOnce() -> bool) -> Option<usize> {
         let t = &ctx.tuning;
+        let Ok(_one) = self.picking.try_lock() else { return None };
         let queued = !lock(&self.queue).waiting.is_empty();
         let stopped = ctx.cancel.is_set() || self.abort.is_set() || self.complete.is_set();
         if queued || stopped || ctx.grants.is_some() || self.refused.load(Ordering::SeqCst) {
             return None;
         }
-        let typical = {
-            let speeds = lock(&self.speeds);
-            if speeds.is_empty() {
-                return None;
-            }
-            median(&speeds)
-        };
-        let _one = lock(&self.picking);
+        let typical = self.typical()?;
         let now = Instant::now();
-        let (i, _) = self
-            .parts
+        let parts = lock(&self.parts);
+        let (i, _) = parts
             .iter()
             .enumerate()
             .filter(|(_, p)| !p.done.is_set())
@@ -203,8 +218,8 @@ impl Parts {
                 let races = p.races.load(Ordering::SeqCst);
                 let (since, from, wait) = match lock(&p.race).as_ref() {
                     None if races == 0 => {
-                        let (at, seen) = (*lock(&p.began))?;
-                        (at, seen, t.hedge_stall_wait)
+                        let run = (*lock(&p.run))?;
+                        (run.at, run.seen, t.hedge_stall_wait)
                     }
                     Some(r) if races < PART_RACES => (r.began, r.seen, t.hedge_stall_wait * (1 << (races - 1)) as f64),
                     _ => return None,
@@ -212,19 +227,114 @@ impl Parts {
                 let secs = now.saturating_duration_since(since).as_secs_f64();
                 let speed = (p.seen.load(Ordering::Relaxed) - from) as f64 / secs;
                 // a server slow to answer each request makes every part take long, not only this one
-                let typical_secs = (p.range.1 - p.range.0 + 1) as f64 / typical;
+                let typical_secs = (p.end() - p.start + 1) as f64 / typical;
                 let wait = wait.max(t.hedge_factor * typical_secs);
                 (secs >= wait && speed * t.hedge_factor < typical).then_some((i, speed))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .filter(|_| reserve())?;
-        let part = &self.parts[i];
+        let part = &parts[i];
         let racer = Racer { began: now, seen: part.seen.load(Ordering::Relaxed), stop: Arc::default() };
         if let Some(old) = lock(&part.race).replace(racer) {
             old.stop.set();
         }
         part.races.fetch_add(1, Ordering::SeqCst);
         Some(i)
+    }
+
+    /// The median speed of the complete parts.
+    fn typical(&self) -> Option<f64> {
+        let speeds = lock(&self.speeds);
+        (!speeds.is_empty()).then(|| median(&speeds))
+    }
+
+    /// Takes a share of the open part with the most time left, from its end, and queues it as a new part, so that the
+    /// idle runners and the runner of the part end together. True when a part waits, also one that was there before.
+    fn split(&self) -> bool {
+        // a runner that waits here blocks its thread, and split() may wait for a write to the disk
+        let Ok(_one) = self.picking.try_lock() else { return false };
+        if !lock(&self.queue).waiting.is_empty() {
+            return true;
+        }
+        if self.refused.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Some(typical) = self.typical() else { return false };
+        let parts = lock(&self.parts);
+        let waits: Vec<f64> = parts.iter().filter_map(|p| (*lock(&p.run))?.wait).collect();
+        if waits.is_empty() {
+            return false;
+        }
+        let wait = median(&waits);
+        // a request on an open connection waits one round trip, and the shortest wait is one once any was sent
+        let start = SPLIT_WAITS * waits.iter().copied().fold(f64::INFINITY, f64::min);
+        let least = SPLIT_SECS.max(SPLIT_WAITS * wait);
+        let long: Vec<(f64, f64, Arc<Part>)> = parts
+            .iter()
+            .filter(|p| p.splits())
+            .filter_map(|p| {
+                let run = (*lock(&p.run))?;
+                // the wait for the first byte says nothing about the speed; a part with no byte for long has none
+                let secs = run.at.elapsed().as_secs_f64() - run.wait.unwrap_or(0.0);
+                let speed = (p.seen.load(Ordering::Relaxed) - run.seen) as f64 / secs;
+                // a new connection is slow for some round trips: a split that takes it for slow gives most of its part
+                // to the next new one, and so on
+                let speed = if run.wait.is_some() && secs < start { speed.max(typical) } else { speed };
+                let known = secs >= if run.wait.is_some() { SPEED_SECS } else { 2.0 * least };
+                Some((p.rest() as f64 / speed, speed, p.clone())).filter(|long| known && long.0 >= least)
+            })
+            .collect();
+        drop(parts);
+        let idle = self.idle.load(Ordering::SeqCst).div_ceil(long.len().max(1)) as u64;
+        let Some((_, speed, part)) = long.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)) else { return false };
+        let front = lock(&part.front);
+        let (seen, end) = (part.seen.load(Ordering::Relaxed).max(*front), part.end());
+        let rest = end + 1 - seen;
+        if rest < 2 * SPLIT_BYTES {
+            return false;
+        }
+        let takers = idle.min(rest / SPLIT_BYTES).min((rest as f64 / typical / least) as u64).max(1);
+        // a new part gets no byte during its wait, and after it a typical speed
+        let theirs = typical * takers as f64;
+        let own = speed * (rest as f64 + theirs * wait) / (speed + theirs);
+        let share = (rest - (own as u64).clamp(SPLIT_BYTES / 2, rest - SPLIT_BYTES)) / takers;
+        // before the end moves: the runner of the part may complete it at once, and the file with it
+        self.open.fetch_add(1, Ordering::SeqCst);
+        part.end.store(end - share, Ordering::SeqCst);
+        drop(front);
+        let mut parts = lock(&self.parts);
+        parts.push(Arc::new(Part::new((end + 1 - share, end))));
+        let new = parts.len() - 1;
+        drop(parts);
+        lock(&self.queue).waiting.push_back(new);
+        true
+    }
+
+    /// Gives share i of a split part back to the part before it, whose request may still run to the old end: a failed
+    /// request for a share costs no more than a failed race, and no other split or race starts after it. False for a
+    /// part of the first plan, a share with a byte or a racer that runs, and when the part before it has all its bytes.
+    pub fn rejoin(&self, i: usize) -> bool {
+        if i < self.planned {
+            return false;
+        }
+        let _one = lock(&self.picking);
+        let part = self.part(i);
+        if part.seen.load(Ordering::Relaxed) > part.start || lock(&part.race).is_some() {
+            return false;
+        }
+        let before = lock(&self.parts).iter().find(|p| !p.done.is_set() && p.end() + 1 == part.start).cloned();
+        let Some(before) = before else { return false };
+        let front = lock(&before.front);
+        if before.seen.load(Ordering::Relaxed).max(*front) > before.end() {
+            return false;
+        }
+        before.end.store(part.end(), Ordering::SeqCst);
+        drop(front);
+        self.refused.store(true, Ordering::SeqCst);
+        // no speed comes from a share with no byte
+        *lock(&part.run) = None;
+        self.finish(&part);
+        true
     }
 }
 
@@ -270,6 +380,8 @@ pub(crate) mod tests {
         Fast,
         /// The first bytes at once, then 4 KiB each 100 ms.
         Crawl(u64),
+        /// 64 KiB each 20 ms.
+        Slow,
         Refuse(u16),
         /// Another version of the file of the same length, with another ETag.
         Changed,
@@ -390,13 +502,15 @@ pub(crate) mod tests {
                         Serve::Crawl(after) | Serve::Cut(after) | Serve::Capped(_, after) => {
                             (after as usize).min(data.len())
                         }
+                        Serve::Slow => 0,
                         _ => data.len(),
                     };
                     if stream.write_all(&data[..fast]).is_err() || matches!(answer, Serve::Cut(_) | Serve::Capped(..)) {
                         return;
                     }
-                    for piece in data[fast..].chunks(4096) {
-                        std::thread::sleep(Duration::from_millis(100));
+                    let (size, ms) = if answer == Serve::Slow { (64 << 10, 20) } else { (4096, 100) };
+                    for piece in data[fast..].chunks(size) {
+                        std::thread::sleep(Duration::from_millis(ms));
                         if stream.write_all(piece).is_err() {
                             return;
                         }
@@ -551,6 +665,200 @@ pub(crate) mod tests {
         assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64);
     }
 
+    /// An idle runner takes the end of a part that crawls as a part of its own, through each kind of writer, and no byte
+    /// counts twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_idle_runner_takes_the_end_of_a_crawling_part() {
+        let part = 4u64 << 20;
+        let data = body(4 * part as usize);
+        for shared in [1, usize::MAX] {
+            let plan = move |start: Option<u64>, nth| {
+                if (start, nth) == (Some(part), 0) {
+                    Serve::Crawl(0)
+                } else {
+                    Serve::Fast
+                }
+            };
+            let tune = |ctx: &mut Ctx| {
+                (ctx.tuning.hedge_stall_wait, ctx.tuning.shared_writer_min_runners) = (1.0, shared);
+            };
+            let (ok, file, starts, ctx) = race(data.clone(), part, 4, tune, plan).await;
+            assert!(ok && file == *data, "{starts:?}");
+            let split = part + (512 << 10)..2 * part;
+            assert!(starts.iter().flatten().any(|s| split.contains(s)), "no split: {starts:?}");
+            assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64, "{starts:?}");
+        }
+    }
+
+    /// A host that refuses each request for a share of a part, as after a URL expired, fails nothing: the request of the
+    /// part still brings its old end, no failure counts, and no idle runner asks twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_share_goes_back_to_the_part_it_came_from() {
+        let part = 4u64 << 20;
+        let data = body(4 * part as usize);
+        for (code, shared) in [(403, 1), (410, usize::MAX), (429, 1), (500, usize::MAX), (503, 1)] {
+            let plan = move |start: Option<u64>, _| match start {
+                Some(s) if s == part => Serve::Slow,
+                Some(s) if s % part != 0 => Serve::Refuse(code),
+                _ => Serve::Fast,
+            };
+            let tune = |ctx: &mut Ctx| {
+                (ctx.tuning.hedge_stall_wait, ctx.tuning.shared_writer_min_runners) = (60.0, shared);
+            };
+            let (ok, file, starts, ctx) = race(data.clone(), part, 4, tune, plan).await;
+            assert!(ok && file == *data, "{code}: {starts:?}");
+            assert!((1..=3).contains(&races(&starts, part).len()), "{code}: {starts:?}");
+            assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64, "{code}: {starts:?}");
+            assert_eq!(ctx.errors.load(Ordering::Relaxed), 0, "{code}");
+        }
+    }
+
+    /// A part loses its end while its request waits for the answer, or during the wait after a failed one: the runner
+    /// takes the answer to the longer request, or asks for less, and stops at the new end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_part_with_no_answer_yet_is_split() {
+        let part = 4u64 << 20;
+        let data = body(4 * part as usize);
+        for first in [Serve::Late, Serve::Refuse(500)] {
+            let plan = move |start: Option<u64>, nth| if (start, nth) == (Some(part), 0) { first } else { Serve::Fast };
+            let tune = |ctx: &mut Ctx| (ctx.tuning.hedge_stall_wait, ctx.tuning.retry_wait) = (60.0, 2.0);
+            let (ok, file, starts, ctx) = race(data.clone(), part, 4, tune, plan).await;
+            assert!(ok && file == *data, "{first:?}: {starts:?}");
+            assert!(starts.iter().flatten().any(|s| (part + 1..2 * part).contains(s)), "{first:?}: {starts:?}");
+            assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64, "{first:?}: {starts:?}");
+        }
+    }
+
+    /// A file of two parts of 16 MiB: the first complete at 5 MiB/s with the given wait for its first byte, the second
+    /// taken secs ago with 1 MiB received, or no byte when none came.
+    fn halfway(name: &str, wait: f64, secs: f64, waited: Option<f64>) -> (crate::job::tests::Scratch, Parts) {
+        let (dir, t, part) = (crate::job::tests::scratch(name), crate::job::tests::tuning(), 16u64 << 20);
+        let ranges = split_ranges(2 * part, None, part);
+        let parts = Parts::create(dir.join("file"), 2 * part, ranges, 2, &t).map_err(|f| f.message).unwrap();
+        lock(&parts.queue).waiting.clear();
+        *lock(&parts.part(0).run) = Some(Run { wait: Some(wait), ..Run::new(Instant::now(), 0) });
+        parts.finish(&parts.part(0));
+        lock(&parts.speeds).clear();
+        lock(&parts.speeds).push((5 << 20) as f64);
+        let (slow, got) = (parts.part(1), if waited.is_some() { 1 << 20 } else { 0 });
+        *lock(&slow.run) = Some(Run { wait: waited, ..Run::new(Instant::now() - Duration::from_secs_f64(secs), part) });
+        *lock(&slow.front) = part + got;
+        slow.seen.store(part + got, Ordering::SeqCst);
+        parts.idle.store(1, Ordering::SeqCst);
+        (dir, parts)
+    }
+
+    /// The runner of a split part keeps what it gets in the time that the new connection needs for the rest, by its
+    /// speed after the first byte. A part with no byte yet has no speed, so it keeps the least. A new connection has a
+    /// low speed for some round trips, and until then its part counts as one of the usual speed: a split that took it for
+    /// slow would give its rest to the next new connection, and so on to the end of the file.
+    #[test]
+    fn a_split_goes_by_the_speed_of_the_part_after_its_first_byte() {
+        for (wait, secs, waited, kept) in [
+            (0.0, 3.0, Some(2.0), 20.0 / 6.0),
+            (0.05, 1.2, None, 0.5),
+            (0.1, 0.9, Some(0.4), 8.125),
+            (0.1, 1.5, Some(0.4), 2.5),
+        ] {
+            let (_dir, parts) = halfway("split-speed", wait, secs, waited);
+            assert!(parts.split());
+            let end = parts.part(1).end();
+            let mib = parts.part(1).rest() as f64 / (1 << 20) as f64;
+            assert!((mib / kept - 1.0).abs() < 0.05, "the runner keeps {mib} MiB, not {kept}");
+            let new = parts.part(2);
+            assert_eq!((new.start, new.end(), parts.next(true, false)), (end + 1, parts.size - 1, Some(2)));
+        }
+    }
+
+    /// No split of a part that ends before a new connection reaches its speed, that has no speed yet, that is raced, or
+    /// that has too few bytes left.
+    #[test]
+    fn a_part_that_a_new_connection_does_not_help_is_not_split() {
+        for (wait, secs, waited) in
+            [(2.0, 3.0, Some(2.0)), (0.05, 0.15, Some(0.05)), (0.05, 0.9, None), (0.1, 1.1, Some(0.6))]
+        {
+            let (_dir, parts) = halfway("split-none", wait, secs, waited);
+            assert!(!parts.split(), "wait {wait}, {secs} s, first byte after {waited:?}");
+        }
+        let (_dir, parts) = halfway("split-raced", 0.0, 1.0, Some(0.0));
+        parts.part(1).races.store(1, Ordering::SeqCst);
+        assert!(!parts.split(), "a raced part was split");
+        let (_dir, parts) = halfway("split-small", 0.0, 1.0, Some(0.0));
+        parts.part(1).seen.store((30 << 20) + 1, Ordering::SeqCst);
+        assert!(!parts.split(), "a part of less than two shares was split");
+    }
+
+    /// Splits the second part of halfway() for three idle runners, which take the shares 2, 3 and 4 from its end down.
+    fn shared(name: &str) -> (crate::job::tests::Scratch, Parts) {
+        let (dir, parts) = halfway(name, 0.0, 1.0, Some(0.0));
+        for idle in [3, 2, 1] {
+            parts.idle.store(idle, Ordering::SeqCst);
+            assert!(parts.split());
+            let end = parts.part(1).end();
+            assert!(parts.split() && parts.part(1).end() == end, "a part was split while another waits");
+            assert_eq!(parts.next(true, false), Some(5 - idle));
+        }
+        (dir, parts)
+    }
+
+    /// The idle runners get equal shares of the only open part, and the file is complete only once every share is.
+    #[test]
+    fn the_idle_runners_share_the_last_part() {
+        let (_dir, parts) = shared("split-shares");
+        let mut from = parts.part(1).end() + 1;
+        for i in [4, 3, 2] {
+            let part = parts.part(i);
+            assert_eq!(part.start, from);
+            let mib = part.rest() as f64 / (1 << 20) as f64;
+            assert!((mib - 4.7).abs() < 0.2, "share {i} has {mib} MiB");
+            from = part.end() + 1;
+        }
+        assert_eq!(from, parts.size);
+        for i in 1..5 {
+            assert!(!parts.complete.is_set(), "complete before part {i}");
+            parts.finish(&parts.part(i));
+        }
+        assert!(parts.complete.is_set());
+    }
+
+    /// Shares that got no byte go back in any order to the part before them, which stays open to the old end.
+    #[test]
+    fn the_shares_go_back_in_any_order() {
+        for order in [[2, 3, 4], [4, 3, 2], [3, 4, 2]] {
+            let (_dir, parts) = shared("rejoin-all");
+            for i in order {
+                assert!(parts.rejoin(i), "{order:?}: {i}");
+            }
+            assert_eq!(parts.part(1).end(), parts.size - 1, "{order:?}");
+            assert_eq!(parts.open.load(Ordering::SeqCst), 1, "{order:?}");
+            assert!(parts.refused.load(Ordering::SeqCst) && !parts.complete.is_set());
+            assert_eq!(lock(&parts.speeds).len(), 1, "a share with no byte gave a speed");
+        }
+    }
+
+    /// A part of the first plan, a share with a byte, and one whose part before it has all its bytes do not go back.
+    #[test]
+    fn a_share_with_a_byte_or_after_a_full_part_does_not_go_back() {
+        let (_dir, parts) = shared("rejoin-none");
+        assert!(!parts.rejoin(1), "a part of the first plan went back");
+        parts.part(3).seen.fetch_add(1, Ordering::SeqCst);
+        assert!(!parts.rejoin(3), "a share with a byte went back");
+        parts.part(1).seen.store(parts.part(1).end() + 1, Ordering::SeqCst);
+        assert!(!parts.rejoin(4), "a share went back to a part with all its bytes");
+        assert!(!parts.refused.load(Ordering::SeqCst));
+    }
+
+    /// The bytes with no gap end at the lowest front, also when a split put that part after a later one.
+    #[test]
+    fn a_gap_in_a_split_part_ends_the_bytes_that_a_failure_leaves() {
+        let (_dir, _, parts) = twenty(&crate::fetch::tests::ctx(), "gap", "");
+        parts.part(0).end.store(4, Ordering::SeqCst);
+        lock(&parts.parts).push(Arc::new(Part::new((5, 9))));
+        parts.finish(&parts.part(0));
+        *lock(&parts.part(1).front) = 15;
+        assert_eq!(parts.whole(), 5);
+    }
+
     /// A server that takes one request at a time refuses the runners above it: each gives its part back, waits, asks
     /// again and ends after max_attempts, and the runner that the server takes downloads their parts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -599,10 +907,10 @@ pub(crate) mod tests {
         assert_eq!((parts.next(true, false), parts.next(true, false)), (Some(0), Some(1)));
         let refused = parts.take(1, false, 0, &crate::fetch::tests::client(), &ctx, &seg).await.ok().flatten();
         assert_eq!(refused.unwrap().status, Some(403));
-        assert_eq!((lock(&parts.queue).held, *lock(&parts.parts[1].front)), (1, 15));
+        assert_eq!((lock(&parts.queue).held, *lock(&parts.part(1).front)), (1, 15));
         assert_eq!((parts.next(true, false), *starts.lock().unwrap() == [Some(10), Some(15)]), (Some(1), true));
-        *lock(&parts.parts[1].began) = Some((Instant::now() - Duration::from_secs(5), 15));
-        parts.finish(&parts.parts[1]);
+        *lock(&parts.part(1).run) = Some(Run::new(Instant::now() - Duration::from_secs(5), 15));
+        parts.finish(&parts.part(1));
         let speed = lock(&parts.speeds)[0];
         assert!((0.9..=1.0).contains(&speed), "{speed}: the 5 bytes of the earlier runner count");
     }
@@ -613,7 +921,8 @@ pub(crate) mod tests {
     fn a_part_answer_of_another_length_is_refused_and_of_another_etag_only_for_a_racer() {
         let ctx = crate::fetch::tests::ctx();
         let (_dir, _, parts) = twenty(&ctx, "same", "");
-        let piece = |race| Piece { parts: &parts, i: 1, from: 10, race, tried: 0 };
+        let part = parts.part(1);
+        let piece = |race| Piece { parts: &parts, i: 1, part: &part, from: 10, race, tried: 0 };
         assert!(!piece(false).same(Some("v0"), Some(21)), "an answer of another length was taken");
         assert!(piece(true).same(Some("v1"), Some(20)), "a refused answer set the ETag");
         assert!(piece(false).same(Some("v2"), Some(20)));
@@ -653,9 +962,9 @@ pub(crate) mod tests {
             .map_err(|f| f.message)
             .unwrap();
         lock(&parts.queue).waiting.clear();
-        *lock(&parts.parts[0].began) = Some((Instant::now(), 0));
-        *lock(&parts.parts[1].began) = Some((Instant::now(), 10));
-        parts.finish(&parts.parts[1]);
+        *lock(&parts.part(0).run) = Some(Run::new(Instant::now(), 0));
+        *lock(&parts.part(1).run) = Some(Run::new(Instant::now(), 10));
+        parts.finish(&parts.part(1));
         let left = AtomicUsize::new(0);
         let wait = || async {
             let picked = parts.idle(&ctx).await;
@@ -665,7 +974,7 @@ pub(crate) mod tests {
         let check = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(left.load(Ordering::SeqCst), 1, "the runners that are not needed went on waiting");
-            parts.finish(&parts.parts[0]);
+            parts.finish(&parts.part(0));
         };
         let (a, b, c, ()) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(wait(), wait(), wait(), check) })
@@ -739,9 +1048,9 @@ pub(crate) mod tests {
             let (_dir, seg, parts) =
                 twenty(&ctx, &format!("reserve-{reserved}"), &format!("http://127.0.0.1:{refused}/f"));
             lock(&parts.queue).waiting.clear();
-            *lock(&parts.parts[0].began) = Some((Instant::now(), 0));
-            parts.finish(&parts.parts[0]);
-            *lock(&parts.parts[1].began) = Some((Instant::now() - Duration::from_secs(60), 10));
+            *lock(&parts.part(0).run) = Some(Run::new(Instant::now(), 0));
+            parts.finish(&parts.part(0));
+            *lock(&parts.part(1).run) = Some(Run::new(Instant::now() - Duration::from_secs(60), 10));
             assert_eq!(parts.slowest(&ctx, || reserved), reserved.then_some(1));
             let taken = parts.take(1, false, 0, &client, &ctx, &seg).await;
             assert_eq!(taken.is_ok(), reserved, "reserved {reserved}");
@@ -764,7 +1073,7 @@ pub(crate) mod tests {
     async fn a_racer_completes_a_part_written_to_its_end() {
         let ctx = crate::fetch::tests::ctx();
         let (_dir, seg, parts) = twenty(&ctx, "written", "http://127.0.0.1:9/file");
-        let part = &parts.parts[1];
+        let part = parts.part(1);
         *lock(&part.front) = 20;
         *lock(&part.race) = Some(Racer { began: Instant::now(), seen: 20, stop: Arc::default() });
         assert!(parts.take(1, true, 0, &crate::fetch::tests::client(), &ctx, &seg).await.is_ok());
