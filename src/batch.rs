@@ -116,10 +116,12 @@ impl Starts {
     }
 }
 
-/// How long each finished segment took, and the bytes per second of each that came whole over the network.
+/// How long each finished segment took, the time of its last try plus the wait for its head, and the bytes per second of
+/// each that came whole over the network.
 #[derive(Default)]
 struct Paces {
     durations: Vec<f64>,
+    costs: Vec<f64>,
     speeds: Vec<f64>,
 }
 
@@ -201,6 +203,10 @@ impl Shared {
             let now = Instant::now();
             let mut paces = lock(&self.paces);
             paces.durations.push(now.saturating_duration_since(at).as_secs_f64());
+            // a failed try and the wait after it are no cost of a connection
+            let from = lock(&self.watch[i].again).map_or(at, |again| again.max(at));
+            let head = self.watch[i].head.get().map_or(from, |&head| head.max(from));
+            paces.costs.push((now.saturating_duration_since(from) + (head - from)).as_secs_f64());
             if got > 0 {
                 paces.speeds.push(self.speed(i, got, at, now));
             }
@@ -622,12 +628,26 @@ impl Coordinator {
         }
     }
 
-    /// Whether the controller may only lower the workers. Near the end there is too little work to judge a count by. Over
-    /// HTTP/1 a fan-out and more workers both add connections, so the fan-out decides alone, except to give back the
-    /// workers that failures took.
+    /// The segments with no request yet: those not queued, and those that wait in the queue.
+    fn unstarted(&self) -> usize {
+        self.remaining.len() + self.waiting.iter().filter(|work| matches!(work, Work::Race(_, false))).count()
+    }
+
+    /// Whether the controller may start no step. Near the end too few segments wait for a request to judge a new count
+    /// by. Over HTTP/1 a fan-out and more workers both add connections, so the fan-out decides alone, except to give
+    /// back the workers that failures took.
     fn frozen(&self) -> bool {
-        self.remaining.len() < self.limit()
+        self.unstarted() < self.limit()
             || (self.s.ctx.h1.load(Ordering::Relaxed) && self.fan > 1 && self.target >= self.workers)
+    }
+
+    /// The speed at which the segments not started end before a new connection has brought one: infinite before a size is
+    /// known. The time of one is the median cost of the first requests, or the time so far. It holds the wait for the
+    /// head twice, since the speed of the open connections still rises.
+    fn enough(&self) -> f64 {
+        let Some(size) = self.total_bytes.checked_div(self.wrote as u64) else { return f64::INFINITY };
+        let cost = lock(&self.s.paces).costs.get(self.workers / 2).copied().unwrap_or_else(|| self.now());
+        self.unstarted() as f64 * size as f64 / cost
     }
 
     /// Hand the running segments whose response shows them big to ranged parts on the idle workers, when the idle
@@ -743,7 +763,7 @@ impl Coordinator {
     fn stuck(&mut self, now: Instant, blocker: Option<usize>) -> Vec<usize> {
         {
             let paces = lock(&self.s.paces);
-            let Paces { durations, speeds } = &*paces;
+            let Paces { durations, speeds, .. } = &*paces;
             if durations.is_empty() {
                 return Vec::new();
             }
@@ -848,8 +868,9 @@ impl Coordinator {
             let repeated = ctx.repeated.swap(false, Ordering::Relaxed);
             self.adjust_fan(errors, limited, repeated);
             let (now, bytes, conns) = (self.now(), self.s.ctx.bytes.load(Ordering::Relaxed), self.conns());
-            let frozen = self.frozen();
+            let (frozen, enough, ending) = (self.frozen(), self.enough(), self.remaining.len() < self.limit());
             if let Some(c) = &mut self.controller {
+                (c.enough, c.ending) = (enough, ending);
                 if let Some(m) = c.update(now, bytes, errors, limited, conns, frozen) {
                     emit(serde_json::json!({
                         "ev": "workers", "old": m.old, "new": m.new, "speed_bps": m.speed.round(), "reason": m.reason,
@@ -1036,6 +1057,45 @@ mod tests {
         c.launch();
         assert_eq!(running(&c), 6);
         ctx.cancel.set();
+    }
+
+    /// The window stages most segments of a short batch at once. A queued hedge is no segment that waits.
+    #[tokio::test]
+    async fn a_batch_is_frozen_once_fewer_segments_than_the_limit_have_not_started() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = scratch("frozen-window");
+        let segments = segments(10, held.local_addr().unwrap().port(), &dir);
+        let ctx = Arc::new(crate::fetch::tests::ctx());
+        let clients = vec![vec![crate::fetch::tests::client(); 8]];
+        let mut c = coordinator(ctx.clone(), clients, vec![0; 10], segments, 4, true, false);
+        c.submit(8);
+        assert_eq!((c.remaining.len(), c.waiting.len()), (2, 4));
+        assert!(!c.frozen(), "6 have not started");
+        c.start_hedge(0, false);
+        c.target = 7;
+        assert!(c.frozen(), "6 and a hedge");
+        ctx.cancel.set();
+    }
+
+    #[test]
+    fn a_step_pays_while_the_segments_not_started_outlast_one_on_a_new_connection() {
+        let dir = scratch("enough");
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        let ctx = Arc::new(crate::fetch::tests::ctx());
+        let mut c = coordinator(ctx, clients, vec![0; 10], segments(10, 1, &dir), 4, true, false);
+        let began = Instant::now().checked_sub(Duration::from_secs(8)).unwrap();
+        c.began = began;
+        assert_eq!(c.enough(), f64::INFINITY, "no size");
+        (c.wrote, c.total_bytes) = (2, 200);
+        for i in 0..3 {
+            assert!((100.0..=125.0).contains(&c.enough()), "{i} of the first 4 finished: {}", c.enough());
+            c.s.starts.lock().unwrap().set(i, began.checked_sub(Duration::from_secs(5)).unwrap());
+            *c.s.watch[i].again.lock().unwrap() = Some(began);
+            c.s.watch[i].head.set(began + Duration::from_secs(2)).unwrap();
+            c.s.finished(i, 100);
+        }
+        // 10 segments of 100 bytes against 8 s and the wait of 2 s, without the 5 s of a failed try
+        assert!((90.0..=100.0).contains(&c.enough()), "{}", c.enough());
     }
 
     /// A climb over HTTP/2 with a fan-out: a client whose connection is not open yet gets one request, not one per
@@ -2393,7 +2453,8 @@ mod tests {
             c.s.starts.lock().unwrap().set(0, after(0.0));
             c.s.watch[0].head.set(after(head)).unwrap();
             *c.s.watch[0].again.lock().unwrap() = again.map(after);
-            *c.s.paces.lock().unwrap() = Paces { durations: vec![1.5], speeds: if known { vec![MB] } else { vec![] } };
+            let speeds = if known { vec![MB] } else { vec![] };
+            *c.s.paces.lock().unwrap() = Paces { durations: vec![1.5], speeds, ..Default::default() };
             let found = (1..80).map(|n| f64::from(n) / 2.0).find(|&secs| {
                 c.s.watch[0].got.store(bytes(secs).max(0.0) as u64, Ordering::Relaxed);
                 !c.stuck(after(secs), None).is_empty()

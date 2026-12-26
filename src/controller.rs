@@ -46,6 +46,10 @@ pub struct Controller {
     /// A kept file came in this tick, whose speed then says nothing about the count. With no byte in it, the next tick
     /// is left out too: it holds the connection setup.
     pub kept: bool,
+    /// The speed from which the batch ends too soon for a step to pay.
+    pub enough: f64,
+    /// Too little work is left to try fewer workers: the requests above the lower count would run through its trial.
+    pub ending: bool,
     probe: Option<Probe>,
     climbing: bool,
     /// The moving average of the speed at the count, the relative variance from one tick to the next, the speed of the
@@ -87,6 +91,8 @@ impl Controller {
             // the first tick holds the connection setup
             skip: 1,
             kept: false,
+            enough: f64::INFINITY,
+            ending: false,
             probe: None,
             climbing: true,
             speed: 0.0,
@@ -104,7 +110,8 @@ impl Controller {
     }
 
     /// The count after the bytes received by now, with the failures and 429s since the last call; room is the most
-    /// connections the batch may hold now. A frozen batch (its tail, or a fan-out over HTTP/1) only goes down.
+    /// connections the batch may hold now. A frozen batch (its tail, or a fan-out over HTTP/1) starts no step, and a
+    /// step on trial still gets its verdict, which may raise the count again.
     pub fn update(
         &mut self,
         now: f64,
@@ -177,13 +184,13 @@ impl Controller {
         if kept {
             return None;
         }
-        if frozen {
-            self.probe = None;
-            self.held = 0;
-            return None;
-        }
+        let frozen = frozen || v >= self.enough;
         match self.probe {
-            Some(p) => self.judge(p, v, now, room),
+            Some(p) => self.judge(p, v, now, room, frozen),
+            None if frozen => {
+                self.held = 0;
+                None
+            }
             None => self.hold(v, now, room),
         }
     }
@@ -244,7 +251,7 @@ impl Controller {
         self.retry = None;
     }
 
-    fn judge(&mut self, mut p: Probe, v: f64, now: f64, room: usize) -> Option<&'static str> {
+    fn judge(&mut self, mut p: Probe, v: f64, now: f64, room: usize, frozen: bool) -> Option<&'static str> {
         p.ticks += 1;
         if v < p.base / 2.0 {
             return self.back(p, now, if self.target > p.from { "collapse" } else { "slower" });
@@ -253,7 +260,7 @@ impl Controller {
             if v >= p.base * (1.0 + self.needed()) {
                 self.keep(v, now, room);
                 // a step that pays doubles the next one
-                return self.climb(room);
+                return if frozen { None } else { self.climb(room) };
             }
             if p.ticks >= 2 {
                 return self.back(p, now, "plateau");
@@ -313,7 +320,7 @@ impl Controller {
         let (up, down) = (t < room, t > self.start);
         if up && (self.up || !down) {
             self.try_count((t + step).min(room), "probe_up")
-        } else if down {
+        } else if down && !self.ending {
             self.try_count((t - step).max(self.start), "probe_down")
         } else {
             self.next = now + self.wait;
@@ -334,13 +341,23 @@ mod tests {
         speed: impl Fn(f64, usize) -> f64,
         fail: impl Fn(f64, usize) -> (u32, u32),
     ) -> (Vec<usize>, Vec<&'static str>) {
-        let mut c = Controller::new(&tuning(), 16, 64);
+        simulate_on(Controller::new(&tuning(), 16, 64), secs, speed, fail, |_, _| false)
+    }
+
+    /// simulate() on the controller c, frozen in the steps where frozen(t, n) holds.
+    fn simulate_on(
+        mut c: Controller,
+        secs: f64,
+        speed: impl Fn(f64, usize) -> f64,
+        fail: impl Fn(f64, usize) -> (u32, u32),
+        frozen: impl Fn(f64, usize) -> bool,
+    ) -> (Vec<usize>, Vec<&'static str>) {
         let (mut bytes, mut counts, mut reasons) = (0.0, Vec::new(), Vec::new());
         for step in 0..(secs * 10.0) as usize {
             let t = step as f64 / 10.0;
             bytes += speed(t, c.target) / 10.0;
             let (errors, limited) = fail(t, c.target);
-            if let Some(m) = c.update(t, bytes as u64, errors, limited, 64, false) {
+            if let Some(m) = c.update(t, bytes as u64, errors, limited, 64, frozen(t, c.target)) {
                 reasons.push(m.reason);
             }
             counts.push(c.target);
@@ -587,12 +604,46 @@ mod tests {
         assert_eq!(moves[at + 1..at + 3], [(12, "budget"), (24, "climb")], "{moves:?}");
     }
 
+    /// The batch freezes with the first climb on trial, as a short one does, and runs on when the freeze ends.
     #[test]
-    fn a_frozen_batch_keeps_its_count() {
-        let mut c = Controller::new(&tuning(), 16, 64);
-        for step in 0..100 {
-            assert_eq!(c.update(f64::from(step) / 10.0, step as u64 * 1_000_000, 0, 0, 64, true), None);
+    fn a_step_on_trial_gets_its_verdict_in_a_freeze_and_starts_no_other() {
+        let run = |speed: &dyn Fn(usize) -> f64| {
+            let c = Controller::new(&tuning(), 16, 64);
+            simulate_on(c, 6.0, |_, n| speed(n), none, |t, _| (1.1..4.0).contains(&t))
+        };
+        let (counts, reasons) = run(&|_| 100e6);
+        assert_eq!((counts[10], counts[20], counts[59]), (32, 16, 16), "a full link: {reasons:?}");
+        let (counts, reasons) = run(&|n| if n > 16 { 40e6 } else { 100e6 });
+        assert_eq!((counts[10], counts[15], counts[39]), (32, 16, 16), "a link that collapses: {reasons:?}");
+        let (counts, reasons) = run(&|n| per_request(0.0, n));
+        assert!(counts[10..40].iter().all(|&n| n == 32), "a step that pays: {reasons:?}");
+        assert_eq!((counts[59], reasons), (64, vec!["climb"; 2]), "the climb goes on after the freeze");
+    }
+
+    /// The batch freezes with the first step down on trial, which costs speed.
+    #[test]
+    fn a_step_down_starts_only_with_work_enough_and_goes_back_also_in_a_freeze() {
+        let run = |ending: bool| {
+            let mut c = Controller::new(&tuning(), 16, 64);
+            c.ending = ending;
+            let (counts, reasons) = simulate_on(c, 14.0, per_request, none, |_, n| n == 48);
+            (counts[139], reasons)
+        };
+        assert_eq!(run(false), (64, vec!["climb", "climb", "probe_down", "slower"]));
+        assert_eq!(run(true), (64, vec!["climb", "climb"]));
+    }
+
+    #[test]
+    fn a_batch_that_is_frozen_or_ends_soon_at_its_speed_keeps_its_count() {
+        for (frozen, enough) in [(true, f64::INFINITY), (false, 80e6)] {
+            let mut c = Controller::new(&tuning(), 16, 64);
+            c.enough = enough;
+            for step in 0..100 {
+                assert_eq!(c.update(f64::from(step) / 10.0, step as u64 * 8_000_000, 0, 0, 64, frozen), None);
+            }
+            c.enough = 81e6;
+            let m = c.update(10.0, 800_000_000, 0, 0, 64, false).unwrap();
+            assert_eq!((m.new, m.reason), (32, "climb"));
         }
-        assert_eq!(c.target, 16);
     }
 }
