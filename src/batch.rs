@@ -8,7 +8,7 @@
 
 use crate::controller::Controller;
 use crate::fetch::{download, rename, Finish, Watch};
-use crate::job::{dev_path, emit, file_event, file_len, lock, report, Fail, Flag, Segment, Stop, Tuning};
+use crate::job::{dev_path, file_event, file_len, lock, report, Fail, Flag, Segment, Stop, Tuning};
 use crate::merge::clear_path;
 use crate::part_file::Parts;
 use crate::parts::{median, split_ranges};
@@ -291,7 +291,7 @@ impl Shared {
         let client = self.client(i, &slot);
         let failure = match race {
             Some(part) => tail.parts.take(part, true, 0, client, &self.ctx, seg).await.err(),
-            None => tail.parts.run(client, &self.ctx, seg, false).await.err(),
+            None => tail.parts.run(0, client, &self.ctx, seg, false).await.err(),
         };
         drop(slot);
         let last = tail.left.fetch_sub(1, Ordering::SeqCst) == 1;
@@ -420,10 +420,8 @@ impl Coordinator {
         self.s.target.store(self.clients(), Ordering::Relaxed);
     }
 
-    /// The most connections the batch may hold now: its workers and its share of the run budget, up to the ceiling.
     fn conns(&self) -> usize {
-        let ctx = &self.s.ctx;
-        ctx.ceiling.min(self.workers.saturating_add(ctx.extra.load(Ordering::Relaxed)))
+        self.s.ctx.conns(self.workers)
     }
 
     /// The clients of a group that take requests. Over HTTP/1 each request has a client of its own: wreq races the pool
@@ -600,8 +598,9 @@ impl Coordinator {
     /// fan_bytes in flight, at most fan_max_h2 on an HTTP/2 connection and, over HTTP/1, fan_max_h1 per worker and the
     /// connections of the batch in all. It doubles once per round of requests at the current fan-out and drops at
     /// once. A server that refuses the load ends it for the batch: a 429, a burst of failures with no progress in one
-    /// round, or a segment that failed twice in a row (repeated), whose attempts would run out against the fan-out. A
-    /// lone failure changes nothing, nor do failures while there is no fan-out.
+    /// round, or a segment that failed twice in a row (repeated), whose attempts would run out against the fan-out. So
+    /// does a response that waited long for its hooks (repeated too), since they run one at a time. A lone failure
+    /// changes nothing, nor do failures while there is no fan-out.
     fn adjust_fan(&mut self, errors: u32, limited: u32, repeated: bool) {
         let t = &self.s.ctx.tuning;
         if self.wrote >= self.fan_seen.0 + self.limit() {
@@ -872,9 +871,7 @@ impl Coordinator {
             if let Some(c) = &mut self.controller {
                 (c.enough, c.ending) = (enough, ending);
                 if let Some(m) = c.update(now, bytes, errors, limited, conns, frozen) {
-                    emit(serde_json::json!({
-                        "ev": "workers", "old": m.old, "new": m.new, "speed_bps": m.speed.round(), "reason": m.reason,
-                    }));
+                    m.report();
                 }
                 let target = c.target;
                 self.set_target(target);

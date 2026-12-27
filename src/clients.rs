@@ -32,7 +32,7 @@ pub struct Job {
     /// The worker count is the default, not one the user gave, so a batch of small segments may run more requests.
     #[serde(default, skip_serializing)]
     default_workers: bool,
-    /// The most connections of the batch, which the adaptive count and the fan-out may reach; workers when not given.
+    /// The most connections of the job, which the adaptive count and the fan-out may reach; workers when not given.
     #[serde(default, skip_serializing)]
     pub ceiling: Option<usize>,
     /// The share of the run budget the batch may hold above workers, until an extra line changes it; all of the
@@ -127,9 +127,10 @@ impl Job {
         self.segments.windows(2).any(|pair| !same(&pair[0], &pair[1]))
     }
 
-    /// The batch follows the adaptive count: a speed limit already decides its speed.
+    /// Whether the batch, or the parts of a single file, follow the adaptive count: a speed limit already decides their
+    /// speed.
     pub fn adapts(&self) -> bool {
-        self.adaptive && self.segmented && self.grant == 0
+        self.adaptive && (self.segmented || self.ranged) && self.grant == 0
     }
 
     /// A one-line error for the first time value outside 0 to MAX_SECS.
@@ -361,6 +362,14 @@ mod tests {
 
     #[test]
     fn only_a_default_worker_count_fans_out_and_a_speed_limit_stops_only_the_adaptive_count() {
+        for (single, adapts) in [
+            (r#","adaptive":true,"ranged":true"#, true),
+            (r#","adaptive":true,"ranged":true,"grant":1"#, false),
+            (r#","adaptive":true"#, false),
+            (r#","ranged":true"#, false),
+        ] {
+            assert_eq!(job(single).adapts(), adapts, "{single}");
+        }
         let batch = |extra: &str| job(&format!(r#","segmented":true,"adaptive":true{extra}"#));
         for (extra, adapts) in [("", true), (r#","hooks":true"#, true), (r#","grant":1"#, false)] {
             let (given, default) = (batch(extra), batch(&format!(r#","default_workers":true{extra}"#)));

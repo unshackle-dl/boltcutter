@@ -78,6 +78,7 @@ async fn ranged(
     clients: Vec<Client>,
     seg: Arc<Segment>,
     size: u64,
+    workers: usize,
 ) -> Result<bool, (Fail, Option<Box<Partial>>)> {
     let t = &ctx.tuning;
     let save = &seg.path;
@@ -86,39 +87,47 @@ async fn ranged(
     }
     let control = dev_path(save);
     fs::write(&control, b"").map_err(|e| (Fail::file(e, &control), None))?;
-    let target =
-        t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(clients.len() as u64)));
+    let target = t.range_parallel_part_size.min(t.range_parallel_min_part_size.max(size.div_ceil(workers as u64)));
     let mut ranges = split_ranges(size, None, target);
-    if ranges.len() > clients.len() {
+    if ranges.len() > workers {
         // a last round with fewer parts would leave connections idle
-        let count = ranges.len().next_multiple_of(clients.len());
+        let count = ranges.len().next_multiple_of(workers);
         ranges = split_ranges(size, Some(count as u64), 1);
     }
-    let runners = clients.len().min(ranges.len());
+    let (runners, count) = (clients.len().min(ranges.len()), ranges.len());
     let parts = Parts::create(save.clone(), size, ranges, runners, t).map_err(|fail| (fail, None))?;
     let parts = Arc::new(parts);
-    emit(serde_json::json!({"ev": "total", "n": size}));
+    parts.gate.send_replace(workers);
+    emit(serde_json::json!({"ev": "total", "n": size, "parts": count}));
     let tasks: Vec<_> = clients
         .into_iter()
         .take(runners)
-        .map(|client| {
+        .enumerate()
+        .map(|(k, client)| {
             let (ctx, seg, parts) = (ctx.clone(), seg.clone(), parts.clone());
-            tokio::spawn(async move { parts.run(&client, &ctx, &seg, true).await })
+            tokio::spawn(async move { parts.run(k, &client, &ctx, &seg, true).await })
         })
         .collect();
-    let mut first = None;
-    for task in tasks {
-        match task.await {
-            // only the first failure in time counts
-            Ok(Err(PartFail { fail, first: true })) => {
-                first.get_or_insert(fail);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                first.get_or_insert(Fail::io(e.to_string()));
+    let ends = async {
+        let mut first = None;
+        for task in tasks {
+            match task.await {
+                // only the first failure in time counts
+                Ok(Err(PartFail { fail, first: true })) => {
+                    first.get_or_insert(fail);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    first.get_or_insert(Fail::io(e.to_string()));
+                }
             }
         }
-    }
+        first
+    };
+    let first = tokio::select! {
+        first = ends => first,
+        () = parts.steer(&ctx, workers, runners), if runners > workers => None,
+    };
     let Some(fail) = first else { return Ok(!ctx.cancel.is_set()) };
     let partial = Partial { bytes: parts.whole(), total: size, etag: parts.etag.get().cloned().flatten() };
     Err((fail, Some(Box::new(partial))))
@@ -135,7 +144,7 @@ const PROTOCOL: u32 = 9;
 
 /// One URL: ranged parts when the job allows them, else one sequential download. A failed ranged download goes on as a
 /// sequential one, from the first gap.
-async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bool) -> bool {
+async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bool, workers: usize) -> bool {
     let seg = Arc::new(seg);
     let (mut left, mut first) = (None, None);
     if ranged_ok {
@@ -151,7 +160,7 @@ async fn single(ctx: Arc<Ctx>, clients: Vec<Client>, seg: Segment, ranged_ok: bo
             }
         };
         if let Some(size) = size {
-            match ranged(ctx.clone(), clients.clone(), seg.clone(), size).await {
+            match ranged(ctx.clone(), clients.clone(), seg.clone(), size, workers).await {
                 // a cancel leaves the hole-filled file beside its control file, which the next run starts over
                 Ok(done) => {
                     if done {
@@ -318,7 +327,7 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
             None => ok,
         }
     } else if let Some(seg) = job.segments.into_iter().next() {
-        single(ctx, groups.swap_remove(client_of[0]), seg, job.ranged).await
+        single(ctx, groups.swap_remove(client_of[0]), seg, job.ranged, workers).await
     } else {
         true
     };
@@ -489,7 +498,7 @@ mod tests {
         let dir = scratch("fallback");
         let path = dir.join("file");
         let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
-        assert!(single(Arc::new(ctx), vec![fetch::tests::client()], seg, true).await);
+        assert!(single(Arc::new(ctx), vec![fetch::tests::client()], seg, true, 1).await);
         assert_eq!(*asked.lock().unwrap(), ["0-0", "0-9", "10-19", "20-29", "20-"]);
         assert_eq!(fs::read(&path).unwrap(), body);
         assert!(!dev_path(&path).exists());
@@ -526,7 +535,7 @@ mod tests {
         let path = dir.join("file");
         let url = format!("http://127.0.0.1:{port}/file");
         let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
-        let ok = single(Arc::new(ctx), vec![fetch::tests::client(); clients], seg, ranged).await;
+        let ok = single(Arc::new(ctx), vec![fetch::tests::client(); clients], seg, ranged, clients).await;
         let starts = starts.lock().unwrap().clone();
         (ok, fs::read(&path).ok(), starts)
     }
@@ -609,7 +618,7 @@ mod tests {
             let seg = Segment { index: 0, url, path: path.clone(), headers, proxy: None };
             let mut ctx = in_tens();
             (ctx.tuning.max_attempts, ctx.tuning.range_parallel_min_size) = (1, 41);
-            assert!(single(Arc::new(ctx), vec![fetch::tests::client()], seg, true).await);
+            assert!(single(Arc::new(ctx), vec![fetch::tests::client()], seg, true, 1).await);
             assert!(fs::read(&path).unwrap() == body(40)[want], "{range:?}: wrong bytes");
             assert_eq!(*starts.lock().unwrap(), asked, "{range:?}");
         }
@@ -795,7 +804,7 @@ mod tests {
             let path = dir.join("file");
             let url = format!("http://127.0.0.1:{port}/file");
             let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
-            let done = tokio::spawn(single(ctx.clone(), vec![fetch::tests::client()], seg, true));
+            let done = tokio::spawn(single(ctx.clone(), vec![fetch::tests::client()], seg, true, 1));
             for verdict in &verdicts {
                 fetch::tests::answer(&ctx, verdict).await;
             }
@@ -836,7 +845,7 @@ mod tests {
             proxy: None,
         };
         let clients = vec![fetch::tests::client(); 4];
-        let done = tokio::time::timeout(Duration::from_secs(8), single(ctx.clone(), clients, seg, true)).await;
+        let done = tokio::time::timeout(Duration::from_secs(8), single(ctx.clone(), clients, seg, true, 4)).await;
         assert!(done.is_ok_and(|ok| ok), "the crawling part held the file: {:?}", starts.lock().unwrap());
         assert!(fs::read(&path).unwrap() == *data, "wrong bytes");
         assert_eq!(ctx.bytes.load(Ordering::Relaxed), size as u64);
@@ -850,6 +859,42 @@ mod tests {
         let mut asked = starts.split_off(1);
         asked.sort_unstable();
         assert_eq!(asked, [0, 7, 14, 21, 28, 35].map(Some));
+    }
+
+    /// The parts of a file start on the workers and climb past them while more connections are faster, but only up to
+    /// the share of the run budget. The bytes asked for and not yet received give the parts that run at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_parts_of_a_file_climb_above_the_workers_up_to_the_share_of_the_budget() {
+        for (extra, climbs) in [(6, true), (0, false)] {
+            let (size, part) = (16usize << 20, 512u64 << 10);
+            let data = body(size);
+            let mut ctx = Ctx { segmented: false, ..fetch::tests::ctx() };
+            (ctx.tuning.range_parallel_min_size, ctx.tuning.range_parallel_min_part_size) = (1, part);
+            (ctx.tuning.range_parallel_part_size, ctx.tuning.adaptive_tick) = (part, 0.2);
+            // no race on a slow machine, whose request would count as one more part
+            ctx.tuning.hedge_stall_wait = 60.0;
+            ctx.extra = Arc::new(AtomicUsize::new(extra));
+            let ctx = Arc::new(ctx);
+            let (most, asked) = (Arc::new(AtomicU64::new(0)), AtomicU64::new(0));
+            let (peak, seen) = (most.clone(), ctx.clone());
+            let (port, starts) = origin(data.clone(), move |start, nth| {
+                if (start, nth) != (Some(0), 0) {
+                    let asked = asked.fetch_add(part, Ordering::SeqCst) + part;
+                    peak.fetch_max((asked - seen.bytes.load(Ordering::SeqCst)).div_ceil(part), Ordering::SeqCst);
+                }
+                Serve::Slow
+            });
+            let dir = scratch(&format!("climb-one-{extra}"));
+            let path = dir.join("file");
+            let url = format!("http://127.0.0.1:{port}/file");
+            let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
+            let clients = vec![fetch::tests::client(); 8];
+            let done = tokio::time::timeout(Duration::from_secs(20), single(ctx.clone(), clients, seg, true, 2)).await;
+            assert!(done.is_ok_and(|ok| ok), "{:?}", starts.lock().unwrap());
+            assert!(fs::read(&path).unwrap() == *data, "wrong bytes");
+            let most = most.load(Ordering::SeqCst);
+            assert_eq!(most > 2, climbs, "{most} parts at once with a share of {extra}");
+        }
     }
 
     /// The first request of a single URL, which asks for its size, gets no answer at all: a second one goes out after
@@ -877,7 +922,7 @@ mod tests {
             let url = format!("http://127.0.0.1:{port}/file");
             let seg = Segment { index: 0, url, path: path.clone(), headers: Vec::new(), proxy: None };
             let (clients, began) = (vec![fetch::tests::client(); 4], Instant::now());
-            let done = tokio::time::timeout(Duration::from_secs(8), single(Arc::new(ctx), clients, seg, true)).await;
+            let done = tokio::time::timeout(Duration::from_secs(8), single(Arc::new(ctx), clients, seg, true, 4)).await;
             assert!(done.is_ok_and(|ok| ok), "{:?}", starts.lock().unwrap());
             assert!(fs::read(&path).unwrap() == *data, "wrong bytes");
             let asked = starts.lock().unwrap().clone();

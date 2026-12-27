@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+use tokio::sync::watch;
 
 /// The pre-sized file that the parts write into, through a handle per runner. On Linux many writers of one file queue
 /// on its inode lock in the kernel, so there they copy into a shared memory map of the file, or write through one gate.
@@ -234,6 +235,8 @@ pub struct Parts {
     /// The count of the parts that create() made; each later one is a share of a part that was split.
     pub planned: usize,
     pub queue: Mutex<Queue>,
+    /// The count of the runners that take waiting parts: runner k pauses while k is not below it. All until one is sent.
+    pub gate: watch::Sender<usize>,
     /// The bytes per second of each complete part.
     pub speeds: Mutex<Vec<f64>>,
     /// The ETag of the first answer, which the answer to a racer must match.
@@ -261,6 +264,7 @@ impl Parts {
             size,
             out,
             queue: Mutex::new(Queue { waiting: (0..parts.len()).collect(), held: 0 }),
+            gate: watch::Sender::new(usize::MAX),
             speeds: Mutex::default(),
             etag: OnceLock::new(),
             refused: AtomicBool::new(false),
@@ -293,10 +297,13 @@ impl<'a> Piece<'a> {
     }
 
     /// Whether the runner gives the part back after this failure: the server refused the request, and another runner
-    /// that holds a part comes back for this one. A server that caps the requests at a time refuses each one above.
+    /// that holds a part comes back for this one. A server that caps the requests at a time refuses each one above. One
+    /// that caps the connections closes them, so any failure counts while more parts are held than the gate allows.
     pub fn give_back(&self, fail: &Fail) -> bool {
         let mut queue = lock(&self.parts.queue);
-        let back = !self.race && matches!(fail.status, Some(403 | 429 | 503)) && queue.held > 1;
+        let refused = matches!(fail.status, Some(403 | 429 | 503));
+        let over = queue.held > *self.parts.gate.borrow() && !fail.fatal();
+        let back = !self.race && (refused || over) && queue.held > 1;
         if back {
             queue.held -= 1;
             queue.waiting.push_front(self.i);

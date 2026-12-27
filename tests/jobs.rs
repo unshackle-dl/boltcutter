@@ -18,19 +18,20 @@ fn body(path: &str) -> Option<&'static str> {
         "/0" => Some("first"),
         "/1" => Some("second one"),
         "/whole" | "/capped" => Some("a whole file"),
-        "/small" => std::str::from_utf8(&SMALL).ok(),
+        "/small" | "/parts" => std::str::from_utf8(&SMALL).ok(),
         _ => None,
     }
 }
 
 fn serve(mut stream: TcpStream, connection: usize, seen: &Seen) {
-    let (mut path, mut from) = (String::new(), 0);
+    let (mut path, mut from, mut to) = (String::new(), 0, String::new());
     for line in BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok) {
         if let Some(rest) = line.strip_prefix("GET ") {
             (path, from) = (rest.split(' ').next().unwrap().to_owned(), 0);
         }
         if let Some(range) = line.to_lowercase().strip_prefix("range: bytes=") {
-            from = range.split('-').next().unwrap().parse().unwrap();
+            let (start, end) = range.split_once('-').unwrap();
+            (from, to) = (start.parse().unwrap(), end.to_owned());
         }
         if !line.is_empty() {
             continue;
@@ -45,6 +46,10 @@ fn serve(mut stream: TcpStream, connection: usize, seen: &Seen) {
             let range = format!("bytes {from}-{}/{}", end - 1, body.len());
             let head = format!("206 X\r\nContent-Range: {range}\r\nTransfer-Encoding: chunked");
             format!("HTTP/1.1 {head}\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n", end - from, &body[from..end])
+        } else if path == "/parts" {
+            let range = format!("bytes {from}-{to}/{}", body.len());
+            let body = &body[from..=to.parse().unwrap()];
+            format!("HTTP/1.1 206 X\r\nContent-Range: {range}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
         } else {
             format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
         };
@@ -55,7 +60,7 @@ fn serve(mut stream: TcpStream, connection: usize, seen: &Seen) {
 }
 
 /// A loopback HTTP/1.1 origin that keeps its connections open. It takes no range but for /capped, 5 bytes at a time, and
-/// /moved is a redirect with no Location.
+/// for /parts, and /moved is a redirect with no Location.
 fn origin() -> (u16, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -201,6 +206,27 @@ fn a_request_never_goes_past_a_proxy_of_an_odd_scheme() {
         assert_eq!(seen.lock().unwrap().len(), 0, "{proxy} was not used");
         assert!(failure["message"].as_str().unwrap().contains("proxy"), "{proxy}: {failure}");
     }
+}
+
+/// The total of a file in ranged parts names their number, by which unshackle gives the file a share of the run budget.
+#[test]
+fn the_total_of_a_file_in_parts_names_their_number() {
+    let (port, _) = origin();
+    let path = std::env::temp_dir().join(format!("boltcutter-parts-{}", std::process::id()));
+    let (mut child, mut stdin, mut events) = start(Command::new(BINARY));
+    let mut tuning = tuning();
+    for name in ["range_parallel_min_size", "range_parallel_min_part_size", "range_parallel_part_size"] {
+        tuning[name] = json!(4096);
+    }
+    let segment = json!({"index": 0, "url": format!("http://127.0.0.1:{port}/parts"), "path": path});
+    let job = json!({"workers": 2, "ranged": true, "tuning": tuning, "segments": [segment]});
+    writeln!(stdin, "{}", json!({"id": 1, "job": job})).unwrap();
+    assert_eq!(events.next().unwrap(), json!({"ev": "total", "n": 16384, "parts": 4}));
+    assert_eq!(events.find(|event| event["ev"] == "done").unwrap()["ok"], true);
+    drop(stdin);
+    child.wait().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), body("/parts").unwrap());
+    let _ = std::fs::remove_file(&path);
 }
 
 /// The page of a redirect that names no target is no segment: the batch fails and the page stays out of the merge.

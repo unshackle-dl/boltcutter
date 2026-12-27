@@ -1,12 +1,13 @@
 //! The ranged parts of one file. A single URL and the tail boost of a batch both download theirs with one runner.
 
+use crate::controller::Controller;
 use crate::fetch::{download, retry_delay};
 use crate::job::{lock, retry_event, Fail, Segment, Stop};
 use crate::part_file::{Part, Parts, Piece, Racer, Run};
 use crate::request::{Client, Ctx};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How often a runner with no part left looks for a part to split or to race, in seconds.
 const RACE_CHECK: f64 = 0.1;
@@ -54,16 +55,25 @@ impl Parts {
     /// Downloads the next waiting part until none is left, then, with wait, splits or races slow parts while one is
     /// open; a stop ends it, and a failed part aborts the other runners. A batch races its parts on workers of its own.
     /// With wait, a runner that the server refuses gives its part back and pauses, and ends after max_attempts tries in
-    /// a row.
-    pub async fn run(&self, client: &Client, ctx: &Ctx, seg: &Segment, wait: bool) -> Result<(), PartFail> {
-        let (mut tried, mut holds) = (0, false);
+    /// a row. Runner k also pauses while parts wait and the gate is not above k.
+    pub async fn run(&self, k: usize, client: &Client, ctx: &Ctx, seg: &Segment, wait: bool) -> Result<(), PartFail> {
+        let (mut tried, mut holds, mut began, mut gate) = (0, false, false, self.gate.subscribe());
+        let stop = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.complete) };
         while !ctx.cancel.is_set() && !self.abort.is_set() {
+            if k >= *gate.borrow() && self.rests(began, holds) {
+                holds = false;
+                tokio::select! {
+                    () = stop.wait() => break,
+                    _ = gate.wait_for(|&gate| k < gate) => continue,
+                }
+            }
             let next = match self.next(wait, holds) {
                 Some(i) => Some((i, false)),
                 None if wait => self.idle(ctx).await,
                 None => None,
             };
             let Some((i, race)) = next else { break };
+            began = true;
             let refused = self.take(i, race, tried, client, ctx, seg).await?;
             holds = wait && !race && refused.is_none();
             let Some(fail) = refused else {
@@ -71,6 +81,8 @@ impl Parts {
                 continue;
             };
             tried = fail.given_back;
+            ctx.errors.fetch_add(1, Ordering::Relaxed);
+            ctx.limited.fetch_add(u32::from(fail.status == Some(429)), Ordering::Relaxed);
             let limit = ctx.tuning.max_attempts;
             if tried >= limit {
                 break;
@@ -78,12 +90,43 @@ impl Parts {
             // no sequential download follows a part given back, so only the first try obeys a short Retry-After
             let delay = retry_delay(&ctx.tuning, &fail, tried, tried == 1);
             retry_event(seg.index, &self.path, false, &fail, delay, [tried, limit, tried, 0]);
-            let stop = Stop { cancel: &ctx.cancel, abort: Some(&self.abort), claimed: Some(&self.complete) };
             if stop.nap(delay).await {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Moves the gate of the runners from start up to most by the adaptive count, until the runners end. No step starts
+    /// while no part waits: one that only splits the open parts opens connections that bring their first bytes late.
+    pub async fn steer(&self, ctx: &Ctx, start: usize, most: usize) {
+        let mut controller = Controller::new(&ctx.tuning, start, most);
+        // the runners above a lower count end their parts after its trial, so fewer would always seem as fast
+        controller.ending = true;
+        // a runner that the server refuses gives its part back and pauses, which finds a limit below start by itself
+        controller.min = start;
+        let began = Instant::now();
+        loop {
+            let (errors, limited) = (ctx.errors.swap(0, Ordering::Relaxed), ctx.limited.swap(0, Ordering::Relaxed));
+            let (now, bytes) = (began.elapsed().as_secs_f64(), ctx.bytes.load(Ordering::Relaxed));
+            let frozen = lock(&self.queue).waiting.is_empty();
+            if let Some(m) = controller.update(now, bytes, errors, limited, ctx.conns(start), frozen) {
+                m.report();
+                self.gate.send_replace(m.new);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Whether a runner above the gate pauses, which ends the part it holds. The runners below the gate may all have
+    /// ended, so the last one that holds a part takes the waiting ones too, and once none waits, one that began goes on
+    /// to split or race the open parts.
+    fn rests(&self, began: bool, holds: bool) -> bool {
+        let mut queue = lock(&self.queue);
+        let waits = !queue.waiting.is_empty();
+        let rests = if waits { !holds || queue.held > 1 } else { !began };
+        queue.held -= usize::from(holds && rests);
+        rests
     }
 
     /// Takes the next waiting part, which counts as held with hold. With ended, the runner ended the part it held.
@@ -549,10 +592,10 @@ pub(crate) mod tests {
         let parts = Parts::create(path.clone(), size, split_ranges(size, None, part), runners, &ctx.tuning);
         let parts = Arc::new(parts.map_err(|f| f.message).unwrap());
         let tasks: Vec<_> = (0..runners)
-            .map(|_| {
+            .map(|k| {
                 let (ctx, seg, parts, client) =
                     (ctx.clone(), seg.clone(), parts.clone(), crate::fetch::tests::client());
-                tokio::spawn(async move { parts.run(&client, &ctx, &seg, true).await.map_err(|f| f.first) })
+                tokio::spawn(async move { parts.run(k, &client, &ctx, &seg, true).await.map_err(|f| f.first) })
             })
             .collect();
         let (mut ok, mut firsts) = (true, 0);
@@ -688,6 +731,118 @@ pub(crate) mod tests {
             assert!(starts.iter().flatten().any(|s| split.contains(s)), "no split: {starts:?}");
             assert_eq!(ctx.bytes.load(Ordering::Relaxed), data.len() as u64, "{starts:?}");
         }
+    }
+
+    /// Above the gate, a runner goes on only when it is the last one that holds a part, or to help with the open parts.
+    #[test]
+    fn a_runner_above_the_gate_goes_on_when_no_other_may_be_left() {
+        let ctx = crate::fetch::tests::ctx();
+        let dir = crate::job::tests::scratch("rests");
+        let parts = Parts::create(dir.join("file"), 40, split_ranges(40, None, 10), 2, &ctx.tuning);
+        let parts = parts.map_err(|f| f.message).unwrap();
+        for (waiting, held, began, holds, rests) in [
+            (1, 2, true, true, true),
+            (1, 1, true, true, false),
+            (1, 1, true, false, true),
+            (1, 1, false, false, true),
+            (0, 1, false, false, true),
+            (0, 1, true, true, false),
+            (0, 1, true, false, false),
+        ] {
+            *lock(&parts.queue) = crate::part_file::Queue { waiting: (0..waiting).collect(), held };
+            let state = format!("{waiting} waiting, {held} held, began {began}, holds {holds}");
+            assert_eq!(parts.rests(began, holds), rests, "{state}");
+            assert_eq!(lock(&parts.queue).held, held - usize::from(rests && holds), "{state}");
+        }
+    }
+
+    /// A 429 lowers the gate to the start at most: below it, each refused runner pauses by itself.
+    #[tokio::test]
+    async fn a_429_undoes_a_climb_and_never_moves_the_gate_below_the_start() {
+        let mut ctx = crate::fetch::tests::ctx();
+        ctx.tuning.adaptive_tick = 0.0;
+        let dir = crate::job::tests::scratch("limited");
+        let parts = Parts::create(dir.join("file"), 400, split_ranges(400, None, 10), 32, &ctx.tuning);
+        let parts = parts.map_err(|f| f.message).unwrap();
+        parts.gate.send_replace(16);
+        let (mut fed, mut climbed, mut seen) = (Instant::now(), false, 0);
+        // the select polls this just before each look of steer, so a slow machine does not change the speed it measures
+        let load = std::future::poll_fn(|_| {
+            let gate = *parts.gate.borrow();
+            assert!(gate >= 16, "the gate went to {gate}");
+            let secs = std::mem::replace(&mut fed, Instant::now()).elapsed().as_secs_f64();
+            ctx.bytes.fetch_add((gate as f64 * secs * 1e7) as u64, Ordering::Relaxed);
+            climbed |= gate > 16;
+            // one 429 for each look from the climb on; steer leaves out those of the two looks after a lower count
+            if climbed && ctx.limited.swap(1, Ordering::Relaxed) == 0 {
+                seen += 1;
+            }
+            if seen > 6 && gate == 16 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        let steered = async {
+            tokio::select! {
+                biased;
+                () = load => {}
+                () = parts.steer(&ctx, 16, 32) => {}
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(30), steered).await;
+        assert!(done.is_ok(), "the gate is at {} after 30 s", *parts.gate.borrow());
+    }
+
+    /// While more parts are held than the gate allows, a runner whose connection fails gives its part back too: the
+    /// server may close each connection above some count, and its tries would run out there.
+    #[tokio::test]
+    async fn a_failed_connection_above_a_lower_gate_gives_its_part_back() {
+        for (gate, back) in [(1, true), (2, false)] {
+            let (port, _) = origin(body(40), |_, _| Serve::Close);
+            let mut ctx = crate::fetch::tests::ctx();
+            (ctx.tuning.max_attempts, ctx.tuning.outage_attempts, ctx.tuning.retry_wait) = (1, 1, 0.0);
+            let dir = crate::job::tests::scratch(&format!("closed-{gate}"));
+            let url = format!("http://127.0.0.1:{port}/file");
+            let seg = Segment { index: 0, url, path: dir.join("file"), headers: Vec::new(), proxy: None };
+            let parts = Parts::create(seg.path.clone(), 40, split_ranges(40, None, 40), 2, &ctx.tuning);
+            let parts = parts.map_err(|f| f.message).unwrap();
+            parts.gate.send_replace(gate);
+            lock(&parts.queue).held = 1;
+            let ran = parts.run(0, &crate::fetch::tests::client(), &ctx, &seg, true).await;
+            assert_eq!((ran.is_ok(), lock(&parts.queue).waiting.len()), (back, usize::from(back)), "gate {gate}");
+        }
+    }
+
+    /// Runner k takes no part while the gate is not above it, and the last runner that holds a part goes on above the
+    /// gate while a part waits, since no other runner comes back for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_runner_above_the_gate_waits_and_the_last_one_with_a_part_goes_on() {
+        let part = 64u64 << 10;
+        let data = body(4 * part as usize);
+        let (port, starts) = origin(data.clone(), |_, _| Serve::Fast);
+        let ctx = crate::fetch::tests::ctx();
+        let dir = crate::job::tests::scratch("gate");
+        let url = format!("http://127.0.0.1:{port}/file");
+        let seg = Segment { index: 0, url, path: dir.join("file"), headers: Vec::new(), proxy: None };
+        let size = data.len() as u64;
+        let parts = Parts::create(seg.path.clone(), size, split_ranges(size, None, part), 2, &ctx.tuning);
+        let parts = parts.map_err(|f| f.message).unwrap();
+        parts.gate.send_replace(0);
+        let client = crate::fetch::tests::client();
+        let open = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(starts.lock().unwrap().is_empty(), "a runner above the gate took a part");
+            parts.gate.send_replace(1);
+            while lock(&parts.queue).held == 0 {
+                tokio::task::yield_now().await;
+            }
+            parts.gate.send_replace(0);
+        };
+        let runs = async { tokio::join!(parts.run(0, &client, &ctx, &seg, true), open).0 };
+        let ran = tokio::time::timeout(Duration::from_secs(5), runs).await;
+        assert!(ran.expect("the parts wait for a runner").is_ok());
+        assert!(fs::read(&seg.path).unwrap() == *data);
     }
 
     /// A host that refuses each request for a share of a part, as after a URL expired, fails nothing: the request of the
@@ -1014,7 +1169,7 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
             stopper.cancel.set();
         });
-        let run = || parts.run(&client, &ctx, &seg, true);
+        let run = || parts.run(0, &client, &ctx, &seg, true);
         let (a, b, c, d) = tokio::join!(run(), run(), run(), run());
         assert!(a.is_ok() && b.is_ok() && c.is_ok() && d.is_ok());
         assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
@@ -1099,9 +1254,9 @@ pub(crate) mod tests {
         let parts =
             Parts::create(path.clone(), 30, split_ranges(30, None, 10), 3, &ctx.tuning).map_err(|f| f.message).unwrap();
         let (a, b, c) = tokio::join!(
-            parts.run(&client, &ctx, &seg, true),
-            parts.run(&client, &ctx, &seg, true),
-            parts.run(&client, &ctx, &seg, true)
+            parts.run(0, &client, &ctx, &seg, true),
+            parts.run(0, &client, &ctx, &seg, true),
+            parts.run(0, &client, &ctx, &seg, true)
         );
         let firsts: Vec<bool> = [a, b, c].into_iter().filter_map(Result::err).map(|f| f.first).collect();
         assert_eq!(firsts.iter().filter(|&&first| first).count(), 1, "{firsts:?}");

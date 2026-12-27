@@ -1,6 +1,6 @@
-//! The adaptive worker count of a segment batch.
+//! The adaptive worker count of a segment batch, or of the ranged parts of one file.
 
-use crate::job::Tuning;
+use crate::job::{emit, Tuning};
 
 /// A change of the adaptive worker count, with the speed of the tick that made it and the reason.
 #[derive(Debug, PartialEq)]
@@ -9,6 +9,14 @@ pub struct Move {
     pub new: usize,
     pub speed: f64,
     pub reason: &'static str,
+}
+
+impl Move {
+    pub fn report(&self) {
+        emit(serde_json::json!({
+            "ev": "workers", "old": self.old, "new": self.new, "speed_bps": self.speed.round(), "reason": self.reason,
+        }));
+    }
 }
 
 /// A count on trial: the count it came from, the speed there, the ticks it has run and the sum of their speeds.
@@ -32,7 +40,8 @@ struct Probe {
 pub struct Controller {
     start: usize,
     cap: usize,
-    min: usize,
+    /// The fewest connections, which only a 429 reaches.
+    pub min: usize,
     tick: f64,
     gain: f64,
     burst: u32,

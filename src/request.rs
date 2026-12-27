@@ -185,7 +185,7 @@ pub struct Ctx {
     /// A file failed twice in a row with no progress, or a response waited long for its hooks, since the fan-out last
     /// read this.
     pub repeated: AtomicBool,
-    /// The most connections a batch may hold, and its share of the run budget above its workers, which a line on stdin
+    /// The most connections the job may hold, and its share of the run budget above its workers, which a line on stdin
     /// changes while it runs.
     pub ceiling: usize,
     pub extra: Arc<AtomicUsize>,
@@ -208,6 +208,11 @@ impl Ctx {
     pub fn route(&self, url: &str) -> usize {
         let starts = |prefix: &str| url.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix));
         self.mounts.iter().find(|(prefix, _)| starts(prefix)).and_then(|m| m.1).map_or(0, |i| i + 1)
+    }
+
+    /// The most connections the job may hold now: its workers and its share of the run budget, up to the ceiling.
+    pub fn conns(&self, workers: usize) -> usize {
+        self.ceiling.min(workers.saturating_add(self.extra.load(Ordering::Relaxed)))
     }
 }
 
