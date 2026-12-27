@@ -119,8 +119,8 @@ impl Controller {
     }
 
     /// The count after the bytes received by now, with the failures and 429s since the last call; room is the most
-    /// connections the batch may hold now. A frozen batch (its tail, or a fan-out over HTTP/1) starts no step, and a
-    /// step on trial still gets its verdict, which may raise the count again.
+    /// connections the batch may hold now. A frozen batch (its tail, a fan-out over HTTP/1, or a queue at the hooks)
+    /// starts no step, and a step on trial still gets its verdict, which may raise the count again.
     pub fn update(
         &mut self,
         now: f64,

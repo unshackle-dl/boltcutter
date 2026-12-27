@@ -225,12 +225,19 @@ const HOOK_BODY: usize = 1 << 20;
 pub struct Heads {
     next: AtomicU64,
     waiting: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Answer>>>,
+    /// A response of the batch waited hedge_stall_wait for its hooks. Nothing clears it.
+    pub late: AtomicBool,
 }
 
 /// A verdict on a head, and the Retry-After seconds of the response that a raising hook carries.
 type Answer = (String, Option<f64>);
 
 impl Heads {
+    /// The responses that wait for their hooks.
+    pub fn queued(&self) -> usize {
+        lock(&self.waiting).len()
+    }
+
     /// Hands the verdict on head n, and the Retry-After seconds of the response that a raising hook carries, to it.
     pub fn answer(&self, n: u64, verdict: String, retry_after: Option<f64>) {
         if let Some(tx) = lock(&self.waiting).remove(&n) {
@@ -268,6 +275,7 @@ impl Heads {
         // the hooks run one at a time, so more requests only make this wait longer, until a hedge or a timeout
         if asked.elapsed().as_secs_f64() >= t.hedge_stall_wait {
             ctx.repeated.store(true, Ordering::Relaxed);
+            self.late.store(true, Ordering::Relaxed);
         }
         if verdict == "go" {
             return Ok(());
@@ -757,6 +765,11 @@ pub(crate) mod tests {
         Arc::new(Ctx { heads: Some(Heads::default()), ..ctx() })
     }
 
+    /// Puts head n in the queue at the hooks.
+    pub(crate) fn queue(ctx: &Ctx, n: u64) {
+        lock(&ctx.heads.as_ref().unwrap().waiting).insert(n, tokio::sync::oneshot::channel().0);
+    }
+
     /// The head event of ctx that waits for a verdict, within a deadline.
     pub(crate) async fn waiting(ctx: &Ctx) -> u64 {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -820,7 +833,8 @@ pub(crate) mod tests {
             let sent = tokio::spawn(async move { send(&client(), &task_ctx, 0, &url, &[]).await.is_ok() });
             answer(&ctx, verdict).await;
             assert_eq!(sent.await.unwrap(), verdict == "go");
-            assert_eq!(ctx.repeated.load(Ordering::Relaxed), ends, "{stall_wait} s, {verdict}");
+            let late = ctx.heads.as_ref().unwrap().late.load(Ordering::Relaxed);
+            assert_eq!((ctx.repeated.load(Ordering::Relaxed), late), (ends, ends), "{stall_wait} s, {verdict}");
         }
     }
 

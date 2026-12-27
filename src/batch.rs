@@ -420,8 +420,16 @@ impl Coordinator {
         self.s.target.store(self.clients(), Ordering::Relaxed);
     }
 
+    /// The connections the batch may hold now. Once a response waited long for its hooks it gets no share of the run
+    /// budget, so the workers above the start go too.
     fn conns(&self) -> usize {
-        self.s.ctx.conns(self.workers)
+        let ctx = &self.s.ctx;
+        let late = ctx.heads.as_ref().is_some_and(|heads| heads.late.load(Ordering::Relaxed));
+        if late {
+            self.workers.min(ctx.ceiling)
+        } else {
+            ctx.conns(self.workers)
+        }
     }
 
     /// The clients of a group that take requests. Over HTTP/1 each request has a client of its own: wreq races the pool
@@ -634,9 +642,10 @@ impl Coordinator {
 
     /// Whether the controller may start no step. Near the end too few segments wait for a request to judge a new count
     /// by. Over HTTP/1 a fan-out and more workers both add connections, so the fan-out decides alone, except to give
-    /// back the workers that failures took.
+    /// back the workers that failures took. Nor while half of the requests wait for the hooks, which run one at a time.
     fn frozen(&self) -> bool {
         self.unstarted() < self.limit()
+            || self.s.ctx.heads.as_ref().is_some_and(|heads| heads.queued() * 2 >= self.limit())
             || (self.s.ctx.h1.load(Ordering::Relaxed) && self.fan > 1 && self.target >= self.workers)
     }
 
@@ -1054,6 +1063,17 @@ mod tests {
         c.launch();
         assert_eq!(running(&c), 6);
         ctx.cancel.set();
+    }
+
+    #[test]
+    fn half_of_the_requests_waiting_for_their_hooks_freeze_the_worker_count() {
+        let ctx = crate::request::tests::hooked();
+        let clients = vec![vec![crate::fetch::tests::client(); 4]];
+        let c = coordinator(ctx.clone(), clients, vec![0; 99], segments(99, 1, &scratch("hook-queue")), 4, true, false);
+        for (n, frozen) in [(0, false), (1, true)] {
+            crate::request::tests::queue(&ctx, n);
+            assert_eq!(c.frozen(), frozen, "{} of 4", n + 1);
+        }
     }
 
     /// The window stages most segments of a short batch at once. A queued hedge is no segment that waits.
@@ -2346,7 +2366,7 @@ mod tests {
     fn the_connections_are_the_workers_and_their_share_up_to_the_ceiling() {
         let dir = scratch("conns");
         let mut ctx = crate::fetch::tests::ctx();
-        (ctx.ceiling, ctx.extra) = (10, Arc::new(AtomicUsize::new(3)));
+        (ctx.ceiling, ctx.extra, ctx.heads) = (10, Arc::new(AtomicUsize::new(3)), Some(Default::default()));
         let clients = vec![vec![crate::fetch::tests::client(); 4]];
         let mut c = coordinator(Arc::new(ctx), clients, vec![0; 8], segments(8, 1, &dir), 4, false, true);
         c.fan = 4;
@@ -2360,6 +2380,8 @@ mod tests {
         assert_eq!(c.clients(), 7, "HTTP/1: a client for each request");
         c.s.ctx.extra.store(100, Ordering::Relaxed);
         assert_eq!(c.limit(), 10, "the ceiling");
+        c.s.ctx.heads.as_ref().unwrap().late.store(true, Ordering::Relaxed);
+        assert_eq!(c.conns(), 4, "no share after a long wait for the hooks");
     }
 
     #[test]
