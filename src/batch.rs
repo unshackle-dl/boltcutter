@@ -1479,33 +1479,41 @@ mod tests {
         port
     }
 
-    /// The failures come once the fan-out has grown, and the requests at once count from segment 60 on, after them.
+    /// The failures come once the fan-out has grown. A failing try waits for the same try of each failing segment, and
+    /// the try after the failures waits for all of them. The 8 of a burst fill the 8 requests at once (4 per worker over
+    /// HTTP/1), so only the untaken ends of at most 8 earlier segments (a window of 16) fall between their counts: 3
+    /// rounds at most, one with 3 failures.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn small_segments_run_more_requests_per_worker_unless_the_count_was_given_or_the_server_refuses_them() {
         let cases = [
             ("no failure", true, 200, 30..30, 0, true),
             ("a given count", false, 200, 30..30, 0, false),
             ("a lone failure", true, 503, 30..31, 1, true),
-            ("a burst", true, 503, 30..36, 1, false),
+            ("a burst", true, 503, 30..38, 1, false),
             ("a segment refused twice", true, 503, 30..31, 2, false),
             ("a 429", true, 429, 30..31, 1, false),
         ];
         for (name, fan, status, failing, times, more) in cases {
-            let (now, most, failed) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)), Mutex::new(vec![0; 100]));
-            let peak = most.clone();
+            let tries = Arc::new((Mutex::new(vec![0; 100]), std::sync::Condvar::new(), AtomicBool::new(false)));
+            let server = tries.clone();
             let port = answering(move |request, stream| {
-                let i: usize = request["get /".len()..].split(' ').next().unwrap().parse().unwrap();
-                let at_once = now.fetch_add(1, Ordering::SeqCst) + 1;
-                if i >= 60 {
-                    peak.fetch_max(at_once, Ordering::SeqCst);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-                now.fetch_sub(1, Ordering::SeqCst);
-                let fails = failing.contains(&i) && {
-                    let mut failed = lock(&failed);
-                    failed[i] += 1;
-                    failed[i] <= times
+                let Some(i) = request.strip_prefix("get /").and_then(|r| r.split(' ').next()?.parse::<usize>().ok())
+                else {
+                    return;
                 };
+                let (tries, turn, stuck) = &*server;
+                let mut seen = lock(tries);
+                seen[i] += 1;
+                let hit = failing.contains(&i);
+                if hit {
+                    turn.notify_all();
+                }
+                let fails = hit && seen[i] <= times;
+                let wait_for = if hit { seen[i].min(times + 1) } else { 0 };
+                let behind = |seen: &mut Vec<usize>| failing.clone().any(|f| seen[f] < wait_for);
+                if turn.wait_timeout_while(seen, Duration::from_secs(10), behind).unwrap().1.timed_out() {
+                    stuck.store(true, Ordering::SeqCst);
+                }
                 let status = if fails { status } else { 200 };
                 let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata");
                 let _ = std::io::Write::write_all(stream, reply.as_bytes());
@@ -1513,11 +1521,14 @@ mod tests {
             let dir = scratch("fan-out");
             let mut ctx = crate::fetch::tests::ctx();
             (ctx.tuning.fan_bytes, ctx.tuning.retry_wait) = (16, 0.01);
+            // a hedge of a held try would add a try
+            (ctx.tuning.hedge_min_wait, ctx.tuning.hedge_stall_wait) = (60.0, 60.0);
             let clients = vec![(0..8).map(|_| crate::fetch::tests::client()).collect()];
-            assert!(run(Arc::new(ctx), clients, vec![0; 100], segments(100, port, &dir), 2, false, fan).await);
-            let most = most.load(Ordering::SeqCst);
-            // HTTP/1 here: 4 per worker
-            assert!(if more { (3..=8).contains(&most) } else { most <= 2 }, "{name}: {most} requests at once");
+            let mut c = coordinator(Arc::new(ctx), clients, vec![0; 100], segments(100, port, &dir), 2, false, fan);
+            assert!(c.run().await, "{name}");
+            let (_, _, stuck) = &*tries;
+            assert!(!stuck.load(Ordering::SeqCst), "{name}: the failing segments never ran at once");
+            assert_eq!(c.fan, if more { 4 } else { 1 }, "{name}");
         }
     }
 
