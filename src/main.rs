@@ -228,7 +228,7 @@ async fn run_job(id: u64, job: Job, extra: Arc<AtomicUsize>, jar: &Arc<wreq::coo
         (_, true) if !spread => ceiling.min(workers * job.tuning.fan_max_h1.max(1)),
         _ => workers,
     };
-    // the jar of the clients holds only the cookies of this job, and those its responses set
+    // the jar holds only the cookies of this job, and those its responses set
     jar.clear();
     let mut anywhere = Vec::new();
     for (url, cookie) in &job.cookies {

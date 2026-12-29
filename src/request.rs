@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use wreq::header::HeaderMap;
+use wreq::header::{HeaderMap, HeaderValue};
 
 impl Fail {
     /// A send that got no response: a failed proxy, its handshake included, names the proxy as requests' ProxyError
@@ -168,7 +168,7 @@ pub struct Ctx {
     pub grants: Option<Grants>,
     /// Only the cookies that the responses of this batch set, as the cookie jar of a requests session keeps them.
     pub set: wreq::cookie::Jar,
-    /// The jar of the clients: the cookies of the HTTP session and those the responses set.
+    /// The cookies of the HTTP session and those the responses set; the clients send them only for an rnet session.
     pub jar: std::sync::Arc<wreq::cookie::Jar>,
     /// The cookies of the HTTP session with no domain, which a requests session sends to every host.
     pub anywhere: Option<String>,
@@ -259,8 +259,7 @@ impl Heads {
         let t = &ctx.tuning;
         let status = resp.status().as_u16();
         let body = if status >= 400 { error_body(resp, Duration::from_secs_f64(t.read_timeout)).await? } else { None };
-        // Latin-1, as http.client reads header values: each byte is one char, so Python gets the bytes back
-        let latin1 = |b: &[u8]| b.iter().map(|&c| char::from(c)).collect::<String>();
+        // each byte is one char, so Python gets the bytes back
         let headers: Vec<(&str, String)> =
             resp.headers().iter().map(|(k, v)| (k.as_str(), latin1(v.as_bytes()))).collect();
         let n = self.next.fetch_add(1, Ordering::Relaxed);
@@ -413,8 +412,31 @@ fn chain_verdict(info: &wreq::tls::TlsInfo, level: u8) -> Option<String> {
     None
 }
 
-fn cookie_event(url: impl std::fmt::Display, headers: &HeaderMap) {
-    let values: Vec<&str> = headers.get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()).collect();
+/// A header value in the bytes the HTTP session sends: http.client encodes a str in Latin-1, rnet in UTF-8.
+fn header_value(prepared: bool, value: &str) -> Option<HeaderValue> {
+    if !prepared {
+        return HeaderValue::from_bytes(value.as_bytes()).ok();
+    }
+    let bytes: Option<Vec<u8>> = value.chars().map(|c| u8::try_from(c).ok()).collect();
+    HeaderValue::from_bytes(&bytes?).ok()
+}
+
+/// Each byte as one char, as http.client reads a header value.
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+/// The Set-Cookie values as the HTTP session reads them: http.client decodes Latin-1, rnet UTF-8 and drops the rest.
+fn set_cookies(prepared: bool, headers: &HeaderMap) -> Vec<String> {
+    let values = headers.get_all("set-cookie").into_iter().map(HeaderValue::as_bytes);
+    if prepared {
+        values.map(latin1).collect()
+    } else {
+        values.filter_map(|b| String::from_utf8(b.to_vec()).ok()).collect()
+    }
+}
+
+fn cookie_event(url: impl std::fmt::Display, values: &[String]) {
     if !values.is_empty() {
         emit(serde_json::json!({"ev": "cookie", "url": url.to_string(), "values": values}));
     }
@@ -438,10 +460,6 @@ pub async fn send(
     let mut cookie = if ctx.prepared { cookie_header(&ctx.set, &url, header(&headers, "cookie")) } else { None };
     let mut hops = 0;
     loop {
-        let asked = Instant::now();
-        let (line, cold) = client.turn(Duration::from_secs_f64(t.connect_timeout)).await;
-        let route = &line.routes[ctx.route(&url)];
-        let mut rb = route.http.get(if ctx.prepared { without_userinfo(&url) } else { url.as_str().into() }.as_ref());
         let sent = || {
             headers
                 .iter()
@@ -449,7 +467,20 @@ pub async fn send(
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .chain(cookie.as_deref().map(|c| ("Cookie", c)))
         };
-        for (k, v) in sent() {
+        let values = sent()
+            .map(|(k, v)| {
+                header_value(ctx.prepared, v).map(|v| (k, v)).ok_or_else(|| Fail {
+                    message: format!("cannot encode the value of header {k}"),
+                    kind: "header",
+                    ..Default::default()
+                })
+            })
+            .collect::<Result<Vec<_>, Fail>>()?;
+        let asked = Instant::now();
+        let (line, cold) = client.turn(Duration::from_secs_f64(t.connect_timeout)).await;
+        let route = &line.routes[ctx.route(&url)];
+        let mut rb = route.http.get(if ctx.prepared { without_userinfo(&url) } else { url.as_str().into() }.as_ref());
+        for (k, v) in values {
             rb = rb.header(k, v);
         }
         let mut resp = tokio::time::timeout(limit.saturating_sub(asked.elapsed()), rb.send())
@@ -480,15 +511,18 @@ pub async fn send(
         let keep = |resp: &wreq::Response| {
             if let Some(history) = resp.extensions().get::<wreq::redirect::History>() {
                 for hop in history {
-                    cookie_event(&hop.previous, &hop.headers);
+                    cookie_event(&hop.previous, &set_cookies(ctx.prepared, &hop.headers));
                 }
             }
+            let values = set_cookies(ctx.prepared, resp.headers());
             if ctx.prepared {
-                for value in resp.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()) {
-                    ctx.set.add(value, resp.uri().to_string());
+                let at = resp.uri().to_string();
+                for value in &values {
+                    ctx.set.add(value.as_str(), at.as_str());
+                    ctx.jar.add(value.as_str(), at.as_str());
                 }
             }
-            cookie_event(resp.uri(), resp.headers());
+            cookie_event(resp.uri(), &values);
         };
         // requests runs the hooks before it stores the cookies of the response, RnetSession after
         if !ctx.prepared {
@@ -803,6 +837,7 @@ pub(crate) mod tests {
         assert_eq!(seen.lock().unwrap().len(), 3);
         assert!(Fail { kind: "hook_stop", ..Default::default() }.fatal());
         assert!(!Fail { kind: "hook", ..Default::default() }.fatal());
+        assert!(Fail { kind: "header", ..Default::default() }.fatal());
     }
 
     #[tokio::test]

@@ -303,13 +303,16 @@ fn route(
             .pool_max_idle_per_host(idle)
             .connect_timeout(connect_timeout)
             .tls_cert_verification(verify)
-            .cookie_provider(jar.clone())
             .redirect(if prepared {
                 wreq::redirect::Policy::none()
             } else {
                 wreq::redirect::Policy::limited(max_redirects)
             })
             .tls_info(level > 0);
+        // send() alone gives a prepared request its Cookie, and keeps the cookies of its responses as requests reads them
+        if !prepared {
+            b = b.cookie_provider(jar.clone());
+        }
         if let Some(emulation) = &emulation {
             b = b.emulation(emulation.clone());
         }

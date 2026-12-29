@@ -320,3 +320,147 @@ fn a_low_soft_limit_of_open_files_fails_no_request() {
     command.args(["-c", "ulimit -Sn 16 && exec \"$0\"", BINARY]);
     assert!(fan_out(command, "files", false, 0) > 0);
 }
+
+/// The raw head of each request an origin got, by its path.
+type Heads = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// A loopback HTTP/1.1 origin that keeps the raw bytes of each request head. /r redirects to /a, /latin1 and /utf8 do
+/// too and set the cookie s=é in those bytes; any other path gives "data".
+fn raw_origin() -> (u16, Heads) {
+    use std::io::Read;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let heads = Heads::default();
+    let log = heads.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, log) = (stream.unwrap(), log.clone());
+            std::thread::spawn(move || {
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = stream.read(&mut buf) {
+                    got.extend_from_slice(&buf[..n]);
+                    while let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head: Vec<u8> = got.drain(..end + 4).collect();
+                        let path = String::from_utf8_lossy(&head).split(' ').nth(1).unwrap_or_default().to_owned();
+                        log.lock().unwrap().push((path.clone(), head));
+                        let set: &[u8] = match path.as_str() {
+                            "/latin1" => b"Set-Cookie: s=\xe9; Path=/\r\n",
+                            "/utf8" => b"Set-Cookie: s=\xc3\xa9; Path=/\r\n",
+                            _ => b"",
+                        };
+                        let reply = if path == "/a" {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata".to_vec()
+                        } else {
+                            [b"HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\n", set, b"\r\n"].concat()
+                        };
+                        if stream.write_all(&reply).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, heads)
+}
+
+/// The value of the header name in a raw request head.
+fn raw_header(head: &[u8], name: &str) -> Option<Vec<u8>> {
+    let prefix = format!("{name}: ");
+    head.split(|&b| b == b'\n').find_map(|line| {
+        let value = line.get(prefix.len()..).filter(|_| line[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()));
+        value.map(|v| v.trim_ascii_end().to_vec())
+    })
+}
+
+/// A header value goes out in the bytes the HTTP session would send: Latin-1 for a requests session, UTF-8 for an rnet
+/// session. This holds for a given header, a Cookie from the jar on a redirect hop and a cookie that a response set. A
+/// requests session fails a character above U+00FF at once, as http.client does, and names the header.
+#[test]
+fn a_header_value_goes_out_in_the_bytes_of_its_session_kind() {
+    let (port, heads) = raw_origin();
+    let dir = std::env::temp_dir().join(format!("boltcutter-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut child, mut stdin, mut events) = start(Command::new(BINARY));
+    let mut id = 0;
+    let mut run = |prepared: bool, path: &str, headers: Value| {
+        id += 1;
+        heads.lock().unwrap().clear();
+        let url = format!("http://127.0.0.1:{port}/{path}");
+        let segments = json!([{"index": 0, "url": url, "path": dir.join(id.to_string()), "headers": headers}]);
+        let cookies = json!([[format!("http://127.0.0.1:{port}/"), "j=caf\u{e9}; Path=/"]]);
+        let job = json!({"workers": 1, "segmented": true, "prepared": prepared, "cookies": cookies, "tuning": tuning(),
+            "segments": segments});
+        writeln!(stdin, "{}", json!({"id": id, "job": job})).unwrap();
+        let mut got = Vec::new();
+        while got.last().is_none_or(|event: &Value| event["ev"] != "done") {
+            got.push(events.next().expect("the process ended before its job"));
+        }
+        let sent: Vec<_> =
+            heads.lock().unwrap().iter().map(|(p, head)| (p.clone(), raw_header(head, "cookie"))).collect();
+        (got, sent)
+    };
+    for prepared in [true, false] {
+        // the bytes and the text of the session kind: Latin-1 for a requests session, UTF-8 for rnet
+        let enc = |s: &str| -> Vec<u8> {
+            if prepared {
+                s.chars().map(|c| c as u8).collect()
+            } else {
+                s.into()
+            }
+        };
+        let dec = |b: &[u8]| -> String {
+            if prepared {
+                b.iter().map(|&c| char::from(c)).collect()
+            } else {
+                String::from_utf8(b.to_vec()).unwrap()
+            }
+        };
+        let cookie = |path: &str, value: &str| (path.to_owned(), Some(enc(value)));
+        let given = json!([["Cookie", "c=caf\u{e9}; r=a\u{ae}b"], ["X-Mark", "\u{e9}"]]);
+        let (got, sent) = run(prepared, "a", given);
+        assert_eq!(got.last().unwrap()["ok"], true, "{prepared}: {got:?}");
+        assert_eq!(sent, [cookie("/a", "c=caf\u{e9}; r=a\u{ae}b")], "{prepared}");
+        let mark = raw_header(&heads.lock().unwrap()[0].1, "x-mark");
+        assert_eq!(mark, Some(enc("\u{e9}")), "{prepared}");
+
+        let (got, sent) = run(prepared, "r", json!([]));
+        assert_eq!(got.last().unwrap()["ok"], true, "{prepared}: {got:?}");
+        if prepared {
+            assert_eq!(sent[0], ("/r".to_owned(), None), "a requests session sends only the Cookie it prepared");
+        }
+        assert_eq!(sent[1], cookie("/a", "j=caf\u{e9}"), "{prepared}");
+
+        // a requests session reads a header as Latin-1, so any byte comes back; rnet reads UTF-8 and drops the rest
+        for (set, bytes) in [("latin1", &b"\xe9"[..]), ("utf8", b"\xc3\xa9")] {
+            let (got, sent) = run(prepared, set, json!([]));
+            assert_eq!(got.last().unwrap()["ok"], true, "{prepared} {set}: {got:?}");
+            let kept = (prepared || set == "utf8").then(|| format!("s={}", dec(bytes)));
+            // the jar gives its cookies in no fixed order
+            let mut pairs: Vec<Vec<u8>> =
+                sent[1].1.as_deref().unwrap().split(|&b| b == b';').map(|p| p.trim_ascii().to_vec()).collect();
+            pairs.sort();
+            let want: Vec<Vec<u8>> = ["j=caf\u{e9}"].into_iter().chain(kept.as_deref()).map(enc).collect();
+            assert_eq!((sent[1].0.as_str(), pairs), ("/a", want), "{prepared} {set}");
+            let events: Vec<Value> =
+                got.iter().filter(|e| e["ev"] == "cookie").map(|e| e["values"][0].clone()).collect();
+            let want: Vec<Value> = kept.map(|s| json!(format!("{s}; Path=/"))).into_iter().collect();
+            assert_eq!(events, want, "{prepared} {set}");
+        }
+
+        let (got, sent) = run(prepared, "a", json!([["Cookie", "c=\u{20ac}"]]));
+        if prepared {
+            let kinds: Vec<&str> = got.iter().map(|event| event["ev"].as_str().unwrap()).collect();
+            assert_eq!(kinds, ["error", "done"]);
+            assert_eq!(got[0]["message"], "cannot encode the value of header Cookie");
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(sent, [cookie("/a", "c=\u{20ac}")]);
+        }
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

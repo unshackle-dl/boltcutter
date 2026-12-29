@@ -124,9 +124,10 @@ impl Fail {
         matches!(self.status, Some(s) if (400..500).contains(&s) && s != 408 && s != 429)
     }
 
-    /// A failure that every retry would repeat: a full disk, or response hooks that need what boltcutter cannot give.
+    /// A failure that every retry would repeat: a full disk, response hooks that need what boltcutter cannot give, or a
+    /// header value that the HTTP session cannot encode.
     pub fn fatal(&self) -> bool {
-        self.kind == "disk" || self.kind == "hook_stop"
+        matches!(self.kind, "disk" | "hook_stop" | "header")
     }
 
     /// An OSError of one file; the message names it, as Python's does.
